@@ -1,0 +1,10 @@
+.git
+.env
+.env.*
+.github
+migrations
+scripts
+bin
+coverage.out
+README.md
+**/*_test.go

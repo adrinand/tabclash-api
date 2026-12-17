@@ -1,0 +1,42 @@
+name: tabclash-api
+
+services:
+  db:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tabclash}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tabclash}
+      POSTGRES_DB: ${POSTGRES_DB:-tabclash}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"'
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-tabclash}:${POSTGRES_PASSWORD:-tabclash}@db:5432/${POSTGRES_DB:-tabclash}?sslmode=disable
+      PORT: "8080"
+      ENV: ${ENV:-dev}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT:-10s}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
+      SESSION_TTL: ${SESSION_TTL:-720h}
+      SESSION_REFRESH_INTERVAL: ${SESSION_REFRESH_INTERVAL:-1h}
+    ports:
+      - "127.0.0.1:${PORT:-8080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
