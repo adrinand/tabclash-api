@@ -8,6 +8,8 @@ Go API for Tabclash. The HTTP contract and product docs live in the project vaul
 - Docker with Docker Compose
 - `xc` v0.9.0 task runner: `go install github.com/joerdav/xc/cmd/xc@v0.9.0`
 - `tern` v2.4.3 migration CLI: `go install github.com/jackc/tern/v2@v2.4.3`
+- `staticcheck` v0.8.2: `go install honnef.co/go/tools/cmd/staticcheck@v0.8.2`
+- `gosec` v2.30.0: `go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0`
 
 Ensure `$(go env GOPATH)/bin` is on your `PATH`. Every task below is also a plain shell command in the `## Tasks` section.
 
@@ -133,10 +135,12 @@ go test -race -count=1 ./...
 ```
 
 ### lint
-Check formatting and run `go vet`.
+Check formatting, vet, and run the static security and correctness linters.
 ```
 test -z "$(gofmt -l .)"
 go vet ./...
+staticcheck ./...
+gosec -quiet ./...
 ```
 
 ### build
