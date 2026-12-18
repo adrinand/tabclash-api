@@ -60,6 +60,20 @@ func run() int {
 		}
 		providers["google"] = provider
 	}
+	if cfg.SlackOIDC.Enabled() {
+		provider, err := authservice.NewOIDCProvider(startupCtx, authservice.SlackOIDCProviderConfig(
+			cfg.SlackOIDC.IssuerURL,
+			cfg.SlackOIDC.ClientID,
+			cfg.SlackOIDC.ClientSecret,
+			cfg.SlackOIDC.RedirectURL,
+		))
+		if err != nil {
+			cancelStartup()
+			logger.Error("OIDC provider setup failed", "provider", "slack", "error", err)
+			return 1
+		}
+		providers["slack"] = provider
+	}
 	cancelStartup()
 
 	accountsStore := store.NewAccountsStore(pool)

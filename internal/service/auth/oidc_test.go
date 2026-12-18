@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +30,7 @@ type mockOIDCProvider struct {
 
 	mu                sync.Mutex
 	claims            map[string]any
+	userInfo          map[string]any
 	tokenStatus       int
 	idTokenOverride   string
 	expectedCode      string
@@ -36,6 +38,7 @@ type mockOIDCProvider struct {
 	expectedRedirect  string
 	lastTokenForm     url.Values
 	tokenRequests     int
+	userInfoRequests  int
 }
 
 func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
@@ -45,11 +48,13 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 		t.Fatalf("generate RSA key: %v", err)
 	}
 	mock := &mockOIDCProvider{
-		key:          key,
-		kid:          "test-key",
-		claims:       map[string]any{},
-		tokenStatus:  http.StatusOK,
-		expectedCode: "code-1",
+		key:              key,
+		kid:              "test-key",
+		claims:           map[string]any{},
+		userInfo:         map[string]any{},
+		tokenStatus:      http.StatusOK,
+		expectedCode:     "code-1",
+		expectedRedirect: "http://localhost:5173/auth/callback/google",
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
@@ -58,9 +63,25 @@ func newMockOIDCProvider(t *testing.T) *mockOIDCProvider {
 			"issuer":                                mock.server.URL,
 			"authorization_endpoint":                mock.server.URL + "/authorize",
 			"token_endpoint":                        mock.server.URL + "/token",
+			"userinfo_endpoint":                     mock.server.URL + "/userinfo",
 			"jwks_uri":                              mock.server.URL + "/jwks",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
 		})
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer access-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mock.mu.Lock()
+		mock.userInfoRequests++
+		body := make(map[string]any, len(mock.userInfo))
+		for key, value := range mock.userInfo {
+			body[key] = value
+		}
+		mock.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(body)
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		jwks := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{
@@ -169,6 +190,18 @@ func (m *mockOIDCProvider) lastTokenFormValue(key string) string {
 	return m.lastTokenForm.Get(key)
 }
 
+func (m *mockOIDCProvider) setUserInfo(claims map[string]any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.userInfo = claims
+}
+
+func (m *mockOIDCProvider) userInfoRequestCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.userInfoRequests
+}
+
 type fakeOIDCStore struct {
 	mu          sync.Mutex
 	users       map[uuid.UUID]svcroot.User
@@ -261,10 +294,10 @@ func (f *fakeOIDCStore) CreateMergeToken(_ context.Context, id uuid.UUID, tokenH
 }
 
 func (m *mockOIDCProvider) providerConfig(clientID, clientSecret, redirectURL string) OIDCProviderConfig {
-	return m.namedProviderConfig("google", clientID, clientSecret, redirectURL)
+	return m.namedProviderConfig("google", clientID, clientSecret, redirectURL, false)
 }
 
-func (m *mockOIDCProvider) namedProviderConfig(name, clientID, clientSecret, redirectURL string) OIDCProviderConfig {
+func (m *mockOIDCProvider) namedProviderConfig(name, clientID, clientSecret, redirectURL string, useUserInfo bool) OIDCProviderConfig {
 	return OIDCProviderConfig{
 		Name:         name,
 		IssuerURL:    m.server.URL,
@@ -272,6 +305,7 @@ func (m *mockOIDCProvider) namedProviderConfig(name, clientID, clientSecret, red
 		ClientSecret: clientSecret,
 		RedirectURL:  redirectURL,
 		Scopes:       []string{"openid", "email", "profile"},
+		UseUserInfo:  useUserInfo,
 	}
 }
 
@@ -287,6 +321,18 @@ func newOIDCTestService(t *testing.T, mock *mockOIDCProvider, oidcStore *fakeOID
 	return service, sessionStore
 }
 
+func newSlackOIDCTestService(t *testing.T, mock *mockOIDCProvider, oidcStore *fakeOIDCStore) (*OIDCService, *fakeAccountsStore) {
+	t.Helper()
+	provider, err := NewOIDCProvider(context.Background(), mock.namedProviderConfig("slack", "client-1", "secret-1", "http://localhost:5173/auth/callback/slack", true))
+	if err != nil {
+		t.Fatalf("NewOIDCProvider() error = %v", err)
+	}
+	sessionStore := &fakeAccountsStore{}
+	sessions := NewService(sessionStore, &fakeRatingsStore{}, 720*time.Hour, time.Hour)
+	service := NewOIDCService(oidcStore, sessions, map[string]*OIDCProvider{"slack": provider}, NewMemoryOIDCStateStore())
+	return service, sessionStore
+}
+
 func startAndSetChallenge(t *testing.T, mock *mockOIDCProvider, service *OIDCService, provider string) (*url.URL, string, string) {
 	t.Helper()
 	authURL, state, err := service.Start(context.Background(), provider)
@@ -299,9 +345,13 @@ func startAndSetChallenge(t *testing.T, mock *mockOIDCProvider, service *OIDCSer
 	}
 	query := parsed.Query()
 	nonce := query.Get("nonce")
+	redirect := "http://localhost:5173/auth/callback/google"
+	if provider == "slack" {
+		redirect = "http://localhost:5173/auth/callback/slack"
+	}
 	mock.mu.Lock()
 	mock.expectedChallenge = query.Get("code_challenge")
-	mock.expectedRedirect = "http://localhost:5173/auth/callback/google"
+	mock.expectedRedirect = redirect
 	mock.mu.Unlock()
 	return parsed, state, nonce
 }
@@ -606,11 +656,11 @@ func TestOIDCCallbackRejectsInvalidFlowAndTokens(t *testing.T) {
 
 	t.Run("cross-provider state mismatch", func(t *testing.T) {
 		mock := newMockOIDCProvider(t)
-		googleProvider, err := NewOIDCProvider(ctx, mock.namedProviderConfig("google", "client-1", "secret-1", "http://localhost:5173/auth/callback/google"))
+		googleProvider, err := NewOIDCProvider(ctx, mock.namedProviderConfig("google", "client-1", "secret-1", "http://localhost:5173/auth/callback/google", false))
 		if err != nil {
 			t.Fatalf("Google provider error = %v", err)
 		}
-		slackProvider, err := NewOIDCProvider(ctx, mock.namedProviderConfig("slack", "client-1", "secret-1", "http://localhost:5173/auth/callback/slack"))
+		slackProvider, err := NewOIDCProvider(ctx, mock.namedProviderConfig("slack", "client-1", "secret-1", "http://localhost:5173/auth/callback/slack", true))
 		if err != nil {
 			t.Fatalf("Slack provider error = %v", err)
 		}
@@ -637,6 +687,19 @@ func TestOIDCCallbackRejectsInvalidFlowAndTokens(t *testing.T) {
 		mock.mu.Unlock()
 		if _, err := service.Callback(ctx, "google", "code-1", state); !errors.Is(err, svcroot.ErrValidation) {
 			t.Errorf("Callback() error = %v, want svcroot.ErrValidation", err)
+		}
+	})
+
+	t.Run("token endpoint unavailable", func(t *testing.T) {
+		mock := newMockOIDCProvider(t)
+		service, _ := newOIDCTestService(t, mock, newFakeOIDCStore())
+		_, state, nonce := startAndSetChallenge(t, mock, service, "google")
+		mock.setTokenBehavior(baseClaims(mock, "sub-1", "ana@example.com", nonce), mock.expectedChallenge, redirect)
+		mock.mu.Lock()
+		mock.tokenStatus = http.StatusInternalServerError
+		mock.mu.Unlock()
+		if _, err := service.Callback(ctx, "google", "code-1", state); !errors.Is(err, svcroot.ErrUnavailable) {
+			t.Errorf("Callback() error = %v, want svcroot.ErrUnavailable", err)
 		}
 	})
 }
@@ -691,6 +754,216 @@ func TestMemoryOIDCStateStoreIsBounded(t *testing.T) {
 	if _, ok := store.Consume("e", now); !ok {
 		t.Error("state e missing after expired cleanup")
 	}
+}
+
+func slackIDTokenClaims(mock *mockOIDCProvider, subject, nonce string) map[string]any {
+	now := time.Now()
+	return map[string]any{
+		"iss":   mock.server.URL,
+		"aud":   "client-1",
+		"sub":   subject,
+		"nonce": nonce,
+		"iat":   now.Unix(),
+		"exp":   now.Add(time.Hour).Unix(),
+	}
+}
+
+func TestProviderConfigsUseIdentityScopes(t *testing.T) {
+	google := GoogleOIDCProviderConfig("https://accounts.google.com", "gid", "gsecret", "https://app.example.com/auth/callback/google")
+	slack := SlackOIDCProviderConfig("https://slack.com", "sid", "ssecret", "https://app.example.com/auth/callback/slack")
+
+	if google.Name != "google" || google.UseUserInfo {
+		t.Errorf("Google config = %+v", google)
+	}
+	if slack.Name != "slack" || !slack.UseUserInfo {
+		t.Errorf("Slack config = %+v", slack)
+	}
+	for name, cfg := range map[string]OIDCProviderConfig{"google": google, "slack": slack} {
+		seen := make(map[string]bool)
+		for _, scope := range cfg.Scopes {
+			seen[scope] = true
+		}
+		if len(cfg.Scopes) != 3 || !seen["openid"] || !seen["email"] || !seen["profile"] {
+			t.Errorf("%s scopes = %v, want openid email profile only", name, cfg.Scopes)
+		}
+	}
+}
+
+func TestOIDCSlackUsesIdentityScopesAndUserInfo(t *testing.T) {
+	mock := newMockOIDCProvider(t)
+	oidcStore := newFakeOIDCStore()
+	service, sessionStore := newSlackOIDCTestService(t, mock, oidcStore)
+
+	parsed, state, nonce := startAndSetChallenge(t, mock, service, "slack")
+	query := parsed.Query()
+	scopes := strings.Fields(query.Get("scope"))
+	if len(scopes) != 3 {
+		t.Fatalf("Slack scopes = %q, want exactly three identity scopes", query.Get("scope"))
+	}
+	seen := make(map[string]bool)
+	for _, scope := range scopes {
+		seen[scope] = true
+	}
+	for _, required := range []string{"openid", "email", "profile"} {
+		if !seen[required] {
+			t.Errorf("Slack scopes %q missing %q", query.Get("scope"), required)
+		}
+	}
+	for scope := range seen {
+		switch scope {
+		case "openid", "email", "profile":
+		default:
+			t.Errorf("unexpected Slack scope %q", scope)
+		}
+	}
+	if query.Get("redirect_uri") != "http://localhost:5173/auth/callback/slack" {
+		t.Errorf("Slack redirect_uri = %q", query.Get("redirect_uri"))
+	}
+
+	mock.setTokenBehavior(slackIDTokenClaims(mock, "slack-sub", nonce), query.Get("code_challenge"), "http://localhost:5173/auth/callback/slack")
+	mock.setUserInfo(map[string]any{
+		"sub":            "slack-sub",
+		"email":          "Slack@Example.com",
+		"email_verified": true,
+		"name":           "Slack Ana",
+		"picture":        "https://example.com/slack.png",
+	})
+	result, err := service.Callback(context.Background(), "slack", "code-1", state)
+	if err != nil {
+		t.Fatalf("Slack Callback() error = %v", err)
+	}
+	if result.PendingMerge() || result.SessionToken == "" {
+		t.Fatalf("Slack result = %+v, want session", result)
+	}
+	if mock.userInfoRequestCount() != 1 {
+		t.Errorf("userinfo requests = %d, want 1", mock.userInfoRequestCount())
+	}
+	if len(oidcStore.users) != 1 {
+		t.Fatalf("users = %d, want 1", len(oidcStore.users))
+	}
+	created := oidcStore.users[sessionStore.createdUserID]
+	if created.Name != "Slack Ana" || created.Email == nil || *created.Email != "slack@example.com" {
+		t.Errorf("created Slack user = %+v", created)
+	}
+	if created.Avatar == nil || *created.Avatar != "https://example.com/slack.png" {
+		t.Errorf("created Slack avatar = %v", created.Avatar)
+	}
+	if oidcStore.identities[identityKey("slack", "slack-sub")] != created.ID {
+		t.Error("Slack identity was not linked to the created user")
+	}
+}
+
+func TestOIDCSlackRejectsUserInfoProblems(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(userInfo map[string]any)
+	}{
+		{name: "unverified email", mutate: func(userInfo map[string]any) { userInfo["email_verified"] = false }},
+		{name: "subject mismatch", mutate: func(userInfo map[string]any) { userInfo["sub"] = "other-subject" }},
+		{name: "missing email", mutate: func(userInfo map[string]any) { userInfo["email"] = "" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := newMockOIDCProvider(t)
+			oidcStore := newFakeOIDCStore()
+			service, _ := newSlackOIDCTestService(t, mock, oidcStore)
+			parsed, state, nonce := startAndSetChallenge(t, mock, service, "slack")
+			mock.setTokenBehavior(slackIDTokenClaims(mock, "slack-sub", nonce), parsed.Query().Get("code_challenge"), "http://localhost:5173/auth/callback/slack")
+			userInfo := map[string]any{
+				"sub":            "slack-sub",
+				"email":          "slack@example.com",
+				"email_verified": true,
+				"name":           "Slack Ana",
+			}
+			tt.mutate(userInfo)
+			mock.setUserInfo(userInfo)
+
+			if _, err := service.Callback(context.Background(), "slack", "code-1", state); !errors.Is(err, svcroot.ErrValidation) {
+				t.Errorf("Callback() error = %v, want svcroot.ErrValidation", err)
+			}
+			if oidcStore.createCalls != 0 {
+				t.Errorf("create calls = %d, want 0", oidcStore.createCalls)
+			}
+		})
+	}
+}
+
+func TestOIDCSlackExistingIdentityAndCrossProviderMerge(t *testing.T) {
+	t.Run("existing Slack identity is reused without duplicate attachment", func(t *testing.T) {
+		mock := newMockOIDCProvider(t)
+		oidcStore := newFakeOIDCStore()
+		existingID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+		existingEmail := "slack@example.com"
+		oidcStore.addUser(svcroot.User{ID: existingID, Name: "Slack Ana", Email: &existingEmail})
+		oidcStore.identities[identityKey("slack", "slack-sub")] = existingID
+		service, sessionStore := newSlackOIDCTestService(t, mock, oidcStore)
+
+		parsed, state, nonce := startAndSetChallenge(t, mock, service, "slack")
+		mock.setTokenBehavior(slackIDTokenClaims(mock, "slack-sub", nonce), parsed.Query().Get("code_challenge"), "http://localhost:5173/auth/callback/slack")
+		mock.setUserInfo(map[string]any{"sub": "slack-sub", "email": "slack@example.com", "email_verified": true, "name": "Slack Ana"})
+		result, err := service.Callback(context.Background(), "slack", "code-1", state)
+		if err != nil {
+			t.Fatalf("Callback() error = %v", err)
+		}
+		if result.SessionToken == "" || result.PendingMerge() {
+			t.Fatalf("result = %+v, want session", result)
+		}
+		if oidcStore.createCalls != 0 || len(oidcStore.identities) != 1 {
+			t.Errorf("duplicate identity created: create calls %d identities %d", oidcStore.createCalls, len(oidcStore.identities))
+		}
+		if sessionStore.createdUserID != existingID {
+			t.Errorf("session user = %v, want %v", sessionStore.createdUserID, existingID)
+		}
+	})
+
+	t.Run("same verified email across Google and Slack starts merge", func(t *testing.T) {
+		mock := newMockOIDCProvider(t)
+		googleProvider, err := NewOIDCProvider(context.Background(), mock.namedProviderConfig("google", "client-1", "secret-1", "http://localhost:5173/auth/callback/google", false))
+		if err != nil {
+			t.Fatalf("Google provider error = %v", err)
+		}
+		slackProvider, err := NewOIDCProvider(context.Background(), mock.namedProviderConfig("slack", "client-1", "secret-1", "http://localhost:5173/auth/callback/slack", true))
+		if err != nil {
+			t.Fatalf("Slack provider error = %v", err)
+		}
+		sessionStore := &fakeAccountsStore{}
+		sessions := NewService(sessionStore, &fakeRatingsStore{}, 720*time.Hour, time.Hour)
+		oidcStore := newFakeOIDCStore()
+		service := NewOIDCService(oidcStore, sessions, map[string]*OIDCProvider{
+			"google": googleProvider,
+			"slack":  slackProvider,
+		}, NewMemoryOIDCStateStore())
+
+		googleURL, googleState, googleNonce := startAndSetChallenge(t, mock, service, "google")
+		mock.setTokenBehavior(baseClaims(mock, "google-sub", "ana@example.com", googleNonce), googleURL.Query().Get("code_challenge"), "http://localhost:5173/auth/callback/google")
+		if _, err := service.Callback(context.Background(), "google", "code-1", googleState); err != nil {
+			t.Fatalf("Google Callback() error = %v", err)
+		}
+		googleUserID := sessionStore.createdUserID
+		if len(oidcStore.users) != 1 {
+			t.Fatalf("users after Google = %d, want 1", len(oidcStore.users))
+		}
+
+		slackURL, slackState, slackNonce := startAndSetChallenge(t, mock, service, "slack")
+		mock.setTokenBehavior(slackIDTokenClaims(mock, "slack-sub", slackNonce), slackURL.Query().Get("code_challenge"), "http://localhost:5173/auth/callback/slack")
+		mock.setUserInfo(map[string]any{"sub": "slack-sub", "email": "Ana@Example.com", "email_verified": true, "name": "Ana"})
+		result, err := service.Callback(context.Background(), "slack", "code-1", slackState)
+		if err != nil {
+			t.Fatalf("Slack Callback() error = %v", err)
+		}
+		if !result.PendingMerge() || result.MergeEmail != "ana@example.com" {
+			t.Fatalf("Slack result = %+v, want pending merge", result)
+		}
+		if len(oidcStore.users) != 1 || oidcStore.createCalls != 1 {
+			t.Errorf("Slack duplicate account created: users=%d createCalls=%d", len(oidcStore.users), oidcStore.createCalls)
+		}
+		if _, linked := oidcStore.identities[identityKey("slack", "slack-sub")]; linked {
+			t.Error("Slack identity attached before merge confirmation")
+		}
+		if len(oidcStore.mergeTokens) != 1 || oidcStore.mergeTokens[0].targetUserID != googleUserID || oidcStore.mergeTokens[0].provider != "slack" {
+			t.Errorf("merge tokens = %+v", oidcStore.mergeTokens)
+		}
+	})
 }
 
 func TestParseSessionTokenShape(t *testing.T) {

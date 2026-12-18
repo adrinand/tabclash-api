@@ -74,6 +74,8 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 | `SESSION_REFRESH_INTERVAL` | `1h` | Minimum interval between sliding session refreshes |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URL` | unset / unset / `http://localhost:5173/auth/callback/google` | Google OIDC client; leave ID and secret blank to disable sign-in locally |
 | `GOOGLE_ISSUER_URL` | `https://accounts.google.com` | Optional Google OIDC issuer override |
+| `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` / `SLACK_REDIRECT_URL` | unset / unset / `http://localhost:5173/auth/callback/slack` | Slack OIDC client (identity scopes only); leave ID and secret blank to disable locally |
+| `SLACK_ISSUER_URL` | `https://slack.com` | Optional Slack OIDC issuer override |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_PORT` | `tabclash` / `tabclash` / `tabclash` / `5432` | Local Compose database credentials and host port |
 | `TEST_DATABASE_URL` | unset | Optional Postgres integration test database; name must end in `_test` |
 
@@ -87,6 +89,8 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `POST /api/auth/logout-all` — revoke every session for the user (session cookie)
 - `GET /api/auth/google/start` — begin Google OIDC sign-in
 - `GET /api/auth/google/callback` — complete Google OIDC sign-in
+- `GET /api/auth/slack/start` — begin Slack OIDC sign-in
+- `GET /api/auth/slack/callback` — complete Slack OIDC sign-in
 
 ## Tests
 

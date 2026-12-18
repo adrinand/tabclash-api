@@ -29,6 +29,7 @@ type OIDCProviderConfig struct {
 	ClientSecret string
 	RedirectURL  string
 	Scopes       []string
+	UseUserInfo  bool
 }
 
 // GoogleOIDCProviderConfig returns the Google OIDC provider configuration.
@@ -43,12 +44,28 @@ func GoogleOIDCProviderConfig(issuerURL, clientID, clientSecret, redirectURL str
 	}
 }
 
+// SlackOIDCProviderConfig returns the Slack OIDC provider configuration using
+// identity-only scopes and the Slack userinfo endpoint for profile claims.
+func SlackOIDCProviderConfig(issuerURL, clientID, clientSecret, redirectURL string) OIDCProviderConfig {
+	return OIDCProviderConfig{
+		Name:         "slack",
+		IssuerURL:    issuerURL,
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		RedirectURL:  redirectURL,
+		Scopes:       []string{"openid", "email", "profile"},
+		UseUserInfo:  true,
+	}
+}
+
 // OIDCProvider wraps discovery, authorization URL generation, token exchange,
 // and ID token verification for one provider.
 type OIDCProvider struct {
 	name         string
 	oauth2Config oauth2.Config
+	provider     *oidc.Provider
 	verifier     *oidc.IDTokenVerifier
+	useUserInfo  bool
 }
 
 // NewOIDCProvider discovers the provider's endpoints and JWKS.
@@ -73,7 +90,9 @@ func NewOIDCProvider(ctx context.Context, cfg OIDCProviderConfig) (*OIDCProvider
 			RedirectURL:  cfg.RedirectURL,
 			Scopes:       scopes,
 		},
-		verifier: provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		provider:    provider,
+		verifier:    provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+		useUserInfo: cfg.UseUserInfo,
 	}, nil
 }
 
@@ -91,6 +110,39 @@ func (p *OIDCProvider) exchange(ctx context.Context, code, codeVerifier string) 
 
 func (p *OIDCProvider) verifyIDToken(ctx context.Context, rawIDToken string) (*oidc.IDToken, error) {
 	return p.verifier.Verify(ctx, rawIDToken)
+}
+
+type oidcProfileClaims struct {
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name"`
+	Picture       string `json:"picture"`
+}
+
+func (p *OIDCProvider) userInfo(ctx context.Context, token *oauth2.Token, subject string) (oidcProfileClaims, error) {
+	if !p.useUserInfo || p.provider == nil {
+		return oidcProfileClaims{}, nil
+	}
+	info, err := p.provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+	if err != nil {
+		return oidcProfileClaims{}, err
+	}
+	if info.Subject != subject {
+		return oidcProfileClaims{}, fmt.Errorf("userinfo subject mismatch")
+	}
+	var extra struct {
+		Name    string `json:"name"`
+		Picture string `json:"picture"`
+	}
+	if err := info.Claims(&extra); err != nil {
+		return oidcProfileClaims{}, err
+	}
+	return oidcProfileClaims{
+		Email:         info.Email,
+		EmailVerified: info.EmailVerified,
+		Name:          extra.Name,
+		Picture:       extra.Picture,
+	}, nil
 }
 
 // OIDCStateStore stores one-time OIDC state, PKCE verifier, and nonce values.
@@ -292,14 +344,16 @@ func (s *OIDCService) Callback(ctx context.Context, providerName, code, state st
 		return service.OIDCLoginResult{}, fmt.Errorf("%w: nonce mismatch", service.ErrValidation)
 	}
 
-	var claims struct {
-		Email         string `json:"email"`
-		EmailVerified bool   `json:"email_verified"`
-		Name          string `json:"name"`
-		Picture       string `json:"picture"`
-	}
+	var claims oidcProfileClaims
 	if err := idToken.Claims(&claims); err != nil {
 		return service.OIDCLoginResult{}, fmt.Errorf("%w: invalid claims", service.ErrValidation)
+	}
+	if provider.useUserInfo {
+		info, err := provider.userInfo(ctx, oauthToken, idToken.Subject)
+		if err != nil {
+			return service.OIDCLoginResult{}, oidcProviderError(err, "userinfo failed")
+		}
+		claims = info
 	}
 	email := strings.ToLower(strings.TrimSpace(claims.Email))
 	if !claims.EmailVerified || email == "" || idToken.Subject == "" {

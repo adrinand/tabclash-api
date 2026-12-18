@@ -20,6 +20,7 @@ const (
 	DefaultSessionTTL             = 720 * time.Hour
 	DefaultSessionRefreshInterval = time.Hour
 	DefaultGoogleRedirectURL      = "http://localhost:5173/auth/callback/google"
+	DefaultSlackRedirectURL       = "http://localhost:5173/auth/callback/slack"
 )
 
 // OIDCConfig holds one OIDC identity provider's settings.
@@ -46,6 +47,7 @@ type Config struct {
 	SessionTTL             time.Duration
 	SessionRefreshInterval time.Duration
 	GoogleOIDC             OIDCConfig
+	SlackOIDC              OIDCConfig
 }
 
 // LoadFromEnv loads configuration from the process environment.
@@ -73,6 +75,7 @@ func Load(getenv lookupFunc) (Config, error) {
 
 	requireHTTPS := strings.TrimSpace(getenv("ENV")) == "prod"
 	cfg.GoogleOIDC = loadOIDCConfig(getenv, "GOOGLE", "https://accounts.google.com", DefaultGoogleRedirectURL, requireHTTPS, &problems)
+	cfg.SlackOIDC = loadOIDCConfig(getenv, "SLACK", "https://slack.com", DefaultSlackRedirectURL, requireHTTPS, &problems)
 
 	if cfg.DatabaseURL == "" {
 		problems = append(problems, "DATABASE_URL is required")

@@ -52,6 +52,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.GoogleOIDC.Enabled() {
 		t.Error("GoogleOIDC.Enabled() = true with no credentials")
 	}
+	if cfg.SlackOIDC.IssuerURL != "https://slack.com" {
+		t.Errorf("SlackOIDC.IssuerURL = %q, want Slack issuer", cfg.SlackOIDC.IssuerURL)
+	}
+	if cfg.SlackOIDC.Enabled() {
+		t.Error("SlackOIDC.Enabled() = true with no credentials")
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -172,16 +178,101 @@ func TestLoadGoogleOIDCDefaultsRedirect(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsHTTPOIDCInProduction(t *testing.T) {
-	_, err := Load(envMap(map[string]string{
-		"DATABASE_URL":         "postgres://localhost/tabclash",
-		"ENV":                  "prod",
-		"GOOGLE_CLIENT_ID":     "google-client",
-		"GOOGLE_CLIENT_SECRET": "google-secret",
-		"GOOGLE_REDIRECT_URL":  "http://localhost:5173/auth/callback/google",
+func TestLoadSlackOIDCConfig(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"SLACK_ISSUER_URL":    "https://slack-issuer.example.com",
+		"SLACK_CLIENT_ID":     "slack-client",
+		"SLACK_CLIENT_SECRET": "slack-secret",
+		"SLACK_REDIRECT_URL":  "http://localhost:5173/auth/callback/slack",
 	}))
-	if err == nil || !strings.Contains(err.Error(), "GOOGLE_REDIRECT_URL must use https in production") {
-		t.Fatalf("Load() error = %v, want production https error", err)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.SlackOIDC.Enabled() {
+		t.Fatal("SlackOIDC.Enabled() = false, want true")
+	}
+	if cfg.SlackOIDC.IssuerURL != "https://slack-issuer.example.com" ||
+		cfg.SlackOIDC.ClientID != "slack-client" ||
+		cfg.SlackOIDC.ClientSecret != "slack-secret" ||
+		cfg.SlackOIDC.RedirectURL != "http://localhost:5173/auth/callback/slack" {
+		t.Errorf("SlackOIDC = %+v", cfg.SlackOIDC)
+	}
+}
+
+func TestLoadSlackOIDCDefaults(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"SLACK_CLIENT_ID":     "slack-client",
+		"SLACK_CLIENT_SECRET": "slack-secret",
+	}))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.SlackOIDC.IssuerURL != "https://slack.com" || cfg.SlackOIDC.RedirectURL != DefaultSlackRedirectURL {
+		t.Errorf("SlackOIDC defaults = %+v", cfg.SlackOIDC)
+	}
+}
+
+func TestLoadRejectsHTTPOIDCInProduction(t *testing.T) {
+	tests := []struct {
+		name     string
+		env      map[string]string
+		fragment string
+	}{
+		{
+			name: "google",
+			env: map[string]string{
+				"GOOGLE_CLIENT_ID":     "google-client",
+				"GOOGLE_CLIENT_SECRET": "google-secret",
+				"GOOGLE_REDIRECT_URL":  "http://localhost:5173/auth/callback/google",
+			},
+			fragment: "GOOGLE_REDIRECT_URL must use https in production",
+		},
+		{
+			name: "slack",
+			env: map[string]string{
+				"SLACK_CLIENT_ID":     "slack-client",
+				"SLACK_CLIENT_SECRET": "slack-secret",
+				"SLACK_REDIRECT_URL":  "http://localhost:5173/auth/callback/slack",
+			},
+			fragment: "SLACK_REDIRECT_URL must use https in production",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			values := map[string]string{
+				"DATABASE_URL": "postgres://localhost/tabclash",
+				"ENV":          "prod",
+			}
+			for key, value := range tt.env {
+				values[key] = value
+			}
+			_, err := Load(envMap(values))
+			if err == nil || !strings.Contains(err.Error(), tt.fragment) {
+				t.Fatalf("Load() error = %v, want %q", err, tt.fragment)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsIncompleteSlackOIDCConfig(t *testing.T) {
+	_, err := Load(envMap(map[string]string{
+		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"SLACK_CLIENT_SECRET": "slack-secret",
+		"SLACK_REDIRECT_URL":  "not a url",
+	}))
+	if err == nil {
+		t.Fatal("Load() error = nil, want Slack OIDC configuration error")
+	}
+	message := err.Error()
+	for _, fragment := range []string{
+		"SLACK_REDIRECT_URL must be an absolute http(s) URL",
+		"SLACK_CLIENT_ID is required when OIDC is configured",
+	} {
+		if !strings.Contains(message, fragment) {
+			t.Errorf("error %q does not contain %q", message, fragment)
+		}
 	}
 }
 
