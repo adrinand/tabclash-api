@@ -2,6 +2,21 @@
 
 Go API for Tabclash. The HTTP contract and product docs live in the project vault (`Architecture/API Contract.md`); this repo implements the service, schema migrations, and local tooling.
 
+## Architecture
+
+The API follows the layered architecture in ADR 0021. These boundaries are mandatory for every change:
+
+- **`cmd/api`** is the composition root: it constructs concrete stores, services, and the server. It contains no business logic.
+- **`internal/server`** handles HTTP transport only: routing, middleware, cookies, redirects, request decoding, response encoding, and mapping service errors to HTTP status/envelopes. It declares consumer-side interfaces for the services it uses (for example `AuthService`, `OIDCService`). It must not import `internal/store`, `internal/service/policy`, database drivers, or contain SQL, domain authorization, or business logic. Handlers never inline policy checks.
+- **`internal/service`** (root package) holds shared service errors (`ErrUnauthenticated`, `ErrForbidden`, `ErrNotFound`, `ErrValidation`, `ErrConflict`, `ErrUnavailable`) and shared domain/service models only.
+- **`internal/service/<area>`** owns business logic and authorization for its area. Keep `internal/service/auth` cohesive for sessions, OIDC, current-account views, opt-in, and placement. Services declare the store interfaces they consume. They must not import `net/http`, `internal/httpx`, `internal/server`, `internal/store`, or `pgx`/`pgconn`/SQL drivers. Services inject `*policy.PolicyService` and map policy denials to shared service errors.
+- **`internal/service/policy`** exposes `PolicyService` and returns pure domain decisions (`Decision`/`DenyReason`). It has no HTTP status/transport concerns, IO, or database access. Only services call it; handlers must not import it.
+- **`internal/store`** is a flat package with one file per logical app part (`accounts.go`, `ratings.go`, and later files such as `groups.go`, `matches.go`, `notifications.go`). It owns production SQL and maps database constraint errors to shared service errors. Do not add a generic `PostgresStore`, CRUD/repository base, or one store per table. Stores return persistence data and do not encode business rules or HTTP handling. Use only the minimal `tx.go` `DBTX`/`TxRunner.WithTx` helper for transactions coordinated by services.
+- **`internal/db`** is limited to opening the pool (`Open`) and schema/seed/store integration tests. Production business SQL does not live here.
+- **`internal/httpx`** holds generic HTTP helpers only (`WriteJSON`, `WriteError`, `WriteUnauthorized`, `RequireJSONRequest`, JSON decoding). Do not define generic HTTP helpers inside handlers when they belong in this package. Domain logic must not live here.
+- **Dependencies are one-way:** `cmd/api` wires concrete implementations; `internal/server` depends on `internal/service` contracts and `internal/httpx`; services depend on the shared service package, policy service, and consumer-side store interfaces; stores may depend on shared `internal/service` models/errors and `pgx`. Services and handlers must never import `internal/store` or database drivers, and handlers must never import `internal/service/policy`.
+- **Tests follow the same seams:** service tests use fakes for consumer store interfaces, server tests use fake service interfaces, and Postgres integration tests live in `internal/db` behind `TEST_DATABASE_URL`. Unit tests must not require a live database.
+
 ## Requirements
 
 - Go 1.27.5 (see `go.mod`)
@@ -64,10 +79,14 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 
 - `GET /api/health` — liveness/readiness check
 - `GET /metrics` — Prometheus metrics
+- `GET /api/me` — current user, identities, opt-in, board status, placement progress (session cookie)
+- `PUT /api/me/leaderboard-optin` — update opt-in state (session cookie, JSON body)
+- `POST /api/auth/logout` — revoke the current session (session cookie)
+- `POST /api/auth/logout-all` — revoke every session for the user (session cookie)
 
 ## Tests
 
-`xc test` runs the unit tests; the Postgres integration tests (schema, constraints and seed) run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`. Create the test database once in Compose, then run:
+`xc test` runs the unit tests; the Postgres integration tests (schema, constraints, seed and store integration tests) run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`. Create the test database once in Compose, then run:
 
 ```bash
 docker compose exec db createdb -U tabclash tabclash_test

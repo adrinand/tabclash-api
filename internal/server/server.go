@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -12,12 +14,23 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/httpx"
+	"github.com/adrinand/tabclash-api/internal/service"
 )
+
+// AuthService is the session/account behavior consumed by HTTP handlers.
+type AuthService interface {
+	Authenticate(ctx context.Context, rawToken string) (service.AuthState, error)
+	Logout(ctx context.Context, sessionID []byte) error
+	LogoutAll(ctx context.Context, userID uuid.UUID) error
+	Me(ctx context.Context, userID uuid.UUID) (service.Me, error)
+	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (service.Me, error)
+}
 
 // Server wires the HTTP router, middleware chain, and metrics registry.
 type Server struct {
 	cfg    config.Config
 	logger *slog.Logger
+	auth   AuthService
 
 	router *mux.Router
 
@@ -28,9 +41,10 @@ type Server struct {
 	handler http.Handler
 }
 
-// New constructs a Server with the health endpoint, metrics endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger) *Server {
-	s := &Server{cfg: cfg, logger: logger}
+// New constructs a Server with the health endpoint, account routes, metrics
+// endpoint, and middleware chain.
+func New(cfg config.Config, logger *slog.Logger, auth AuthService) *Server {
+	s := &Server{cfg: cfg, logger: logger, auth: auth}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(
@@ -55,6 +69,10 @@ func New(cfg config.Config, logger *slog.Logger) *Server {
 		httpx.WriteError(w, http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "Method not allowed")
 	})
 	s.router.HandleFunc("/api/health", s.handleHealth).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/logout", s.requireAuth(httpx.RequireJSONRequest(s.handleLogout))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/auth/logout-all", s.requireAuth(httpx.RequireJSONRequest(s.handleLogoutAll))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/me", s.requireAuth(s.handleMe)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me/leaderboard-optin", s.requireAuth(s.handleLeaderboardOptIn)).Methods(http.MethodPut)
 	s.router.Handle("/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})).Methods(http.MethodGet)
 
 	// Request ID is outermost so every log line and error response can reference it.

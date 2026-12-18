@@ -1,0 +1,292 @@
+package auth
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/adrinand/tabclash-api/internal/service"
+)
+
+type fakeAccountsStore struct {
+	createdID       []byte
+	createdUserID   uuid.UUID
+	createdAt       time.Time
+	createdExpires  time.Time
+	session         service.SessionUser
+	sessionErr      error
+	getSessionCalls int
+	touchedID       []byte
+	touchedLastSeen time.Time
+	touchedExpires  time.Time
+	touchedNow      time.Time
+	touchCalls      int
+	deletedID       []byte
+	deletedAllFor   uuid.UUID
+	user            service.User
+	identities      []service.Identity
+	accountErr      error
+	updatedOptIn    bool
+	updateCalls     int
+	updateErr       error
+}
+
+func (f *fakeAccountsStore) CreateSession(_ context.Context, id []byte, userID uuid.UUID, createdAt, expiresAt time.Time) error {
+	f.createdID = append([]byte(nil), id...)
+	f.createdUserID = userID
+	f.createdAt = createdAt
+	f.createdExpires = expiresAt
+	return nil
+}
+
+func (f *fakeAccountsStore) GetSessionUser(_ context.Context, id []byte, _ time.Time) (service.SessionUser, error) {
+	f.getSessionCalls++
+	if f.sessionErr != nil {
+		return service.SessionUser{}, f.sessionErr
+	}
+	if f.session.Session.ID == nil {
+		f.session.Session.ID = append([]byte(nil), id...)
+	}
+	return f.session, nil
+}
+
+func (f *fakeAccountsStore) TouchSession(_ context.Context, id []byte, lastSeenAt, expiresAt, now time.Time) error {
+	f.touchCalls++
+	f.touchedID = append([]byte(nil), id...)
+	f.touchedLastSeen = lastSeenAt
+	f.touchedExpires = expiresAt
+	f.touchedNow = now
+	return nil
+}
+
+func (f *fakeAccountsStore) DeleteSession(_ context.Context, id []byte) error {
+	f.deletedID = append([]byte(nil), id...)
+	return nil
+}
+
+func (f *fakeAccountsStore) DeleteSessionsForUser(_ context.Context, userID uuid.UUID) error {
+	f.deletedAllFor = userID
+	return nil
+}
+
+func (f *fakeAccountsStore) GetAccount(_ context.Context, _ uuid.UUID) (service.User, []service.Identity, error) {
+	if f.accountErr != nil {
+		return service.User{}, nil, f.accountErr
+	}
+	user := f.user
+	user.LeaderboardOptIn = f.updatedOptIn
+	return user, f.identities, nil
+}
+
+func (f *fakeAccountsStore) UpdateLeaderboardOptIn(_ context.Context, _ uuid.UUID, optIn bool) error {
+	f.updateCalls++
+	if f.updateErr != nil {
+		return f.updateErr
+	}
+	f.updatedOptIn = optIn
+	return nil
+}
+
+type fakeRatingsStore struct {
+	counts []service.PlacementCount
+	err    error
+}
+
+func (f *fakeRatingsStore) PlacementCounts(_ context.Context, _ uuid.UUID) ([]service.PlacementCount, error) {
+	return f.counts, f.err
+}
+
+func newTestService(accounts AccountsStore, ratings RatingsStore) *Service {
+	svc := NewService(accounts, ratings, 720*time.Hour, time.Hour)
+	svc.now = func() time.Time { return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) }
+	return svc
+}
+
+func TestCreateSessionStoresTokenHash(t *testing.T) {
+	accounts := &fakeAccountsStore{}
+	svc := newTestService(accounts, &fakeRatingsStore{})
+	svc.random = bytes.NewReader(bytes.Repeat([]byte{7}, service.SessionTokenBytes))
+	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	now := svc.now()
+
+	rawToken, expiresAt, err := svc.CreateSession(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("CreateSession() error = %v", err)
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(rawToken)
+	if err != nil || len(decoded) != service.SessionTokenBytes {
+		t.Fatalf("rawToken decode = %d bytes, err %v", len(decoded), err)
+	}
+	if rawToken == string(accounts.createdID) {
+		t.Error("raw token was stored directly as the session id")
+	}
+	if !bytes.Equal(accounts.createdID, HashToken(rawToken)) {
+		t.Error("stored session id is not the SHA-256 hash of the raw token")
+	}
+	if len(accounts.createdID) != 32 {
+		t.Errorf("stored session id length = %d, want 32", len(accounts.createdID))
+	}
+	if accounts.createdUserID != userID {
+		t.Errorf("created user = %v, want %v", accounts.createdUserID, userID)
+	}
+	if !accounts.createdAt.Equal(now) || !expiresAt.Equal(now.Add(720*time.Hour)) || !accounts.createdExpires.Equal(expiresAt) {
+		t.Errorf("timestamps = created %v expires %v, want now %v and now+ttl", accounts.createdAt, expiresAt, now)
+	}
+}
+
+func TestAuthenticateRejectsMalformedTokens(t *testing.T) {
+	accounts := &fakeAccountsStore{sessionErr: errors.New("store should not be called")}
+	svc := newTestService(accounts, &fakeRatingsStore{})
+
+	tokens := []string{
+		"",
+		"not base64!",
+		base64.RawURLEncoding.EncodeToString(make([]byte, 16)),
+		base64.RawURLEncoding.EncodeToString(make([]byte, 33)),
+	}
+	for _, token := range tokens {
+		if _, err := svc.Authenticate(context.Background(), token); !errors.Is(err, service.ErrUnauthenticated) {
+			t.Errorf("Authenticate(%q) error = %v, want ErrUnauthenticated", token, err)
+		}
+	}
+	if accounts.getSessionCalls != 0 {
+		t.Errorf("store GetSessionUser calls = %d, want 0", accounts.getSessionCalls)
+	}
+}
+
+func TestAuthenticateSlidesSessionAtMostOncePerRefreshInterval(t *testing.T) {
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	rawToken := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{3}, service.SessionTokenBytes))
+	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+
+	tests := []struct {
+		name          string
+		lastSeenAt    time.Time
+		wantRefreshed bool
+	}{
+		{name: "older than interval", lastSeenAt: now.Add(-2 * time.Hour), wantRefreshed: true},
+		{name: "exactly interval", lastSeenAt: now.Add(-time.Hour), wantRefreshed: true},
+		{name: "recent", lastSeenAt: now.Add(-30 * time.Minute), wantRefreshed: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accounts := &fakeAccountsStore{session: service.SessionUser{
+				Session: service.Session{ID: HashToken(rawToken), UserID: userID, ExpiresAt: now.Add(24 * time.Hour), LastSeenAt: tt.lastSeenAt},
+				User:    service.User{ID: userID, Name: "Ana"},
+			}}
+			svc := newTestService(accounts, &fakeRatingsStore{})
+			svc.now = func() time.Time { return now }
+
+			state, err := svc.Authenticate(context.Background(), rawToken)
+			if err != nil {
+				t.Fatalf("Authenticate() error = %v", err)
+			}
+			if state.User.ID != userID || state.User.Name != "Ana" {
+				t.Errorf("state.User = %+v", state.User)
+			}
+			if state.Refreshed != tt.wantRefreshed {
+				t.Errorf("Refreshed = %v, want %v", state.Refreshed, tt.wantRefreshed)
+			}
+			if tt.wantRefreshed {
+				if accounts.touchCalls != 1 {
+					t.Fatalf("TouchSession calls = %d, want 1", accounts.touchCalls)
+				}
+				if !accounts.touchedLastSeen.Equal(now) || !accounts.touchedExpires.Equal(now.Add(720*time.Hour)) || !accounts.touchedNow.Equal(now) {
+					t.Errorf("touched times = lastSeen %v expires %v now %v", accounts.touchedLastSeen, accounts.touchedExpires, accounts.touchedNow)
+				}
+				if !state.Session.LastSeenAt.Equal(now) || !state.Session.ExpiresAt.Equal(now.Add(720*time.Hour)) {
+					t.Errorf("state session not updated: %+v", state.Session)
+				}
+			} else if accounts.touchCalls != 0 {
+				t.Errorf("TouchSession calls = %d, want 0", accounts.touchCalls)
+			}
+		})
+	}
+}
+
+func TestAuthenticateRejectsExpiredOrRevokedSession(t *testing.T) {
+	svc := newTestService(&fakeAccountsStore{sessionErr: service.ErrUnauthenticated}, &fakeRatingsStore{})
+	rawToken := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{4}, service.SessionTokenBytes))
+	if _, err := svc.Authenticate(context.Background(), rawToken); !errors.Is(err, service.ErrUnauthenticated) {
+		t.Fatalf("Authenticate() error = %v, want ErrUnauthenticated", err)
+	}
+}
+
+func TestLogoutAndLogoutAll(t *testing.T) {
+	accounts := &fakeAccountsStore{}
+	svc := newTestService(accounts, &fakeRatingsStore{})
+	sessionID := []byte{1, 2, 3}
+	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+
+	if err := svc.Logout(context.Background(), sessionID); err != nil {
+		t.Fatalf("Logout() error = %v", err)
+	}
+	if !bytes.Equal(accounts.deletedID, sessionID) {
+		t.Errorf("deleted session = %v, want %v", accounts.deletedID, sessionID)
+	}
+	if err := svc.LogoutAll(context.Background(), userID); err != nil {
+		t.Fatalf("LogoutAll() error = %v", err)
+	}
+	if accounts.deletedAllFor != userID {
+		t.Errorf("deleted-all user = %v, want %v", accounts.deletedAllFor, userID)
+	}
+}
+
+func TestMeAndLeaderboardOptIn(t *testing.T) {
+	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	email := "ana@example.com"
+	counts := []service.PlacementCount{{Sport: "foosball", Format: "singles", Matches: PlacementMatchesRequired, Opponents: PlacementOpponentsRequired}}
+	accounts := &fakeAccountsStore{
+		user:       service.User{ID: userID, Name: "Ana", Email: &email, GeneralBoardStatus: "eligible"},
+		identities: []service.Identity{{Provider: "google"}},
+	}
+	ratings := &fakeRatingsStore{counts: counts}
+	svc := newTestService(accounts, ratings)
+
+	me, err := svc.Me(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("Me() error = %v", err)
+	}
+	if me.ID != userID || me.Name != "Ana" || len(me.Identities) != 1 {
+		t.Errorf("Me() = %+v", me)
+	}
+	if len(me.Placement) != 4 {
+		t.Fatalf("Placement entries = %d, want 4", len(me.Placement))
+	}
+	placementBySportFormat := make(map[string]service.PlacementProgress)
+	for _, entry := range me.Placement {
+		placementBySportFormat[entry.Sport+"/"+entry.Format] = entry
+		if entry.MatchesRequired != PlacementMatchesRequired || entry.OpponentsRequired != PlacementOpponentsRequired {
+			t.Errorf("placement requirements = %+v", entry)
+		}
+	}
+	if got := placementBySportFormat["foosball/singles"]; got.Matches != PlacementMatchesRequired || got.Opponents != PlacementOpponentsRequired || !got.Placed {
+		t.Errorf("foosball/singles placement = %+v, want placed", got)
+	}
+	if got := placementBySportFormat["foosball/doubles"]; got.Matches != 0 || got.Opponents != 0 || got.Placed {
+		t.Errorf("foosball/doubles placement = %+v, want unplaced zeroes", got)
+	}
+
+	updated, err := svc.UpdateLeaderboardOptIn(context.Background(), userID, true)
+	if err != nil {
+		t.Fatalf("UpdateLeaderboardOptIn() error = %v", err)
+	}
+	if accounts.updateCalls != 1 || !accounts.updatedOptIn || !updated.LeaderboardOptIn {
+		t.Errorf("opt-in update = calls %d updated %v me %+v", accounts.updateCalls, accounts.updatedOptIn, updated)
+	}
+
+	accounts.updateErr = errors.New("db unavailable")
+	if _, err := svc.UpdateLeaderboardOptIn(context.Background(), userID, false); err == nil {
+		t.Error("UpdateLeaderboardOptIn() error = nil, want error")
+	}
+
+	ratings.err = errors.New("ratings unavailable")
+	if _, err := svc.Me(context.Background(), userID); err == nil {
+		t.Error("Me() ratings error = nil, want error")
+	}
+}

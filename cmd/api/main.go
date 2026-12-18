@@ -13,6 +13,8 @@ import (
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/db"
 	"github.com/adrinand/tabclash-api/internal/server"
+	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
+	"github.com/adrinand/tabclash-api/internal/store"
 )
 
 func main() {
@@ -43,7 +45,10 @@ func run() int {
 	}
 	defer pool.Close()
 
-	srv := server.New(cfg, logger)
+	accountsStore := store.NewAccountsStore(pool)
+	ratingsStore := store.NewRatingsStore(pool)
+	authService := authservice.NewService(accountsStore, ratingsStore, cfg.SessionTTL, cfg.SessionRefreshInterval)
+	srv := server.New(cfg, logger, authService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),
