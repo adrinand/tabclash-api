@@ -13,6 +13,9 @@ import (
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/db"
 	"github.com/adrinand/tabclash-api/internal/server"
+	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
+	"github.com/adrinand/tabclash-api/internal/service/placement"
+	"github.com/adrinand/tabclash-api/internal/store"
 )
 
 func main() {
@@ -35,15 +38,51 @@ func run() int {
 	defer stop()
 
 	startupCtx, cancelStartup := context.WithTimeout(ctx, cfg.RequestTimeout)
-	pool, err := db.Open(startupCtx, cfg.DatabaseURL)
-	cancelStartup()
+	pool, err := db.OpenConnection(startupCtx, cfg.DatabaseURL)
 	if err != nil {
+		cancelStartup()
 		logger.Error("database connection failed", "error", err)
 		return 1
 	}
 	defer pool.Close()
 
-	srv := server.New(cfg, logger)
+	providers := map[string]*authservice.OIDCProvider{}
+	if cfg.GoogleOIDC.Enabled() {
+		provider, err := authservice.NewOIDCProvider(startupCtx, authservice.GoogleOIDCProviderConfig(
+			cfg.GoogleOIDC.IssuerURL,
+			cfg.GoogleOIDC.ClientID,
+			cfg.GoogleOIDC.ClientSecret,
+			cfg.GoogleOIDC.RedirectURL,
+		))
+		if err != nil {
+			cancelStartup()
+			logger.Error("OIDC provider setup failed", "provider", "google", "error", err)
+			return 1
+		}
+		providers["google"] = provider
+	}
+	if cfg.SlackOIDC.Enabled() {
+		provider, err := authservice.NewOIDCProvider(startupCtx, authservice.SlackOIDCProviderConfig(
+			cfg.SlackOIDC.IssuerURL,
+			cfg.SlackOIDC.ClientID,
+			cfg.SlackOIDC.ClientSecret,
+			cfg.SlackOIDC.RedirectURL,
+		))
+		if err != nil {
+			cancelStartup()
+			logger.Error("OIDC provider setup failed", "provider", "slack", "error", err)
+			return 1
+		}
+		providers["slack"] = provider
+	}
+	cancelStartup()
+
+	accountsStore := store.NewAccountsStore(pool)
+	ratingsStore := store.NewRatingsStore(pool)
+	placementService := placement.NewService(ratingsStore)
+	authService := authservice.NewService(accountsStore, placementService, cfg.SessionTTL, cfg.SessionRefreshInterval)
+	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
+	srv := server.New(cfg, logger, authService, oidcService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),

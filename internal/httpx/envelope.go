@@ -7,15 +7,17 @@ import (
 
 // Error codes used in the API error envelope.
 const (
-	CodeValidationError  = "validation_error"
-	CodeUnauthorized     = "unauthorized"
-	CodeNotFound         = "not_found"
-	CodeMethodNotAllowed = "method_not_allowed"
-	CodeConflict         = "conflict"
-	CodePayloadTooLarge  = "payload_too_large"
-	CodeRateLimited      = "rate_limited"
-	CodeTimeout          = "timeout"
-	CodeInternalError    = "internal_error"
+	CodeValidationError    = "validation_error"
+	CodeUnauthorized       = "unauthorized"
+	CodeForbidden          = "forbidden"
+	CodeNotFound           = "not_found"
+	CodeMethodNotAllowed   = "method_not_allowed"
+	CodeConflict           = "conflict"
+	CodePayloadTooLarge    = "payload_too_large"
+	CodeRateLimited        = "rate_limited"
+	CodeTimeout            = "timeout"
+	CodeServiceUnavailable = "service_unavailable"
+	CodeInternalError      = "internal_error"
 )
 
 // ErrorDetail is the machine-readable error payload.
@@ -44,4 +46,9 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 // WriteError writes the standard error envelope with the given status, code, and message.
 func WriteError(w http.ResponseWriter, status int, code, message string) {
 	WriteJSON(w, status, ErrorResponse{Error: ErrorDetail{Code: code, Message: message}})
+}
+
+// WriteUnauthorized writes the standard no-session error response.
+func WriteUnauthorized(w http.ResponseWriter) {
+	WriteError(w, http.StatusUnauthorized, CodeUnauthorized, "No session")
 }
