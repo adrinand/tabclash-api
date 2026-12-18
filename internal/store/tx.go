@@ -8,9 +8,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// DBTX is the query/exec surface shared by a pool and a transaction. Services
-// use stores rather than this interface directly; it exists so logical stores
-// can participate in a transaction coordinated by a service.
+// DBTX is the query/exec surface shared by a pool and a transaction, so the
+// same store queries run against either.
 type DBTX interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)

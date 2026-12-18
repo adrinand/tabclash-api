@@ -26,20 +26,6 @@ func NewAccountsStore(pool *pgxpool.Pool) *AccountsStore {
 	return &AccountsStore{db: pool, tx: NewTxRunner(pool)}
 }
 
-// WithDB returns a store bound to an existing transaction or executor. The
-// caller owns the transaction boundary; transaction-required methods execute
-// directly on the supplied DBTX when this store was created via WithDB.
-func (s *AccountsStore) WithDB(db DBTX) *AccountsStore {
-	return &AccountsStore{db: db}
-}
-
-func (s *AccountsStore) withTx(ctx context.Context, fn func(DBTX) error) error {
-	if s.tx != nil {
-		return s.tx.WithTx(ctx, fn)
-	}
-	return fn(s.db)
-}
-
 // CreateSession inserts a session row with the token hash as its id.
 func (s *AccountsStore) CreateSession(ctx context.Context, id []byte, userID uuid.UUID, createdAt, expiresAt time.Time) error {
 	_, err := s.db.Exec(ctx, `
@@ -241,7 +227,7 @@ func (s *AccountsStore) FindUserByEmail(ctx context.Context, email string) (serv
 // CreateUserWithIdentity inserts a new user and its provider identity
 // atomically. Unique-violation races are returned as service.ErrConflict.
 func (s *AccountsStore) CreateUserWithIdentity(ctx context.Context, userID, identityID uuid.UUID, name, email string, avatar *string, provider, subject string) error {
-	err := s.withTx(ctx, func(db DBTX) error {
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		if _, err := db.Exec(ctx, `
 			INSERT INTO users (id, name, email, avatar)
 			VALUES ($1, $2, $3, $4)

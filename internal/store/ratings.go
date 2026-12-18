@@ -18,11 +18,6 @@ func NewRatingsStore(db DBTX) *RatingsStore {
 	return &RatingsStore{db: db}
 }
 
-// WithDB returns a store bound to an existing transaction or executor.
-func (s *RatingsStore) WithDB(db DBTX) *RatingsStore {
-	return &RatingsStore{db: db}
-}
-
 // PlacementCounts returns valid, non-excluded match and distinct opposing
 // player counts grouped by sport and format.
 func (s *RatingsStore) PlacementCounts(ctx context.Context, userID uuid.UUID) ([]service.PlacementCount, error) {
