@@ -92,24 +92,28 @@ func (f *fakeAccountsStore) UpdateLeaderboardOptIn(_ context.Context, _ uuid.UUI
 	return nil
 }
 
-type fakeRatingsStore struct {
-	counts []service.PlacementCount
-	err    error
+type fakePlacementService struct {
+	progress []service.PlacementProgress
+	err      error
+	userID   uuid.UUID
+	calls    int
 }
 
-func (f *fakeRatingsStore) PlacementCounts(_ context.Context, _ uuid.UUID) ([]service.PlacementCount, error) {
-	return f.counts, f.err
+func (f *fakePlacementService) Progress(_ context.Context, userID uuid.UUID) ([]service.PlacementProgress, error) {
+	f.calls++
+	f.userID = userID
+	return f.progress, f.err
 }
 
-func newTestService(accounts AccountsStore, ratings RatingsStore) *Service {
-	svc := NewService(accounts, ratings, 720*time.Hour, time.Hour)
+func newTestService(accounts AccountsStore, placement PlacementService) *Service {
+	svc := NewService(accounts, placement, 720*time.Hour, time.Hour)
 	svc.now = func() time.Time { return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) }
 	return svc
 }
 
 func TestCreateSessionStoresTokenHash(t *testing.T) {
 	accounts := &fakeAccountsStore{}
-	svc := newTestService(accounts, &fakeRatingsStore{})
+	svc := newTestService(accounts, &fakePlacementService{})
 	svc.random = bytes.NewReader(bytes.Repeat([]byte{7}, service.SessionTokenBytes))
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	now := svc.now()
@@ -141,7 +145,7 @@ func TestCreateSessionStoresTokenHash(t *testing.T) {
 
 func TestAuthenticateRejectsMalformedTokens(t *testing.T) {
 	accounts := &fakeAccountsStore{sessionErr: errors.New("store should not be called")}
-	svc := newTestService(accounts, &fakeRatingsStore{})
+	svc := newTestService(accounts, &fakePlacementService{})
 
 	tokens := []string{
 		"",
@@ -179,7 +183,7 @@ func TestAuthenticateSlidesSessionAtMostOncePerRefreshInterval(t *testing.T) {
 				Session: service.Session{ID: HashToken(rawToken), UserID: userID, ExpiresAt: now.Add(24 * time.Hour), LastSeenAt: tt.lastSeenAt},
 				User:    service.User{ID: userID, Name: "Ana"},
 			}}
-			svc := newTestService(accounts, &fakeRatingsStore{})
+			svc := newTestService(accounts, &fakePlacementService{})
 			svc.now = func() time.Time { return now }
 
 			state, err := svc.Authenticate(context.Background(), rawToken)
@@ -210,7 +214,7 @@ func TestAuthenticateSlidesSessionAtMostOncePerRefreshInterval(t *testing.T) {
 }
 
 func TestAuthenticateRejectsExpiredOrRevokedSession(t *testing.T) {
-	svc := newTestService(&fakeAccountsStore{sessionErr: service.ErrUnauthenticated}, &fakeRatingsStore{})
+	svc := newTestService(&fakeAccountsStore{sessionErr: service.ErrUnauthenticated}, &fakePlacementService{})
 	rawToken := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{4}, service.SessionTokenBytes))
 	if _, err := svc.Authenticate(context.Background(), rawToken); !errors.Is(err, service.ErrUnauthenticated) {
 		t.Fatalf("Authenticate() error = %v, want ErrUnauthenticated", err)
@@ -219,7 +223,7 @@ func TestAuthenticateRejectsExpiredOrRevokedSession(t *testing.T) {
 
 func TestLogoutAndLogoutAll(t *testing.T) {
 	accounts := &fakeAccountsStore{}
-	svc := newTestService(accounts, &fakeRatingsStore{})
+	svc := newTestService(accounts, &fakePlacementService{})
 	sessionID := []byte{1, 2, 3}
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 
@@ -240,13 +244,18 @@ func TestLogoutAndLogoutAll(t *testing.T) {
 func TestMeAndLeaderboardOptIn(t *testing.T) {
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	email := "ana@example.com"
-	counts := []service.PlacementCount{{Sport: "foosball", Format: "singles", Matches: PlacementMatchesRequired, Opponents: PlacementOpponentsRequired}}
+	placement := []service.PlacementProgress{
+		{Sport: "foosball", Format: "singles", Matches: 3, Opponents: 2, MatchesRequired: 10, OpponentsRequired: 5},
+		{Sport: "foosball", Format: "doubles", Matches: 0, Opponents: 0, MatchesRequired: 10, OpponentsRequired: 5},
+		{Sport: "table_tennis", Format: "singles", Matches: 0, Opponents: 0, MatchesRequired: 10, OpponentsRequired: 5},
+		{Sport: "table_tennis", Format: "doubles", Matches: 0, Opponents: 0, MatchesRequired: 10, OpponentsRequired: 5},
+	}
 	accounts := &fakeAccountsStore{
 		user:       service.User{ID: userID, Name: "Ana", Email: &email, GeneralBoardStatus: "eligible"},
 		identities: []service.Identity{{Provider: "google"}},
 	}
-	ratings := &fakeRatingsStore{counts: counts}
-	svc := newTestService(accounts, ratings)
+	progress := &fakePlacementService{progress: placement}
+	svc := newTestService(accounts, progress)
 
 	me, err := svc.Me(context.Background(), userID)
 	if err != nil {
@@ -255,21 +264,16 @@ func TestMeAndLeaderboardOptIn(t *testing.T) {
 	if me.ID != userID || me.Name != "Ana" || len(me.Identities) != 1 {
 		t.Errorf("Me() = %+v", me)
 	}
-	if len(me.Placement) != 4 {
-		t.Fatalf("Placement entries = %d, want 4", len(me.Placement))
+	if progress.calls != 1 || progress.userID != userID {
+		t.Errorf("Progress calls = %d user = %v, want 1 for %v", progress.calls, progress.userID, userID)
 	}
-	placementBySportFormat := make(map[string]service.PlacementProgress)
-	for _, entry := range me.Placement {
-		placementBySportFormat[entry.Sport+"/"+entry.Format] = entry
-		if entry.MatchesRequired != PlacementMatchesRequired || entry.OpponentsRequired != PlacementOpponentsRequired {
-			t.Errorf("placement requirements = %+v", entry)
+	if len(me.Placement) != len(placement) {
+		t.Fatalf("Placement entries = %d, want %d", len(me.Placement), len(placement))
+	}
+	for i := range placement {
+		if me.Placement[i] != placement[i] {
+			t.Errorf("Placement[%d] = %+v, want %+v", i, me.Placement[i], placement[i])
 		}
-	}
-	if got := placementBySportFormat["foosball/singles"]; got.Matches != PlacementMatchesRequired || got.Opponents != PlacementOpponentsRequired || !got.Placed {
-		t.Errorf("foosball/singles placement = %+v, want placed", got)
-	}
-	if got := placementBySportFormat["foosball/doubles"]; got.Matches != 0 || got.Opponents != 0 || got.Placed {
-		t.Errorf("foosball/doubles placement = %+v, want unplaced zeroes", got)
 	}
 
 	updated, err := svc.UpdateLeaderboardOptIn(context.Background(), userID, true)
@@ -279,14 +283,20 @@ func TestMeAndLeaderboardOptIn(t *testing.T) {
 	if accounts.updateCalls != 1 || !accounts.updatedOptIn || !updated.LeaderboardOptIn {
 		t.Errorf("opt-in update = calls %d updated %v me %+v", accounts.updateCalls, accounts.updatedOptIn, updated)
 	}
+	if progress.calls != 2 || progress.userID != userID {
+		t.Errorf("Progress calls after opt-in update = %d user = %v, want 2 for %v", progress.calls, progress.userID, userID)
+	}
+	if len(updated.Placement) != len(placement) {
+		t.Errorf("updated Placement = %+v, want %d entries", updated.Placement, len(placement))
+	}
 
 	accounts.updateErr = errors.New("db unavailable")
 	if _, err := svc.UpdateLeaderboardOptIn(context.Background(), userID, false); err == nil {
 		t.Error("UpdateLeaderboardOptIn() error = nil, want error")
 	}
 
-	ratings.err = errors.New("ratings unavailable")
+	progress.err = errors.New("placement unavailable")
 	if _, err := svc.Me(context.Background(), userID); err == nil {
-		t.Error("Me() ratings error = nil, want error")
+		t.Error("Me() placement error = nil, want error")
 	}
 }

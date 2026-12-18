@@ -316,7 +316,7 @@ func newOIDCTestService(t *testing.T, mock *mockOIDCProvider, oidcStore *fakeOID
 		t.Fatalf("NewOIDCProvider() error = %v", err)
 	}
 	sessionStore := &fakeAccountsStore{}
-	sessions := NewService(sessionStore, &fakeRatingsStore{}, 720*time.Hour, time.Hour)
+	sessions := NewService(sessionStore, &fakePlacementService{}, 720*time.Hour, time.Hour)
 	service := NewOIDCService(oidcStore, sessions, map[string]*OIDCProvider{"google": provider}, NewMemoryOIDCStateStore())
 	return service, sessionStore
 }
@@ -328,7 +328,7 @@ func newSlackOIDCTestService(t *testing.T, mock *mockOIDCProvider, oidcStore *fa
 		t.Fatalf("NewOIDCProvider() error = %v", err)
 	}
 	sessionStore := &fakeAccountsStore{}
-	sessions := NewService(sessionStore, &fakeRatingsStore{}, 720*time.Hour, time.Hour)
+	sessions := NewService(sessionStore, &fakePlacementService{}, 720*time.Hour, time.Hour)
 	service := NewOIDCService(oidcStore, sessions, map[string]*OIDCProvider{"slack": provider}, NewMemoryOIDCStateStore())
 	return service, sessionStore
 }
@@ -405,7 +405,7 @@ func TestOIDCStartBuildsPKCEAuthorizationURL(t *testing.T) {
 	if _, _, err := service.Start(context.Background(), "github"); !errors.Is(err, svcroot.ErrNotFound) {
 		t.Errorf("Start(unknown) error = %v, want svcroot.ErrNotFound", err)
 	}
-	disabled := NewOIDCService(newFakeOIDCStore(), NewService(&fakeAccountsStore{}, &fakeRatingsStore{}, time.Hour, time.Minute), nil, nil)
+	disabled := NewOIDCService(newFakeOIDCStore(), NewService(&fakeAccountsStore{}, &fakePlacementService{}, time.Hour, time.Minute), nil, nil)
 	if _, _, err := disabled.Start(context.Background(), "google"); !errors.Is(err, svcroot.ErrUnavailable) {
 		t.Errorf("Start(disabled) error = %v, want svcroot.ErrUnavailable", err)
 	}
@@ -664,7 +664,7 @@ func TestOIDCCallbackRejectsInvalidFlowAndTokens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Slack provider error = %v", err)
 		}
-		service := NewOIDCService(newFakeOIDCStore(), NewService(&fakeAccountsStore{}, &fakeRatingsStore{}, 720*time.Hour, time.Hour), map[string]*OIDCProvider{
+		service := NewOIDCService(newFakeOIDCStore(), NewService(&fakeAccountsStore{}, &fakePlacementService{}, 720*time.Hour, time.Hour), map[string]*OIDCProvider{
 			"google": googleProvider,
 			"slack":  slackProvider,
 		}, NewMemoryOIDCStateStore())
@@ -927,7 +927,7 @@ func TestOIDCSlackExistingIdentityAndCrossProviderMerge(t *testing.T) {
 			t.Fatalf("Slack provider error = %v", err)
 		}
 		sessionStore := &fakeAccountsStore{}
-		sessions := NewService(sessionStore, &fakeRatingsStore{}, 720*time.Hour, time.Hour)
+		sessions := NewService(sessionStore, &fakePlacementService{}, 720*time.Hour, time.Hour)
 		oidcStore := newFakeOIDCStore()
 		service := NewOIDCService(oidcStore, sessions, map[string]*OIDCProvider{
 			"google": googleProvider,

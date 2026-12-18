@@ -12,6 +12,7 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/service"
 	authsvc "github.com/adrinand/tabclash-api/internal/service/auth"
+	placementsvc "github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -35,7 +36,12 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Ana')`, userID)
 
-	svc := authsvc.NewService(store.NewAccountsStore(pool), store.NewRatingsStore(pool), 720*time.Hour, time.Hour)
+	svc := authsvc.NewService(
+		store.NewAccountsStore(pool),
+		placementsvc.NewService(store.NewRatingsStore(pool)),
+		720*time.Hour,
+		time.Hour,
+	)
 	rawToken, expiresAt, err := svc.CreateSession(ctx, userID)
 	if err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
@@ -236,7 +242,12 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 		t.Fatalf("query rating snapshot before: %v", err)
 	}
 
-	svc := authsvc.NewService(store.NewAccountsStore(pool), store.NewRatingsStore(pool), 720*time.Hour, time.Hour)
+	svc := authsvc.NewService(
+		store.NewAccountsStore(pool),
+		placementsvc.NewService(store.NewRatingsStore(pool)),
+		720*time.Hour,
+		time.Hour,
+	)
 	me, err := svc.Me(ctx, user1)
 	if err != nil {
 		t.Fatalf("Me() error = %v", err)
@@ -256,7 +267,7 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	progress := make(map[string]service.PlacementProgress)
 	for _, entry := range me.Placement {
 		progress[entry.Sport+"/"+entry.Format] = entry
-		if entry.MatchesRequired != authsvc.PlacementMatchesRequired || entry.OpponentsRequired != authsvc.PlacementOpponentsRequired {
+		if entry.MatchesRequired != placementsvc.MatchesRequired || entry.OpponentsRequired != placementsvc.OpponentsRequired {
 			t.Errorf("placement requirements = %+v", entry)
 		}
 	}

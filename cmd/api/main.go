@@ -14,6 +14,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/db"
 	"github.com/adrinand/tabclash-api/internal/server"
 	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
+	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -78,7 +79,8 @@ func run() int {
 
 	accountsStore := store.NewAccountsStore(pool)
 	ratingsStore := store.NewRatingsStore(pool)
-	authService := authservice.NewService(accountsStore, ratingsStore, cfg.SessionTTL, cfg.SessionRefreshInterval)
+	placementService := placement.NewService(ratingsStore)
+	authService := authservice.NewService(accountsStore, placementService, cfg.SessionTTL, cfg.SessionRefreshInterval)
 	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
 	srv := server.New(cfg, logger, authService, oidcService)
 	httpServer := &http.Server{
