@@ -26,7 +26,7 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 		_, _ = ternMigrate(cleanupCtx, databaseURL, "0")
 	})
 
-	pool, err := Open(ctx, databaseURL)
+	pool, err := OpenConnection(ctx, databaseURL)
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}
@@ -163,7 +163,7 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 		_, _ = ternMigrate(cleanupCtx, databaseURL, "0")
 	})
 
-	pool, err := Open(ctx, databaseURL)
+	pool, err := OpenConnection(ctx, databaseURL)
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}

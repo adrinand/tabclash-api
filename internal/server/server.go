@@ -78,13 +78,12 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/health", s.handleHealth).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/auth/{provider}/start", s.handleOIDCStart).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/auth/{provider}/callback", s.handleOIDCCallback).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/auth/logout", s.requireAuth(httpx.RequireJSONRequest(s.handleLogout))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/auth/logout-all", s.requireAuth(httpx.RequireJSONRequest(s.handleLogoutAll))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/me", s.requireAuth(s.handleMe)).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/me/leaderboard-optin", s.requireAuth(s.handleLeaderboardOptIn)).Methods(http.MethodPut)
+	s.router.HandleFunc("/api/auth/logout", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogout))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/auth/logout-all", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogoutAll))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(s.handleMe)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me/leaderboard-optin", s.requireAuthMiddleware(s.handleLeaderboardOptIn)).Methods(http.MethodPut)
 	s.router.Handle("/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})).Methods(http.MethodGet)
 
-	// Request ID is outermost so every log line and error response can reference it.
 	var h http.Handler = s.router
 	h = s.timeoutMiddleware(h)
 	h = s.recoverMiddleware(h)

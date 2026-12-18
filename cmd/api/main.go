@@ -37,7 +37,7 @@ func run() int {
 	defer stop()
 
 	startupCtx, cancelStartup := context.WithTimeout(ctx, cfg.RequestTimeout)
-	pool, err := db.Open(startupCtx, cfg.DatabaseURL)
+	pool, err := db.OpenConnection(startupCtx, cfg.DatabaseURL)
 	if err != nil {
 		cancelStartup()
 		logger.Error("database connection failed", "error", err)

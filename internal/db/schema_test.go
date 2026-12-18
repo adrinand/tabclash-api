@@ -123,7 +123,7 @@ func TestSchemaMigrations(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()
 
-	pool, err := Open(ctx, databaseURL)
+	pool, err := OpenConnection(ctx, databaseURL)
 	if err != nil {
 		t.Fatalf("Open(): %v", err)
 	}

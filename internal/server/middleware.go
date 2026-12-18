@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/httpx"
+	"github.com/adrinand/tabclash-api/internal/service"
 )
 
 const requestIDHeader = "X-Request-ID"
@@ -34,6 +35,31 @@ func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 		ctx := httpx.WithRequestID(r.Context(), id)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *Server) requireAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rawToken := sessionTokenFromRequest(r)
+		if rawToken == "" || s.auth == nil {
+			httpx.WriteUnauthorized(w)
+			return
+		}
+
+		state, err := s.auth.Authenticate(r.Context(), rawToken)
+		if err != nil {
+			if errors.Is(err, service.ErrUnauthenticated) {
+				clearSessionCookie(w)
+			}
+			s.writeServiceError(w, r, err)
+			return
+		}
+
+		if state.Refreshed {
+			setSessionCookie(w, rawToken, state.Session.ExpiresAt)
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		next(w, r.WithContext(withAuthState(r.Context(), state)))
+	}
 }
 
 type statusRecorder struct {

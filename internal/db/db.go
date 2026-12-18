@@ -8,8 +8,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Open creates a pgx connection pool and verifies connectivity with a ping.
-func Open(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+// OpenConnection creates a pgx connection pool and verifies connectivity with a ping.
+func OpenConnection(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	poolConfig, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		// Do not wrap the parser error: it can contain the connection string.
