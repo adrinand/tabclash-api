@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -17,16 +18,26 @@ import (
 // account preferences.
 type AccountsStore struct {
 	db DBTX
+	tx *TxRunner
 }
 
 // NewAccountsStore constructs an AccountsStore over pool.
 func NewAccountsStore(pool *pgxpool.Pool) *AccountsStore {
-	return &AccountsStore{db: pool}
+	return &AccountsStore{db: pool, tx: NewTxRunner(pool)}
 }
 
-// WithDB returns a store bound to an existing transaction or executor.
+// WithDB returns a store bound to an existing transaction or executor. The
+// caller owns the transaction boundary; transaction-required methods execute
+// directly on the supplied DBTX when this store was created via WithDB.
 func (s *AccountsStore) WithDB(db DBTX) *AccountsStore {
 	return &AccountsStore{db: db}
+}
+
+func (s *AccountsStore) withTx(ctx context.Context, fn func(DBTX) error) error {
+	if s.tx != nil {
+		return s.tx.WithTx(ctx, fn)
+	}
+	return fn(s.db)
 }
 
 // CreateSession inserts a session row with the token hash as its id.
@@ -192,4 +203,73 @@ func (s *AccountsStore) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.
 		return service.ErrUnauthenticated
 	}
 	return nil
+}
+
+// FindUserByIdentity returns the user linked to provider+subject.
+func (s *AccountsStore) FindUserByIdentity(ctx context.Context, provider, subject string) (service.User, bool, error) {
+	user, err := scanUser(s.db.QueryRow(ctx, `
+		SELECT u.id, u.name, u.email, u.avatar, u.leaderboard_opt_in, u.general_board_status, u.is_platform_admin
+		FROM identities i
+		JOIN users u ON u.id = i.user_id
+		WHERE i.provider = $1 AND i.subject = $2 AND u.deleted_at IS NULL
+	`, provider, subject))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return service.User{}, false, nil
+		}
+		return service.User{}, false, err
+	}
+	return user, true, nil
+}
+
+// FindUserByEmail returns the non-deleted user with email.
+func (s *AccountsStore) FindUserByEmail(ctx context.Context, email string) (service.User, bool, error) {
+	user, err := scanUser(s.db.QueryRow(ctx, `
+		SELECT id, name, email, avatar, leaderboard_opt_in, general_board_status, is_platform_admin
+		FROM users
+		WHERE lower(email) = lower($1) AND deleted_at IS NULL
+	`, email))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return service.User{}, false, nil
+		}
+		return service.User{}, false, err
+	}
+	return user, true, nil
+}
+
+// CreateUserWithIdentity inserts a new user and its provider identity
+// atomically. Unique-violation races are returned as service.ErrConflict.
+func (s *AccountsStore) CreateUserWithIdentity(ctx context.Context, userID, identityID uuid.UUID, name, email string, avatar *string, provider, subject string) error {
+	err := s.withTx(ctx, func(db DBTX) error {
+		if _, err := db.Exec(ctx, `
+			INSERT INTO users (id, name, email, avatar)
+			VALUES ($1, $2, $3, $4)
+		`, userID, name, email, avatar); err != nil {
+			return err
+		}
+		_, err := db.Exec(ctx, `
+			INSERT INTO identities (id, user_id, provider, subject)
+			VALUES ($1, $2, $3, $4)
+		`, identityID, userID, provider, subject)
+		return err
+	})
+	if err != nil && isUniqueViolation(err) {
+		return service.ErrConflict
+	}
+	return err
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+// CreateMergeToken stores a hashed pending merge token.
+func (s *AccountsStore) CreateMergeToken(ctx context.Context, id uuid.UUID, tokenHash []byte, provider, subject string, targetUserID uuid.UUID, createdAt, expiresAt time.Time) error {
+	_, err := s.db.Exec(ctx, `
+		INSERT INTO merge_tokens (id, token_hash, provider, subject, target_user_id, expires_at, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, id, tokenHash, provider, subject, targetUserID, expiresAt, createdAt)
+	return err
 }

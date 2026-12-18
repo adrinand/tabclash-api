@@ -72,6 +72,8 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
 | `SESSION_TTL` | `720h` | Session lifetime |
 | `SESSION_REFRESH_INTERVAL` | `1h` | Minimum interval between sliding session refreshes |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URL` | unset / unset / `http://localhost:5173/auth/callback/google` | Google OIDC client; leave ID and secret blank to disable sign-in locally |
+| `GOOGLE_ISSUER_URL` | `https://accounts.google.com` | Optional Google OIDC issuer override |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_PORT` | `tabclash` / `tabclash` / `tabclash` / `5432` | Local Compose database credentials and host port |
 | `TEST_DATABASE_URL` | unset | Optional Postgres integration test database; name must end in `_test` |
 
@@ -83,6 +85,8 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `PUT /api/me/leaderboard-optin` — update opt-in state (session cookie, JSON body)
 - `POST /api/auth/logout` — revoke the current session (session cookie)
 - `POST /api/auth/logout-all` — revoke every session for the user (session cookie)
+- `GET /api/auth/google/start` — begin Google OIDC sign-in
+- `GET /api/auth/google/callback` — complete Google OIDC sign-in
 
 ## Tests
 

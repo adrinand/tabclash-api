@@ -87,3 +87,16 @@ type AuthState struct {
 	User      User
 	Refreshed bool
 }
+
+// OIDCLoginResult is either a new session or a pending merge confirmation.
+type OIDCLoginResult struct {
+	SessionToken     string
+	SessionExpiresAt time.Time
+	MergeToken       string
+	MergeEmail       string
+}
+
+// PendingMerge reports whether the login must be confirmed as a merge.
+func (r OIDCLoginResult) PendingMerge() bool {
+	return r.MergeToken != ""
+}

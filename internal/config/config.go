@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -18,7 +19,21 @@ const (
 	DefaultShutdownTimeout        = 10 * time.Second
 	DefaultSessionTTL             = 720 * time.Hour
 	DefaultSessionRefreshInterval = time.Hour
+	DefaultGoogleRedirectURL      = "http://localhost:5173/auth/callback/google"
 )
+
+// OIDCConfig holds one OIDC identity provider's settings.
+type OIDCConfig struct {
+	IssuerURL    string
+	ClientID     string
+	ClientSecret string
+	RedirectURL  string
+}
+
+// Enabled reports whether the provider has OIDC client credentials configured.
+func (c OIDCConfig) Enabled() bool {
+	return c.ClientID != "" || c.ClientSecret != ""
+}
 
 // Config holds the API configuration loaded from environment variables.
 type Config struct {
@@ -30,6 +45,7 @@ type Config struct {
 	ShutdownTimeout        time.Duration
 	SessionTTL             time.Duration
 	SessionRefreshInterval time.Duration
+	GoogleOIDC             OIDCConfig
 }
 
 // LoadFromEnv loads configuration from the process environment.
@@ -54,6 +70,9 @@ func Load(getenv lookupFunc) (Config, error) {
 	}
 
 	var problems []string
+
+	requireHTTPS := strings.TrimSpace(getenv("ENV")) == "prod"
+	cfg.GoogleOIDC = loadOIDCConfig(getenv, "GOOGLE", "https://accounts.google.com", DefaultGoogleRedirectURL, requireHTTPS, &problems)
 
 	if cfg.DatabaseURL == "" {
 		problems = append(problems, "DATABASE_URL is required")
@@ -120,6 +139,57 @@ func Load(getenv lookupFunc) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func loadOIDCConfig(getenv lookupFunc, prefix, defaultIssuer, defaultRedirect string, requireHTTPS bool, problems *[]string) OIDCConfig {
+	issuer := strings.TrimSpace(getenv(prefix + "_ISSUER_URL"))
+	if issuer == "" {
+		issuer = defaultIssuer
+	}
+	clientID := strings.TrimSpace(getenv(prefix + "_CLIENT_ID"))
+	clientSecret := strings.TrimSpace(getenv(prefix + "_CLIENT_SECRET"))
+	redirectURL := strings.TrimSpace(getenv(prefix + "_REDIRECT_URL"))
+
+	validateURL := func(name, raw string) {
+		if raw == "" {
+			return
+		}
+		parsed, err := url.Parse(raw)
+		if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil ||
+			(parsed.Scheme != "http" && parsed.Scheme != "https") {
+			*problems = append(*problems, fmt.Sprintf("%s must be an absolute http(s) URL, got %q", name, raw))
+			return
+		}
+		if requireHTTPS && parsed.Scheme != "https" {
+			*problems = append(*problems, fmt.Sprintf("%s must use https in production, got %q", name, raw))
+		}
+	}
+	validateURL(prefix+"_ISSUER_URL", issuer)
+
+	cfg := OIDCConfig{
+		IssuerURL:    issuer,
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		RedirectURL:  redirectURL,
+	}
+	if !cfg.Enabled() {
+		return cfg
+	}
+	if redirectURL == "" {
+		redirectURL = defaultRedirect
+		cfg.RedirectURL = redirectURL
+	}
+	validateURL(prefix+"_REDIRECT_URL", redirectURL)
+	if clientID == "" {
+		*problems = append(*problems, prefix+"_CLIENT_ID is required when OIDC is configured")
+	}
+	if clientSecret == "" {
+		*problems = append(*problems, prefix+"_CLIENT_SECRET is required when OIDC is configured")
+	}
+	if redirectURL == "" {
+		*problems = append(*problems, prefix+"_REDIRECT_URL is required when OIDC is configured")
+	}
+	return cfg
 }
 
 func parseLogLevel(raw string) (slog.Level, error) {

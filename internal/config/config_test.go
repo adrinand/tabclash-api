@@ -46,6 +46,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Addr() != ":8080" {
 		t.Errorf("Addr() = %q, want :8080", cfg.Addr())
 	}
+	if cfg.GoogleOIDC.IssuerURL != "https://accounts.google.com" {
+		t.Errorf("GoogleOIDC.IssuerURL = %q, want Google issuer", cfg.GoogleOIDC.IssuerURL)
+	}
+	if cfg.GoogleOIDC.Enabled() {
+		t.Error("GoogleOIDC.Enabled() = true with no credentials")
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -127,6 +133,75 @@ func TestLoadRejectsPortOutOfRange(t *testing.T) {
 	}))
 	if err == nil || !strings.Contains(err.Error(), "PORT must be between 1 and 65535") {
 		t.Fatalf("Load() error = %v, want port range error", err)
+	}
+}
+
+func TestLoadGoogleOIDCConfig(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"GOOGLE_ISSUER_URL":    "https://issuer.example.com",
+		"GOOGLE_CLIENT_ID":     "google-client",
+		"GOOGLE_CLIENT_SECRET": "google-secret",
+		"GOOGLE_REDIRECT_URL":  "http://localhost:5173/auth/callback/google",
+	}))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.GoogleOIDC.Enabled() {
+		t.Fatal("GoogleOIDC.Enabled() = false, want true")
+	}
+	if cfg.GoogleOIDC.IssuerURL != "https://issuer.example.com" ||
+		cfg.GoogleOIDC.ClientID != "google-client" ||
+		cfg.GoogleOIDC.ClientSecret != "google-secret" ||
+		cfg.GoogleOIDC.RedirectURL != "http://localhost:5173/auth/callback/google" {
+		t.Errorf("GoogleOIDC = %+v", cfg.GoogleOIDC)
+	}
+}
+
+func TestLoadGoogleOIDCDefaultsRedirect(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"GOOGLE_CLIENT_ID":     "google-client",
+		"GOOGLE_CLIENT_SECRET": "google-secret",
+	}))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.GoogleOIDC.RedirectURL != DefaultGoogleRedirectURL {
+		t.Errorf("GoogleOIDC.RedirectURL = %q, want %q", cfg.GoogleOIDC.RedirectURL, DefaultGoogleRedirectURL)
+	}
+}
+
+func TestLoadRejectsHTTPOIDCInProduction(t *testing.T) {
+	_, err := Load(envMap(map[string]string{
+		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"ENV":                  "prod",
+		"GOOGLE_CLIENT_ID":     "google-client",
+		"GOOGLE_CLIENT_SECRET": "google-secret",
+		"GOOGLE_REDIRECT_URL":  "http://localhost:5173/auth/callback/google",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "GOOGLE_REDIRECT_URL must use https in production") {
+		t.Fatalf("Load() error = %v, want production https error", err)
+	}
+}
+
+func TestLoadRejectsIncompleteGoogleOIDCConfig(t *testing.T) {
+	_, err := Load(envMap(map[string]string{
+		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"GOOGLE_CLIENT_ID":    "google-client",
+		"GOOGLE_REDIRECT_URL": "not a url",
+	}))
+	if err == nil {
+		t.Fatal("Load() error = nil, want OIDC configuration error")
+	}
+	message := err.Error()
+	for _, fragment := range []string{
+		"GOOGLE_REDIRECT_URL must be an absolute http(s) URL",
+		"GOOGLE_CLIENT_SECRET is required when OIDC is configured",
+	} {
+		if !strings.Contains(message, fragment) {
+			t.Errorf("error %q does not contain %q", message, fragment)
+		}
 	}
 }
 

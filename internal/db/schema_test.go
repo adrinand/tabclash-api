@@ -765,6 +765,7 @@ func assertAccountConstraints(t *testing.T, pool *pgxpool.Pool) {
 
 	execOK(t, pool, `INSERT INTO users (id, name, email) VALUES ($1, 'Ana', 'ana@example.com')`, user1)
 	execFails(t, pool, `INSERT INTO users (id, name, email) VALUES ($1, 'Other', 'ana@example.com')`, uuid.NewString())
+	execFails(t, pool, `INSERT INTO users (id, name, email) VALUES ($1, 'Case Duplicate', 'ANA@example.com')`, uuid.NewString())
 
 	execOK(t, pool, `INSERT INTO users (id, name, email) VALUES ($1, 'Bob', NULL)`, user2)
 	execOK(t, pool, `INSERT INTO users (id, name, email) VALUES ($1, 'Carol', NULL)`, user3)

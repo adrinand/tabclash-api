@@ -32,6 +32,10 @@ services:
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-10s}
       SESSION_TTL: ${SESSION_TTL:-720h}
       SESSION_REFRESH_INTERVAL: ${SESSION_REFRESH_INTERVAL:-1h}
+      GOOGLE_ISSUER_URL: ${GOOGLE_ISSUER_URL:-https://accounts.google.com}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REDIRECT_URL: ${GOOGLE_REDIRECT_URL:-http://localhost:5173/auth/callback/google}
     ports:
       - "127.0.0.1:${PORT:-8080}:8080"
     depends_on:

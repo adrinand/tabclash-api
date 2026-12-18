@@ -26,11 +26,18 @@ type AuthService interface {
 	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (service.Me, error)
 }
 
+// OIDCService is the OIDC sign-in behavior consumed by HTTP handlers.
+type OIDCService interface {
+	Start(ctx context.Context, provider string) (authURL string, state string, err error)
+	Callback(ctx context.Context, provider, code, state string) (service.OIDCLoginResult, error)
+}
+
 // Server wires the HTTP router, middleware chain, and metrics registry.
 type Server struct {
 	cfg    config.Config
 	logger *slog.Logger
 	auth   AuthService
+	oidc   OIDCService
 
 	router *mux.Router
 
@@ -41,10 +48,10 @@ type Server struct {
 	handler http.Handler
 }
 
-// New constructs a Server with the health endpoint, account routes, metrics
-// endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger, auth AuthService) *Server {
-	s := &Server{cfg: cfg, logger: logger, auth: auth}
+// New constructs a Server with the health endpoint, account/OIDC routes,
+// metrics endpoint, and middleware chain.
+func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService) *Server {
+	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(
@@ -69,6 +76,8 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService) *Server {
 		httpx.WriteError(w, http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "Method not allowed")
 	})
 	s.router.HandleFunc("/api/health", s.handleHealth).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/{provider}/start", s.handleOIDCStart).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/{provider}/callback", s.handleOIDCCallback).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/auth/logout", s.requireAuth(httpx.RequireJSONRequest(s.handleLogout))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/auth/logout-all", s.requireAuth(httpx.RequireJSONRequest(s.handleLogoutAll))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/me", s.requireAuth(s.handleMe)).Methods(http.MethodGet)

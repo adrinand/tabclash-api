@@ -38,17 +38,35 @@ func run() int {
 
 	startupCtx, cancelStartup := context.WithTimeout(ctx, cfg.RequestTimeout)
 	pool, err := db.Open(startupCtx, cfg.DatabaseURL)
-	cancelStartup()
 	if err != nil {
+		cancelStartup()
 		logger.Error("database connection failed", "error", err)
 		return 1
 	}
 	defer pool.Close()
 
+	providers := map[string]*authservice.OIDCProvider{}
+	if cfg.GoogleOIDC.Enabled() {
+		provider, err := authservice.NewOIDCProvider(startupCtx, authservice.GoogleOIDCProviderConfig(
+			cfg.GoogleOIDC.IssuerURL,
+			cfg.GoogleOIDC.ClientID,
+			cfg.GoogleOIDC.ClientSecret,
+			cfg.GoogleOIDC.RedirectURL,
+		))
+		if err != nil {
+			cancelStartup()
+			logger.Error("OIDC provider setup failed", "provider", "google", "error", err)
+			return 1
+		}
+		providers["google"] = provider
+	}
+	cancelStartup()
+
 	accountsStore := store.NewAccountsStore(pool)
 	ratingsStore := store.NewRatingsStore(pool)
 	authService := authservice.NewService(accountsStore, ratingsStore, cfg.SessionTTL, cfg.SessionRefreshInterval)
-	srv := server.New(cfg, logger, authService)
+	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
+	srv := server.New(cfg, logger, authService, oidcService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),
