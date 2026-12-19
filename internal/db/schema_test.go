@@ -35,6 +35,7 @@ var schemaTables = []string{
 	"fraud_flags",
 	"slack_connections",
 	"notifications",
+	"audit_events",
 }
 
 func requireTestDatabaseURL(t *testing.T) string {
@@ -179,6 +180,7 @@ func TestSchemaMigrations(t *testing.T) {
 	assertSchemaIndexes(t, pool)
 	assertAccountConstraints(t, pool)
 	assertMatchesRatingsNotificationsConstraints(t, pool)
+	assertAuditEventConstraints(t, pool)
 	assertGroupHardPurgeCascades(t, pool)
 
 	runTern(t, databaseURL, "0")
@@ -265,6 +267,11 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "notifications", column: "status", dataType: "text", nullable: "NO", defaultPart: "'pending'"},
 		{table: "notifications", column: "read_at", dataType: "timestamp with time zone", nullable: "YES"},
 		{table: "notifications", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
+		{table: "audit_events", column: "id", dataType: "uuid", nullable: "NO"},
+		{table: "audit_events", column: "user_id", dataType: "uuid", nullable: "YES"},
+		{table: "audit_events", column: "type", dataType: "text", nullable: "NO"},
+		{table: "audit_events", column: "data", dataType: "jsonb", nullable: "NO", defaultPart: "'{}'"},
+		{table: "audit_events", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 	}
 	for _, want := range expectations {
 		var dataType, nullable, columnDefault string
@@ -311,6 +318,8 @@ func assertSchemaIndexes(t *testing.T, pool *pgxpool.Pool) {
 		"slack_connections_group_id_key",
 		"notifications_user_id_created_at_idx",
 		"notifications_match_id_idx",
+		"audit_events_user_id_created_at_idx",
+		"audit_events_type_created_at_idx",
 	}
 	var count int
 	if err := pool.QueryRow(ctx, `
@@ -668,6 +677,55 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 		VALUES ($1, $2, 'match_submitted', 'in_app', 'queued')
 	`, uuid.NewString(), user2)
 	execOK(t, pool, `UPDATE notifications SET read_at = now() WHERE id = $1`, notificationID)
+}
+
+func assertAuditEventConstraints(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+
+	userID := uuid.NewString()
+	execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Audit User')`, userID)
+
+	eventID := uuid.NewString()
+	execOK(t, pool, `
+		INSERT INTO audit_events (id, user_id, type)
+		VALUES ($1, $2, 'account_deleted')
+	`, eventID, userID)
+	var data string
+	var hasCreatedAt bool
+	if err := pool.QueryRow(ctx, `
+		SELECT data::text, created_at IS NOT NULL FROM audit_events WHERE id = $1
+	`, eventID).Scan(&data, &hasCreatedAt); err != nil {
+		t.Fatalf("query audit event defaults: %v", err)
+	}
+	if data != "{}" || !hasCreatedAt {
+		t.Errorf("audit event defaults = data %q has_created_at %v", data, hasCreatedAt)
+	}
+
+	execOK(t, pool, `
+		INSERT INTO audit_events (id, user_id, type, data)
+		VALUES ($1, $2, 'account_deleted', '{"reason":"test"}'::jsonb)
+	`, uuid.NewString(), userID)
+	execOK(t, pool, `
+		INSERT INTO audit_events (id, user_id, type)
+		VALUES ($1, NULL, 'account_deleted')
+	`, uuid.NewString())
+	execFails(t, pool, `
+		INSERT INTO audit_events (id, user_id, type)
+		VALUES ($1, $2, 'login_succeeded')
+	`, uuid.NewString(), userID)
+	execFails(t, pool, `
+		INSERT INTO audit_events (id, user_id, type, data)
+		VALUES ($1, $2, 'account_deleted', '[]'::jsonb)
+	`, uuid.NewString(), userID)
+	execFails(t, pool, `
+		INSERT INTO audit_events (id, user_id, type, data)
+		VALUES ($1, $2, 'account_deleted', '"text"'::jsonb)
+	`, uuid.NewString(), userID)
+	execFails(t, pool, `
+		INSERT INTO audit_events (id, user_id, type)
+		VALUES ($1, $2, 'account_deleted')
+	`, uuid.NewString(), uuid.NewString())
 }
 
 func assertGroupHardPurgeCascades(t *testing.T, pool *pgxpool.Pool) {

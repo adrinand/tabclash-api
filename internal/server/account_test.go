@@ -32,7 +32,12 @@ type fakeAccounts struct {
 		userID uuid.UUID
 		optIn  bool
 	}
-	optInErr error
+	optInErr    error
+	deleteCalls []struct {
+		userID           uuid.UUID
+		sessionCreatedAt time.Time
+	}
+	deleteErr error
 }
 
 func (f *fakeAccounts) Authenticate(_ context.Context, rawToken string) (service.AuthState, error) {
@@ -71,6 +76,14 @@ func (f *fakeAccounts) UpdateLeaderboardOptIn(_ context.Context, userID uuid.UUI
 	me := f.me
 	me.LeaderboardOptIn = optIn
 	return me, nil
+}
+
+func (f *fakeAccounts) DeleteAccount(_ context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error {
+	f.deleteCalls = append(f.deleteCalls, struct {
+		userID           uuid.UUID
+		sessionCreatedAt time.Time
+	}{userID: userID, sessionCreatedAt: sessionCreatedAt})
+	return f.deleteErr
 }
 
 func newAccountTestServer(t *testing.T, accounts AuthService) (*Server, *bytes.Buffer) {
@@ -140,6 +153,7 @@ func TestProtectedRoutesRequireValidSession(t *testing.T) {
 		path   string
 	}{
 		{name: "get me", method: http.MethodGet, path: "/api/me"},
+		{name: "delete me", method: http.MethodDelete, path: "/api/me"},
 		{name: "put opt-in", method: http.MethodPut, path: "/api/me/leaderboard-optin"},
 		{name: "logout", method: http.MethodPost, path: "/api/auth/logout"},
 		{name: "logout all", method: http.MethodPost, path: "/api/auth/logout-all"},
@@ -461,4 +475,113 @@ func TestAccountInternalErrorsReturn500(t *testing.T) {
 			t.Errorf("expected cleared cookie, got %+v", cookies)
 		}
 	})
+}
+
+func TestDeleteMe(t *testing.T) {
+	createdAt := time.Date(2026, 12, 18, 9, 59, 0, 0, time.UTC)
+
+	t.Run("success takes no body and clears session cookie", func(t *testing.T) {
+		userID, _, state := sampleAuthState()
+		state.Session.CreatedAt = createdAt
+		fake := &fakeAccounts{state: state}
+		srv, _ := newAccountTestServer(t, fake)
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, authenticatedRequest(http.MethodDelete, "/api/me", "raw-token", nil))
+
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204; body=%s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Body.Len() != 0 {
+			t.Errorf("body = %q, want empty", recorder.Body.String())
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cacheControl)
+		}
+		if len(fake.deleteCalls) != 1 {
+			t.Fatalf("DeleteAccount calls = %d, want 1", len(fake.deleteCalls))
+		}
+		call := fake.deleteCalls[0]
+		if call.userID != userID || !call.sessionCreatedAt.Equal(createdAt) {
+			t.Errorf("DeleteAccount call = %+v, want user %v created %v", call, userID, createdAt)
+		}
+		cookie := cookieByName(recorder.Result().Cookies(), sessionCookieName)
+		if cookie == nil || cookie.Value != "" || cookie.MaxAge >= 0 {
+			t.Errorf("session cookie not cleared: %+v", cookie)
+		}
+	})
+
+	t.Run("requires JSON mutation headers", func(t *testing.T) {
+		_, _, state := sampleAuthState()
+		state.Session.CreatedAt = createdAt
+		fake := &fakeAccounts{state: state}
+		srv, _ := newAccountTestServer(t, fake)
+		req := httptest.NewRequest(http.MethodDelete, "/api/me", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "raw-token"})
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, req)
+
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+		}
+		var envelope httpx.ErrorResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+			t.Fatalf("response is not JSON: %v", err)
+		}
+		if envelope.Error.Code != httpx.CodeValidationError {
+			t.Errorf("code = %q, want %q", envelope.Error.Code, httpx.CodeValidationError)
+		}
+		if len(fake.deleteCalls) != 0 {
+			t.Errorf("DeleteAccount calls = %d, want 0", len(fake.deleteCalls))
+		}
+		if cookie := cookieByName(recorder.Result().Cookies(), sessionCookieName); cookie != nil {
+			t.Errorf("rejected request touched session cookie: %+v", cookie)
+		}
+	})
+
+	errorCases := []struct {
+		name            string
+		err             error
+		wantStatus      int
+		wantCode        string
+		wantCookieClear bool
+	}{
+		{name: "stale reauthentication", err: service.ErrForbidden, wantStatus: http.StatusForbidden, wantCode: httpx.CodeForbidden},
+		{name: "already deleted", err: service.ErrUnauthenticated, wantStatus: http.StatusUnauthorized, wantCode: httpx.CodeUnauthorized, wantCookieClear: true},
+		{name: "internal", err: errors.New("db down"), wantStatus: http.StatusInternalServerError, wantCode: httpx.CodeInternalError},
+	}
+	for _, tt := range errorCases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, state := sampleAuthState()
+			state.Session.CreatedAt = createdAt
+			fake := &fakeAccounts{state: state, deleteErr: tt.err}
+			srv, logs := newAccountTestServer(t, fake)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, authenticatedRequest(http.MethodDelete, "/api/me", "raw-token", nil))
+
+			if recorder.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, tt.wantStatus, recorder.Body.String())
+			}
+			var envelope httpx.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("response is not JSON: %v", err)
+			}
+			if envelope.Error.Code != tt.wantCode {
+				t.Errorf("code = %q, want %q", envelope.Error.Code, tt.wantCode)
+			}
+			if len(fake.deleteCalls) != 1 {
+				t.Errorf("DeleteAccount calls = %+v, want one call", fake.deleteCalls)
+			}
+			cookie := cookieByName(recorder.Result().Cookies(), sessionCookieName)
+			if tt.wantCookieClear {
+				if cookie == nil || cookie.MaxAge >= 0 {
+					t.Errorf("session cookie not cleared: %+v", cookie)
+				}
+			} else if cookie != nil {
+				t.Errorf("failed delete touched session cookie: %+v", cookie)
+			}
+			if tt.wantStatus == http.StatusInternalServerError && !bytes.Contains(logs.Bytes(), []byte("request failed")) {
+				t.Errorf("logs = %s, want failure log", logs.String())
+			}
+		})
+	}
 }

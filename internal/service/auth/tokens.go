@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"fmt"
 	"io"
 
 	"github.com/adrinand/tabclash-api/internal/service"
@@ -21,6 +22,17 @@ func parseSessionToken(rawToken string) ([]byte, error) {
 	decoded, err := base64.RawURLEncoding.DecodeString(rawToken)
 	if err != nil || len(decoded) != service.SessionTokenBytes {
 		return nil, service.ErrUnauthenticated
+	}
+	return HashToken(rawToken), nil
+}
+
+func parseMergeToken(rawToken string) ([]byte, error) {
+	if rawToken == "" {
+		return nil, fmt.Errorf("%w: missing merge token", service.ErrValidation)
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(rawToken)
+	if err != nil || len(decoded) != service.SessionTokenBytes {
+		return nil, fmt.Errorf("%w: invalid merge token", service.ErrValidation)
 	}
 	return HashToken(rawToken), nil
 }
