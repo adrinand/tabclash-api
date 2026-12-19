@@ -28,6 +28,15 @@ type fakeOIDCService struct {
 	callbackCode     string
 	callbackState    string
 	callbackCalls    int
+
+	confirmResult service.OIDCLoginResult
+	confirmErr    error
+	confirmToken  string
+	confirmCalls  int
+
+	declineErr   error
+	declineToken string
+	declineCalls int
 }
 
 func (f *fakeOIDCService) Start(_ context.Context, provider string) (string, string, error) {
@@ -47,6 +56,21 @@ func (f *fakeOIDCService) Callback(_ context.Context, provider, code, state stri
 		return service.OIDCLoginResult{}, f.callbackErr
 	}
 	return f.callbackResult, nil
+}
+
+func (f *fakeOIDCService) ConfirmMerge(_ context.Context, rawToken string) (service.OIDCLoginResult, error) {
+	f.confirmCalls++
+	f.confirmToken = rawToken
+	if f.confirmErr != nil {
+		return service.OIDCLoginResult{}, f.confirmErr
+	}
+	return f.confirmResult, nil
+}
+
+func (f *fakeOIDCService) DeclineMerge(_ context.Context, rawToken string) error {
+	f.declineCalls++
+	f.declineToken = rawToken
+	return f.declineErr
 }
 
 func newOIDCTestServer(t *testing.T, oidc OIDCService) (*Server, *bytes.Buffer) {
@@ -345,5 +369,241 @@ func TestOIDCCallbackNilService(t *testing.T) {
 	}
 	if stateCookie := cookieByName(recorder.Result().Cookies(), oidcStateCookieName); stateCookie != nil && stateCookie.MaxAge < 0 {
 		t.Errorf("state cookie was cleared with unavailable service: %+v", stateCookie)
+	}
+}
+
+func mergeTestRequest(path, body string, contentType bool) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+	if contentType {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req
+}
+
+func TestMergeConfirm(t *testing.T) {
+	t.Run("success sets session cookie", func(t *testing.T) {
+		expires := time.Date(2027, 1, 17, 10, 0, 0, 0, time.UTC)
+		fake := &fakeOIDCService{confirmResult: service.OIDCLoginResult{
+			SessionToken:     "raw-merge-session-token",
+			SessionExpiresAt: expires,
+		}}
+		srv, _ := newOIDCTestServer(t, fake)
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, mergeTestRequest("/api/auth/merge/confirm", `{"merge_token":"merge-token-1"}`, true))
+
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cacheControl)
+		}
+		if fake.confirmCalls != 1 || fake.confirmToken != "merge-token-1" {
+			t.Errorf("confirm call = calls %d token %q", fake.confirmCalls, fake.confirmToken)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatalf("response is not JSON: %v", err)
+		}
+		if len(body) != 0 {
+			t.Errorf("response body = %v, want empty object", body)
+		}
+		cookie := cookieByName(recorder.Result().Cookies(), sessionCookieName)
+		if cookie == nil || cookie.Value != "raw-merge-session-token" {
+			t.Fatalf("session cookie = %+v", cookie)
+		}
+		if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode || cookie.Path != "/" {
+			t.Errorf("session cookie flags = %+v", cookie)
+		}
+		if !cookie.Expires.Equal(expires) {
+			t.Errorf("session cookie expires = %v, want %v", cookie.Expires, expires)
+		}
+	})
+
+	validationCases := []struct {
+		name        string
+		body        string
+		contentType bool
+	}{
+		{name: "missing content type", body: `{"merge_token":"merge-token-1"}`, contentType: false},
+		{name: "malformed JSON", body: `{`, contentType: true},
+		{name: "missing token field", body: `{}`, contentType: true},
+		{name: "empty token", body: `{"merge_token":""}`, contentType: true},
+		{name: "wrong token type", body: `{"merge_token":123}`, contentType: true},
+		{name: "unknown field", body: `{"merge_token":"merge-token-1","extra":1}`, contentType: true},
+	}
+	for _, tt := range validationCases {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeOIDCService{}
+			srv, _ := newOIDCTestServer(t, fake)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, mergeTestRequest("/api/auth/merge/confirm", tt.body, tt.contentType))
+
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+			}
+			var envelope httpx.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("response is not JSON: %v", err)
+			}
+			if envelope.Error.Code != httpx.CodeValidationError {
+				t.Errorf("code = %q, want %q", envelope.Error.Code, httpx.CodeValidationError)
+			}
+			if fake.confirmCalls != 0 {
+				t.Errorf("ConfirmMerge calls = %d, want 0", fake.confirmCalls)
+			}
+			if cookie := cookieByName(recorder.Result().Cookies(), sessionCookieName); cookie != nil {
+				t.Errorf("invalid request set session cookie: %+v", cookie)
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "invalid token", err: service.ErrValidation, wantStatus: http.StatusBadRequest, wantCode: httpx.CodeValidationError},
+		{name: "identity conflict", err: service.ErrConflict, wantStatus: http.StatusConflict, wantCode: httpx.CodeConflict},
+		{name: "unavailable", err: service.ErrUnavailable, wantStatus: http.StatusServiceUnavailable, wantCode: httpx.CodeServiceUnavailable},
+		{name: "internal", err: errors.New("db down"), wantStatus: http.StatusInternalServerError, wantCode: httpx.CodeInternalError},
+	}
+	for _, tt := range errorCases {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeOIDCService{confirmErr: tt.err}
+			srv, logs := newOIDCTestServer(t, fake)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, mergeTestRequest("/api/auth/merge/confirm", `{"merge_token":"merge-token-1"}`, true))
+
+			if recorder.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, tt.wantStatus, recorder.Body.String())
+			}
+			var envelope httpx.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("response is not JSON: %v", err)
+			}
+			if envelope.Error.Code != tt.wantCode {
+				t.Errorf("code = %q, want %q", envelope.Error.Code, tt.wantCode)
+			}
+			if cookie := cookieByName(recorder.Result().Cookies(), sessionCookieName); cookie != nil {
+				t.Errorf("failed confirm set session cookie: %+v", cookie)
+			}
+			if tt.wantStatus == http.StatusInternalServerError && !bytes.Contains(logs.Bytes(), []byte("request failed")) {
+				t.Errorf("logs = %s, want failure log", logs.String())
+			}
+		})
+	}
+}
+
+func TestMergeDecline(t *testing.T) {
+	t.Run("success clears token without session", func(t *testing.T) {
+		fake := &fakeOIDCService{}
+		srv, _ := newOIDCTestServer(t, fake)
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, mergeTestRequest("/api/auth/merge/decline", `{"merge_token":"merge-token-1"}`, true))
+
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want 204; body=%s", recorder.Code, recorder.Body.String())
+		}
+		if recorder.Body.Len() != 0 {
+			t.Errorf("body = %q, want empty", recorder.Body.String())
+		}
+		if cacheControl := recorder.Header().Get("Cache-Control"); cacheControl != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", cacheControl)
+		}
+		if fake.declineCalls != 1 || fake.declineToken != "merge-token-1" {
+			t.Errorf("decline call = calls %d token %q", fake.declineCalls, fake.declineToken)
+		}
+		if cookies := recorder.Result().Cookies(); len(cookies) != 0 {
+			t.Errorf("decline set cookies: %+v", cookies)
+		}
+	})
+
+	validationCases := []struct {
+		name        string
+		body        string
+		contentType bool
+	}{
+		{name: "missing content type", body: `{"merge_token":"merge-token-1"}`, contentType: false},
+		{name: "malformed JSON", body: `{`, contentType: true},
+		{name: "missing token field", body: `{}`, contentType: true},
+		{name: "empty token", body: `{"merge_token":""}`, contentType: true},
+		{name: "wrong token type", body: `{"merge_token":true}`, contentType: true},
+		{name: "unknown field", body: `{"merge_token":"merge-token-1","extra":1}`, contentType: true},
+	}
+	for _, tt := range validationCases {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeOIDCService{}
+			srv, _ := newOIDCTestServer(t, fake)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, mergeTestRequest("/api/auth/merge/decline", tt.body, tt.contentType))
+
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+			}
+			var envelope httpx.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("response is not JSON: %v", err)
+			}
+			if envelope.Error.Code != httpx.CodeValidationError {
+				t.Errorf("code = %q, want %q", envelope.Error.Code, httpx.CodeValidationError)
+			}
+			if fake.declineCalls != 0 {
+				t.Errorf("DeclineMerge calls = %d, want 0", fake.declineCalls)
+			}
+		})
+	}
+
+	errorCases := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "invalid token", err: service.ErrValidation, wantStatus: http.StatusBadRequest, wantCode: httpx.CodeValidationError},
+		{name: "internal", err: errors.New("db down"), wantStatus: http.StatusInternalServerError, wantCode: httpx.CodeInternalError},
+	}
+	for _, tt := range errorCases {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeOIDCService{declineErr: tt.err}
+			srv, logs := newOIDCTestServer(t, fake)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, mergeTestRequest("/api/auth/merge/decline", `{"merge_token":"merge-token-1"}`, true))
+
+			if recorder.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body=%s", recorder.Code, tt.wantStatus, recorder.Body.String())
+			}
+			var envelope httpx.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("response is not JSON: %v", err)
+			}
+			if envelope.Error.Code != tt.wantCode {
+				t.Errorf("code = %q, want %q", envelope.Error.Code, tt.wantCode)
+			}
+			if tt.wantStatus == http.StatusInternalServerError && !bytes.Contains(logs.Bytes(), []byte("request failed")) {
+				t.Errorf("logs = %s, want failure log", logs.String())
+			}
+		})
+	}
+}
+
+func TestMergeEndpointsUnavailableWithoutOIDCService(t *testing.T) {
+	for _, path := range []string{"/api/auth/merge/confirm", "/api/auth/merge/decline"} {
+		t.Run(path, func(t *testing.T) {
+			srv, _ := newOIDCTestServer(t, nil)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, mergeTestRequest(path, `{"merge_token":"merge-token-1"}`, true))
+
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503; body=%s", recorder.Code, recorder.Body.String())
+			}
+			var envelope httpx.ErrorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
+				t.Fatalf("response is not JSON: %v", err)
+			}
+			if envelope.Error.Code != httpx.CodeServiceUnavailable {
+				t.Errorf("code = %q, want %q", envelope.Error.Code, httpx.CodeServiceUnavailable)
+			}
+		})
 	}
 }

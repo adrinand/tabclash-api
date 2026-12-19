@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -258,4 +259,151 @@ func (s *AccountsStore) CreateMergeToken(ctx context.Context, id uuid.UUID, toke
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 	`, id, tokenHash, provider, subject, targetUserID, expiresAt, createdAt)
 	return err
+}
+
+// ConfirmMerge atomically validates and consumes a pending merge token,
+// attaches the bound identity to the target account exactly once, and creates
+// the session. Used tokens, expired tokens, deleted targets, and identities
+// already attached to another account are rejected; any session insert
+// failure rolls back the identity and token changes.
+func (s *AccountsStore) ConfirmMerge(ctx context.Context, tokenHash []byte, identityID uuid.UUID, now time.Time, sessionID []byte, sessionExpiresAt time.Time) (uuid.UUID, error) {
+	var targetUserID uuid.UUID
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
+		var (
+			tokenID   uuid.UUID
+			provider  string
+			subject   string
+			targetID  uuid.UUID
+			expiresAt time.Time
+		)
+		err := db.QueryRow(ctx, `
+			SELECT id, provider, subject, target_user_id, expires_at
+			FROM merge_tokens
+			WHERE token_hash = $1
+			FOR UPDATE
+		`, tokenHash).Scan(&tokenID, &provider, &subject, &targetID, &expiresAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrValidation
+			}
+			return err
+		}
+		if !now.Before(expiresAt) {
+			return fmt.Errorf("%w: merge token expired", service.ErrValidation)
+		}
+
+		var deletedAt *time.Time
+		err = db.QueryRow(ctx, `
+			SELECT deleted_at
+			FROM users
+			WHERE id = $1
+			FOR SHARE
+		`, targetID).Scan(&deletedAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrValidation
+			}
+			return err
+		}
+		if deletedAt != nil {
+			return service.ErrValidation
+		}
+
+		tag, err := db.Exec(ctx, `
+			INSERT INTO identities (id, user_id, provider, subject)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (provider, subject) DO NOTHING
+		`, identityID, targetID, provider, subject)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			var existingUserID uuid.UUID
+			if err := db.QueryRow(ctx, `
+				SELECT user_id FROM identities WHERE provider = $1 AND subject = $2
+			`, provider, subject).Scan(&existingUserID); err != nil {
+				return err
+			}
+			if existingUserID != targetID {
+				return service.ErrConflict
+			}
+		}
+
+		tag, err = db.Exec(ctx, `DELETE FROM merge_tokens WHERE id = $1`, tokenID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return service.ErrValidation
+		}
+
+		if _, err := db.Exec(ctx, `
+			INSERT INTO sessions (id, user_id, created_at, last_seen_at, expires_at)
+			VALUES ($1, $2, $3, $3, $4)
+		`, sessionID, targetID, now, sessionExpiresAt); err != nil {
+			return err
+		}
+		targetUserID = targetID
+		return nil
+	})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return targetUserID, nil
+}
+
+// DeclineMerge consumes a valid merge token without attaching its identity.
+func (s *AccountsStore) DeclineMerge(ctx context.Context, tokenHash []byte, now time.Time) error {
+	tag, err := s.db.Exec(ctx, `
+		DELETE FROM merge_tokens
+		WHERE token_hash = $1 AND expires_at > $2
+	`, tokenHash, now)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return service.ErrValidation
+	}
+	return nil
+}
+
+// DeleteAccount anonymizes a user, purges identities, sessions and pending
+// merge tokens, and records an audit event atomically. Matches, participants,
+// rating data, and group history are left untouched.
+func (s *AccountsStore) DeleteAccount(ctx context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error {
+	return s.tx.WithTx(ctx, func(db DBTX) error {
+		// Purge merge tokens before locking the user row. Merge confirmation
+		// locks the token before the user; matching that order avoids a
+		// deadlock when deletion and confirmation race. Missing or already
+		// deleted users still return ErrUnauthenticated and roll back this
+		// delete.
+		if _, err := db.Exec(ctx, `DELETE FROM merge_tokens WHERE target_user_id = $1`, userID); err != nil {
+			return err
+		}
+
+		tag, err := db.Exec(ctx, `
+			UPDATE users
+			SET deleted_at = $2, name = 'Deleted user', email = NULL, avatar = NULL
+			WHERE id = $1 AND deleted_at IS NULL
+		`, userID, deletedAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return service.ErrUnauthenticated
+		}
+
+		if _, err := db.Exec(ctx, `DELETE FROM identities WHERE user_id = $1`, userID); err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
+			return err
+		}
+
+		_, err = db.Exec(ctx, `
+			INSERT INTO audit_events (id, user_id, type, data, created_at)
+			VALUES ($1, $2, 'account_deleted', '{"reason":"self_service"}'::jsonb, $3)
+		`, auditEventID, userID, deletedAt)
+		return err
+	})
 }

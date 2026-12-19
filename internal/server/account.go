@@ -67,3 +67,16 @@ func (s *Server) handleLeaderboardOptIn(w http.ResponseWriter, r *http.Request) 
 	}
 	httpx.WriteJSON(w, http.StatusOK, me)
 }
+
+func (s *Server) handleDeleteMe(w http.ResponseWriter, r *http.Request) {
+	state := authStateFromContext(r.Context())
+	if err := s.auth.DeleteAccount(r.Context(), state.User.ID, state.Session.CreatedAt); err != nil {
+		if errors.Is(err, service.ErrUnauthenticated) {
+			clearSessionCookie(w)
+		}
+		s.writeServiceError(w, r, err)
+		return
+	}
+	clearSessionCookie(w)
+	w.WriteHeader(http.StatusNoContent)
+}

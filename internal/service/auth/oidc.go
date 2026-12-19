@@ -240,6 +240,8 @@ type OIDCStore interface {
 	FindUserByEmail(ctx context.Context, email string) (service.User, bool, error)
 	CreateUserWithIdentity(ctx context.Context, userID, identityID uuid.UUID, name, email string, avatar *string, provider, subject string) error
 	CreateMergeToken(ctx context.Context, id uuid.UUID, tokenHash []byte, provider, subject string, targetUserID uuid.UUID, createdAt, expiresAt time.Time) error
+	ConfirmMerge(ctx context.Context, tokenHash []byte, identityID uuid.UUID, now time.Time, sessionID []byte, sessionExpiresAt time.Time) (uuid.UUID, error)
+	DeclineMerge(ctx context.Context, tokenHash []byte, now time.Time) error
 }
 
 // OIDCService handles OIDC sign-in starts and callbacks.
@@ -442,4 +444,37 @@ func (s *OIDCService) pendingMerge(ctx context.Context, provider, subject string
 		return service.OIDCLoginResult{}, err
 	}
 	return service.OIDCLoginResult{MergeToken: rawToken, MergeEmail: email}, nil
+}
+
+// ConfirmMerge consumes a single-use merge token, attaches its provider
+// identity to the bound target account, and issues a new session in the same
+// store transaction so a failed session write cannot strand the token.
+func (s *OIDCService) ConfirmMerge(ctx context.Context, rawToken string) (service.OIDCLoginResult, error) {
+	tokenHash, err := parseMergeToken(rawToken)
+	if err != nil {
+		return service.OIDCLoginResult{}, err
+	}
+	identityID, err := uuid.NewV7()
+	if err != nil {
+		return service.OIDCLoginResult{}, err
+	}
+	now := s.now().UTC()
+	rawSessionToken, sessionID, sessionExpiresAt, err := s.sessions.prepareSession(now)
+	if err != nil {
+		return service.OIDCLoginResult{}, err
+	}
+	if _, err := s.store.ConfirmMerge(ctx, tokenHash, identityID, now, sessionID, sessionExpiresAt); err != nil {
+		return service.OIDCLoginResult{}, err
+	}
+	return service.OIDCLoginResult{SessionToken: rawSessionToken, SessionExpiresAt: sessionExpiresAt}, nil
+}
+
+// DeclineMerge discards a valid single-use merge token without touching the
+// existing account.
+func (s *OIDCService) DeclineMerge(ctx context.Context, rawToken string) error {
+	tokenHash, err := parseMergeToken(rawToken)
+	if err != nil {
+		return err
+	}
+	return s.store.DeclineMerge(ctx, tokenHash, s.now().UTC())
 }

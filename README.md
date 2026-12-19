@@ -84,6 +84,7 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `GET /api/health` — liveness/readiness check
 - `GET /metrics` — Prometheus metrics
 - `GET /api/me` — current user, identities, opt-in, board status, placement progress (session cookie)
+- `DELETE /api/me` — delete and anonymize the current account; requires a session created within the last 5 minutes (session cookie, no body; confirmation is in the client)
 - `PUT /api/me/leaderboard-optin` — update opt-in state (session cookie, JSON body)
 - `POST /api/auth/logout` — revoke the current session (session cookie)
 - `POST /api/auth/logout-all` — revoke every session for the user (session cookie)
@@ -91,6 +92,8 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `GET /api/auth/google/callback` — complete Google OIDC sign-in
 - `GET /api/auth/slack/start` — begin Slack OIDC sign-in
 - `GET /api/auth/slack/callback` — complete Slack OIDC sign-in
+- `POST /api/auth/merge/confirm` — confirm a pending account merge with `{"merge_token":"..."}`; attaches the identity, consumes the token, and sets the session cookie
+- `POST /api/auth/merge/decline` — decline a pending account merge with `{"merge_token":"..."}`; discards the token without linking the identity
 
 ## Tests
 

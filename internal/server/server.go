@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
@@ -24,12 +25,15 @@ type AuthService interface {
 	LogoutAll(ctx context.Context, userID uuid.UUID) error
 	Me(ctx context.Context, userID uuid.UUID) (service.Me, error)
 	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (service.Me, error)
+	DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error
 }
 
 // OIDCService is the OIDC sign-in behavior consumed by HTTP handlers.
 type OIDCService interface {
 	Start(ctx context.Context, provider string) (authURL string, state string, err error)
 	Callback(ctx context.Context, provider, code, state string) (service.OIDCLoginResult, error)
+	ConfirmMerge(ctx context.Context, rawToken string) (service.OIDCLoginResult, error)
+	DeclineMerge(ctx context.Context, rawToken string) error
 }
 
 // Server wires the HTTP router, middleware chain, and metrics registry.
@@ -78,9 +82,12 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/health", s.handleHealth).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/auth/{provider}/start", s.handleOIDCStart).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/auth/{provider}/callback", s.handleOIDCCallback).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/merge/confirm", s.handleMergeConfirm).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/auth/merge/decline", s.handleMergeDecline).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/auth/logout", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogout))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/auth/logout-all", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogoutAll))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(s.handleMe)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteMe))).Methods(http.MethodDelete)
 	s.router.HandleFunc("/api/me/leaderboard-optin", s.requireAuthMiddleware(s.handleLeaderboardOptIn)).Methods(http.MethodPut)
 	s.router.Handle("/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})).Methods(http.MethodGet)
 

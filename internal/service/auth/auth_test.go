@@ -18,6 +18,7 @@ type fakeAccountsStore struct {
 	createdUserID   uuid.UUID
 	createdAt       time.Time
 	createdExpires  time.Time
+	createCalls     int
 	session         service.SessionUser
 	sessionErr      error
 	getSessionCalls int
@@ -34,9 +35,17 @@ type fakeAccountsStore struct {
 	updatedOptIn    bool
 	updateCalls     int
 	updateErr       error
+	deleteAccount   struct {
+		userID    uuid.UUID
+		deletedAt time.Time
+		auditID   uuid.UUID
+		calls     int
+	}
+	deleteAccountErr error
 }
 
 func (f *fakeAccountsStore) CreateSession(_ context.Context, id []byte, userID uuid.UUID, createdAt, expiresAt time.Time) error {
+	f.createCalls++
 	f.createdID = append([]byte(nil), id...)
 	f.createdUserID = userID
 	f.createdAt = createdAt
@@ -89,6 +98,17 @@ func (f *fakeAccountsStore) UpdateLeaderboardOptIn(_ context.Context, _ uuid.UUI
 		return f.updateErr
 	}
 	f.updatedOptIn = optIn
+	return nil
+}
+
+func (f *fakeAccountsStore) DeleteAccount(_ context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error {
+	f.deleteAccount.calls++
+	if f.deleteAccountErr != nil {
+		return f.deleteAccountErr
+	}
+	f.deleteAccount.userID = userID
+	f.deleteAccount.deletedAt = deletedAt
+	f.deleteAccount.auditID = auditEventID
 	return nil
 }
 
@@ -298,5 +318,93 @@ func TestMeAndLeaderboardOptIn(t *testing.T) {
 	progress.err = errors.New("placement unavailable")
 	if _, err := svc.Me(context.Background(), userID); err == nil {
 		t.Error("Me() placement error = nil, want error")
+	}
+}
+
+func TestDeleteAccountRequiresFreshSession(t *testing.T) {
+	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name             string
+		userID           uuid.UUID
+		sessionCreatedAt time.Time
+		wantErr          error
+		wantStoreCalls   int
+	}{
+		{
+			name:             "fresh session",
+			userID:           userID,
+			sessionCreatedAt: now.Add(-time.Minute),
+			wantStoreCalls:   1,
+		},
+		{
+			name:             "exactly at reauth window",
+			userID:           userID,
+			sessionCreatedAt: now.Add(-AccountReauthWindow),
+			wantStoreCalls:   1,
+		},
+		{
+			name:             "stale session",
+			userID:           userID,
+			sessionCreatedAt: now.Add(-AccountReauthWindow - time.Second),
+			wantErr:          service.ErrForbidden,
+			wantStoreCalls:   0,
+		},
+		{
+			name:             "missing session creation time",
+			userID:           userID,
+			sessionCreatedAt: time.Time{},
+			wantErr:          service.ErrForbidden,
+			wantStoreCalls:   0,
+		},
+		{
+			name:             "policy denies missing actor",
+			userID:           uuid.Nil,
+			sessionCreatedAt: now.Add(-time.Minute),
+			wantErr:          service.ErrUnauthenticated,
+			wantStoreCalls:   0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			accounts := &fakeAccountsStore{}
+			svc := newTestService(accounts, &fakePlacementService{})
+
+			err := svc.DeleteAccount(context.Background(), tt.userID, tt.sessionCreatedAt)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("DeleteAccount() error = %v, want %v", err, tt.wantErr)
+			}
+			if accounts.deleteAccount.calls != tt.wantStoreCalls {
+				t.Fatalf("DeleteAccount store calls = %d, want %d", accounts.deleteAccount.calls, tt.wantStoreCalls)
+			}
+			if tt.wantStoreCalls == 0 {
+				return
+			}
+			if accounts.deleteAccount.userID != userID {
+				t.Errorf("store user ID = %v, want %v", accounts.deleteAccount.userID, userID)
+			}
+			if !accounts.deleteAccount.deletedAt.Equal(now) {
+				t.Errorf("store deleted_at = %v, want %v", accounts.deleteAccount.deletedAt, now)
+			}
+			if accounts.deleteAccount.auditID == uuid.Nil {
+				t.Error("store audit event ID is nil")
+			}
+		})
+	}
+}
+
+func TestDeleteAccountPropagatesStoreError(t *testing.T) {
+	accounts := &fakeAccountsStore{deleteAccountErr: errors.New("db unavailable")}
+	svc := newTestService(accounts, &fakePlacementService{})
+	now := svc.now()
+
+	err := svc.DeleteAccount(context.Background(), uuid.New(), now)
+	if !errors.Is(err, accounts.deleteAccountErr) {
+		t.Fatalf("DeleteAccount() error = %v, want %v", err, accounts.deleteAccountErr)
+	}
+	if accounts.deleteAccount.calls != 1 {
+		t.Errorf("DeleteAccount store calls = %d, want 1", accounts.deleteAccount.calls)
 	}
 }
