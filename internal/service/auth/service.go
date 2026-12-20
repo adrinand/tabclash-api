@@ -10,7 +10,12 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
+
+// AccountReauthWindow is how recently the current session must have been
+// created before sensitive account changes such as deletion are allowed.
+const AccountReauthWindow = 5 * time.Minute
 
 // AccountsStore is the persistence contract consumed by auth services.
 type AccountsStore interface {
@@ -21,6 +26,7 @@ type AccountsStore interface {
 	DeleteSessionsForUser(ctx context.Context, userID uuid.UUID) error
 	GetAccount(ctx context.Context, userID uuid.UUID) (service.User, []service.Identity, error)
 	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) error
+	DeleteAccount(ctx context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error
 }
 
 // PlacementService is the placement progress behavior consumed by account
@@ -33,6 +39,7 @@ type PlacementService interface {
 type Service struct {
 	accounts        AccountsStore
 	placement       PlacementService
+	policy          *policy.PolicyService
 	sessionTTL      time.Duration
 	refreshInterval time.Duration
 	now             func() time.Time
@@ -40,11 +47,17 @@ type Service struct {
 }
 
 // NewService constructs a Service with the configured session lifetime and
-// sliding-refresh interval.
-func NewService(accounts AccountsStore, placement PlacementService, sessionTTL, refreshInterval time.Duration) *Service {
+// sliding-refresh interval. An optional PolicyService is injected by the
+// composition root.
+func NewService(accounts AccountsStore, placement PlacementService, sessionTTL, refreshInterval time.Duration, policies ...*policy.PolicyService) *Service {
+	policyService := policy.NewPolicyService()
+	if len(policies) > 0 && policies[0] != nil {
+		policyService = policies[0]
+	}
 	return &Service{
 		accounts:        accounts,
 		placement:       placement,
+		policy:          policyService,
 		sessionTTL:      sessionTTL,
 		refreshInterval: refreshInterval,
 		now:             time.Now,
@@ -55,16 +68,23 @@ func NewService(accounts AccountsStore, placement PlacementService, sessionTTL, 
 // CreateSession issues a new opaque session token for userID and returns the
 // raw token and its expiry. Only the token hash is stored server-side.
 func (s *Service) CreateSession(ctx context.Context, userID uuid.UUID) (string, time.Time, error) {
-	rawToken, err := generateRawToken(s.random)
+	now := s.now().UTC()
+	rawToken, id, expiresAt, err := s.prepareSession(now)
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	now := s.now().UTC()
-	expiresAt := now.Add(s.sessionTTL)
-	if err := s.accounts.CreateSession(ctx, HashToken(rawToken), userID, now, expiresAt); err != nil {
+	if err := s.accounts.CreateSession(ctx, id, userID, now, expiresAt); err != nil {
 		return "", time.Time{}, err
 	}
 	return rawToken, expiresAt, nil
+}
+
+func (s *Service) prepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error) {
+	rawToken, err = generateRawToken(s.random)
+	if err != nil {
+		return "", nil, time.Time{}, err
+	}
+	return rawToken, HashToken(rawToken), now.Add(s.sessionTTL), nil
 }
 
 // Authenticate resolves a raw session token to a user, rejects expired or
@@ -136,4 +156,37 @@ func (s *Service) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, 
 		return service.Me{}, err
 	}
 	return s.Me(ctx, userID)
+}
+
+// DeleteAccount anonymizes the user's own account after a fresh
+// re-authentication check. The explicit confirmation step lives in the client
+// UI, matching the no-body DELETE contract. The session must have been created
+// by a recent sign-in.
+func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error {
+	if err := policyError(s.policy.CanDeleteOwnAccount(userID, userID)); err != nil {
+		return err
+	}
+	now := s.now().UTC()
+	if sessionCreatedAt.IsZero() || now.Sub(sessionCreatedAt) > AccountReauthWindow {
+		return service.ErrForbidden
+	}
+	auditEventID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	return s.accounts.DeleteAccount(ctx, userID, now, auditEventID)
+}
+
+func policyError(decision policy.Decision) error {
+	if decision.Allowed() {
+		return nil
+	}
+	switch decision.Reason() {
+	case policy.DenyUnauthenticated:
+		return service.ErrUnauthenticated
+	case policy.DenyNotFound:
+		return service.ErrNotFound
+	default:
+		return service.ErrForbidden
+	}
 }

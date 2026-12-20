@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -203,13 +204,20 @@ func (m *mockOIDCProvider) userInfoRequestCount() int {
 }
 
 type fakeOIDCStore struct {
-	mu          sync.Mutex
-	users       map[uuid.UUID]svcroot.User
-	identities  map[string]uuid.UUID
-	emailToUser map[string]uuid.UUID
-	createCalls int
-	createErr   error
-	mergeTokens []mergeTokenRecord
+	mu               sync.Mutex
+	users            map[uuid.UUID]svcroot.User
+	identities       map[string]uuid.UUID
+	emailToUser      map[string]uuid.UUID
+	createCalls      int
+	createErr        error
+	confirmCalls     int
+	declineCalls     int
+	sessionCalls     int
+	sessionID        []byte
+	sessionUserID    uuid.UUID
+	sessionCreatedAt time.Time
+	sessionExpiresAt time.Time
+	mergeTokens      []mergeTokenRecord
 }
 
 type mergeTokenRecord struct {
@@ -290,6 +298,63 @@ func (f *fakeOIDCStore) CreateMergeToken(_ context.Context, id uuid.UUID, tokenH
 		createdAt:    createdAt,
 		expiresAt:    expiresAt,
 	})
+	return nil
+}
+
+func (f *fakeOIDCStore) findMergeToken(tokenHash []byte) int {
+	for i, record := range f.mergeTokens {
+		if string(record.tokenHash) == string(tokenHash) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (f *fakeOIDCStore) ConfirmMerge(_ context.Context, tokenHash []byte, identityID uuid.UUID, now time.Time, sessionID []byte, sessionExpiresAt time.Time) (uuid.UUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.confirmCalls++
+	index := f.findMergeToken(tokenHash)
+	if index < 0 {
+		return uuid.Nil, svcroot.ErrValidation
+	}
+	record := f.mergeTokens[index]
+	if !now.Before(record.expiresAt) {
+		return uuid.Nil, svcroot.ErrValidation
+	}
+	if _, exists := f.users[record.targetUserID]; !exists {
+		return uuid.Nil, svcroot.ErrValidation
+	}
+	key := identityKey(record.provider, record.subject)
+	if existing, linked := f.identities[key]; linked && existing != record.targetUserID {
+		return uuid.Nil, svcroot.ErrConflict
+	}
+	if len(sessionID) != svcroot.SessionTokenBytes || !sessionExpiresAt.After(now) {
+		return uuid.Nil, fmt.Errorf("invalid session")
+	}
+	_ = identityID
+	f.identities[key] = record.targetUserID
+	f.mergeTokens = append(f.mergeTokens[:index], f.mergeTokens[index+1:]...)
+	f.sessionCalls++
+	f.sessionID = append([]byte(nil), sessionID...)
+	f.sessionUserID = record.targetUserID
+	f.sessionCreatedAt = now
+	f.sessionExpiresAt = sessionExpiresAt
+	return record.targetUserID, nil
+}
+
+func (f *fakeOIDCStore) DeclineMerge(_ context.Context, tokenHash []byte, now time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.declineCalls++
+	index := f.findMergeToken(tokenHash)
+	if index < 0 {
+		return svcroot.ErrValidation
+	}
+	if !now.Before(f.mergeTokens[index].expiresAt) {
+		return svcroot.ErrValidation
+	}
+	f.mergeTokens = append(f.mergeTokens[:index], f.mergeTokens[index+1:]...)
 	return nil
 }
 
@@ -977,4 +1042,319 @@ func TestParseSessionTokenShape(t *testing.T) {
 	if _, err := parseSessionToken(fmt.Sprintf("%s!", raw)); !errors.Is(err, svcroot.ErrUnauthenticated) {
 		t.Errorf("parseSessionToken(invalid) error = %v, want svcroot.ErrUnauthenticated", err)
 	}
+}
+
+func TestParseMergeTokenShape(t *testing.T) {
+	raw := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, svcroot.SessionTokenBytes))
+	hash, err := parseMergeToken(raw)
+	if err != nil {
+		t.Fatalf("parseMergeToken(valid) error = %v", err)
+	}
+	if !bytes.Equal(hash, HashToken(raw)) || len(hash) != 32 {
+		t.Errorf("parseMergeToken(valid) hash = %x, want SHA-256 hash", hash)
+	}
+	tokens := []string{
+		"",
+		"not base64!",
+		fmt.Sprintf("%s!", raw),
+		base64.RawURLEncoding.EncodeToString(make([]byte, 16)),
+		base64.RawURLEncoding.EncodeToString(make([]byte, 33)),
+	}
+	for _, token := range tokens {
+		if _, err := parseMergeToken(token); !errors.Is(err, svcroot.ErrValidation) {
+			t.Errorf("parseMergeToken(%q) error = %v, want svcroot.ErrValidation", token, err)
+		}
+	}
+}
+
+type mergeTestEnv struct {
+	service      *OIDCService
+	oidcStore    *fakeOIDCStore
+	sessionStore *fakeAccountsStore
+	now          time.Time
+}
+
+func newMergeTestEnv(t *testing.T) *mergeTestEnv {
+	t.Helper()
+	oidcStore := newFakeOIDCStore()
+	sessionStore := &fakeAccountsStore{}
+	sessions := NewService(sessionStore, &fakePlacementService{}, 720*time.Hour, time.Hour)
+	env := &mergeTestEnv{
+		service:      NewOIDCService(oidcStore, sessions, nil, NewMemoryOIDCStateStore()),
+		oidcStore:    oidcStore,
+		sessionStore: sessionStore,
+		now:          time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
+	}
+	env.service.now = func() time.Time { return env.now }
+	sessions.now = func() time.Time { return env.now }
+	return env
+}
+
+func (e *mergeTestEnv) addUser(id uuid.UUID, name string) {
+	e.oidcStore.addUser(svcroot.User{ID: id, Name: name})
+}
+
+func TestConfirmMergeConsumesTokenLinksIdentityAndIssuesSession(t *testing.T) {
+	ctx := context.Background()
+	env := newMergeTestEnv(t)
+	targetID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	env.addUser(targetID, "Ana")
+
+	pending, err := env.service.pendingMerge(ctx, "slack", "slack-sub", targetID, "ana@example.com")
+	if err != nil {
+		t.Fatalf("pendingMerge() error = %v", err)
+	}
+	if pending.SessionToken != "" || pending.MergeToken == "" || pending.MergeEmail != "ana@example.com" {
+		t.Fatalf("pendingMerge() = %+v", pending)
+	}
+	if len(env.oidcStore.mergeTokens) != 1 {
+		t.Fatalf("stored merge tokens = %d, want 1", len(env.oidcStore.mergeTokens))
+	}
+	record := env.oidcStore.mergeTokens[0]
+	if !bytes.Equal(record.tokenHash, HashToken(pending.MergeToken)) {
+		t.Error("stored merge token hash is not the SHA-256 hash of the raw token")
+	}
+	if bytes.Equal(record.tokenHash, []byte(pending.MergeToken)) {
+		t.Error("raw merge token was stored directly")
+	}
+	if record.provider != "slack" || record.subject != "slack-sub" || record.targetUserID != targetID {
+		t.Errorf("stored merge binding = %q %q %v", record.provider, record.subject, record.targetUserID)
+	}
+	if !record.createdAt.Equal(env.now) || !record.expiresAt.Equal(env.now.Add(svcroot.MergeTokenTTL)) {
+		t.Errorf("stored merge times = created %v expires %v", record.createdAt, record.expiresAt)
+	}
+	if len(env.oidcStore.identities) != 0 {
+		t.Fatalf("identities linked before confirmation = %v", env.oidcStore.identities)
+	}
+
+	result, err := env.service.ConfirmMerge(ctx, pending.MergeToken)
+	if err != nil {
+		t.Fatalf("ConfirmMerge() error = %v", err)
+	}
+	if result.PendingMerge() || result.SessionToken == "" {
+		t.Fatalf("ConfirmMerge() result = %+v, want session", result)
+	}
+	if !result.SessionExpiresAt.Equal(env.now.Add(720 * time.Hour)) {
+		t.Errorf("session expiry = %v, want %v", result.SessionExpiresAt, env.now.Add(720*time.Hour))
+	}
+	if env.oidcStore.confirmCalls != 1 {
+		t.Errorf("store ConfirmMerge calls = %d, want 1", env.oidcStore.confirmCalls)
+	}
+	if linked := env.oidcStore.identities[identityKey("slack", "slack-sub")]; linked != targetID {
+		t.Errorf("linked identity user = %v, want %v", linked, targetID)
+	}
+	if len(env.oidcStore.mergeTokens) != 0 {
+		t.Errorf("consumed token remains: %+v", env.oidcStore.mergeTokens)
+	}
+	if env.oidcStore.sessionCalls != 1 || env.oidcStore.sessionUserID != targetID {
+		t.Errorf("session creation = calls %d user %v, want 1 for %v", env.oidcStore.sessionCalls, env.oidcStore.sessionUserID, targetID)
+	}
+	if !bytes.Equal(env.oidcStore.sessionID, HashToken(result.SessionToken)) {
+		t.Error("issued session ID is not the hash of the returned session token")
+	}
+	if !env.oidcStore.sessionCreatedAt.Equal(env.now) || !env.oidcStore.sessionExpiresAt.Equal(result.SessionExpiresAt) {
+		t.Errorf("stored session times = created %v expires %v, want %v / %v", env.oidcStore.sessionCreatedAt, env.oidcStore.sessionExpiresAt, env.now, result.SessionExpiresAt)
+	}
+	if env.sessionStore.createCalls != 0 {
+		t.Errorf("ConfirmMerge created %d sessions outside the merge transaction, want 0", env.sessionStore.createCalls)
+	}
+
+	// Replaying the consumed token must not create another identity or session.
+	if _, err := env.service.ConfirmMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+		t.Fatalf("replayed ConfirmMerge() error = %v, want svcroot.ErrValidation", err)
+	}
+	if env.oidcStore.sessionCalls != 1 {
+		t.Errorf("session creations after replay = %d, want 1", env.oidcStore.sessionCalls)
+	}
+	if len(env.oidcStore.identities) != 1 {
+		t.Errorf("identities after replay = %d, want 1", len(env.oidcStore.identities))
+	}
+	if err := env.service.DeclineMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+		t.Errorf("DeclineMerge(consumed token) error = %v, want svcroot.ErrValidation", err)
+	}
+}
+
+func TestDeclineMergeDiscardsTokenWithoutTouchingAccount(t *testing.T) {
+	ctx := context.Background()
+	env := newMergeTestEnv(t)
+	targetID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	env.addUser(targetID, "Ana")
+
+	pending, err := env.service.pendingMerge(ctx, "google", "google-new", targetID, "ana@example.com")
+	if err != nil {
+		t.Fatalf("pendingMerge() error = %v", err)
+	}
+	if err := env.service.DeclineMerge(ctx, pending.MergeToken); err != nil {
+		t.Fatalf("DeclineMerge() error = %v", err)
+	}
+	if env.oidcStore.declineCalls != 1 {
+		t.Errorf("store DeclineMerge calls = %d, want 1", env.oidcStore.declineCalls)
+	}
+	if len(env.oidcStore.mergeTokens) != 0 {
+		t.Errorf("declined token remains: %+v", env.oidcStore.mergeTokens)
+	}
+	if len(env.oidcStore.identities) != 0 {
+		t.Errorf("declined merge linked an identity: %+v", env.oidcStore.identities)
+	}
+	if env.oidcStore.sessionCalls != 0 {
+		t.Errorf("declined merge created %d sessions, want 0", env.oidcStore.sessionCalls)
+	}
+	if len(env.oidcStore.users) != 1 {
+		t.Errorf("declined merge changed users: %d, want 1", len(env.oidcStore.users))
+	}
+
+	if err := env.service.DeclineMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+		t.Errorf("replayed DeclineMerge() error = %v, want svcroot.ErrValidation", err)
+	}
+	if _, err := env.service.ConfirmMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+		t.Errorf("ConfirmMerge(declined token) error = %v, want svcroot.ErrValidation", err)
+	}
+	if env.oidcStore.sessionCalls != 0 || len(env.oidcStore.identities) != 0 {
+		t.Errorf("declined token created session/identity: sessions=%d identities=%d", env.oidcStore.sessionCalls, len(env.oidcStore.identities))
+	}
+}
+
+func TestMergeEndpointsRejectInvalidExpiredAndConflictingTokens(t *testing.T) {
+	ctx := context.Background()
+	targetID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+
+	t.Run("invalid token shape does not call store", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		env.addUser(targetID, "Ana")
+		tokens := []string{
+			"",
+			"not base64!",
+			base64.RawURLEncoding.EncodeToString(make([]byte, 16)),
+			base64.RawURLEncoding.EncodeToString(make([]byte, 33)),
+		}
+		for _, token := range tokens {
+			if _, err := env.service.ConfirmMerge(ctx, token); !errors.Is(err, svcroot.ErrValidation) {
+				t.Errorf("ConfirmMerge(%q) error = %v, want svcroot.ErrValidation", token, err)
+			}
+			if err := env.service.DeclineMerge(ctx, token); !errors.Is(err, svcroot.ErrValidation) {
+				t.Errorf("DeclineMerge(%q) error = %v, want svcroot.ErrValidation", token, err)
+			}
+		}
+		if env.oidcStore.confirmCalls != 0 || env.oidcStore.declineCalls != 0 {
+			t.Errorf("store calls = confirm %d decline %d, want 0/0", env.oidcStore.confirmCalls, env.oidcStore.declineCalls)
+		}
+		if env.oidcStore.sessionCalls != 0 || len(env.oidcStore.identities) != 0 {
+			t.Error("invalid merge token created session or identity")
+		}
+	})
+
+	t.Run("unknown token", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		raw := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, svcroot.SessionTokenBytes))
+		if _, err := env.service.ConfirmMerge(ctx, raw); !errors.Is(err, svcroot.ErrValidation) {
+			t.Errorf("ConfirmMerge(unknown) error = %v, want svcroot.ErrValidation", err)
+		}
+		if err := env.service.DeclineMerge(ctx, raw); !errors.Is(err, svcroot.ErrValidation) {
+			t.Errorf("DeclineMerge(unknown) error = %v, want svcroot.ErrValidation", err)
+		}
+		if env.oidcStore.sessionCalls != 0 || len(env.oidcStore.identities) != 0 {
+			t.Error("unknown merge token created session or identity")
+		}
+	})
+
+	t.Run("expired confirm", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		env.addUser(targetID, "Ana")
+		pending, err := env.service.pendingMerge(ctx, "slack", "slack-expired", targetID, "ana@example.com")
+		if err != nil {
+			t.Fatalf("pendingMerge() error = %v", err)
+		}
+		env.now = env.now.Add(svcroot.MergeTokenTTL)
+		if _, err := env.service.ConfirmMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+			t.Fatalf("ConfirmMerge(expired) error = %v, want svcroot.ErrValidation", err)
+		}
+		if env.oidcStore.sessionCalls != 0 || len(env.oidcStore.identities) != 0 {
+			t.Error("expired merge token created session or identity")
+		}
+		if len(env.oidcStore.mergeTokens) != 1 {
+			t.Errorf("expired token row was deleted before validation: %d remaining", len(env.oidcStore.mergeTokens))
+		}
+	})
+
+	t.Run("expired decline", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		env.addUser(targetID, "Ana")
+		pending, err := env.service.pendingMerge(ctx, "slack", "slack-expired", targetID, "ana@example.com")
+		if err != nil {
+			t.Fatalf("pendingMerge() error = %v", err)
+		}
+		env.now = env.now.Add(svcroot.MergeTokenTTL)
+		if err := env.service.DeclineMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+			t.Fatalf("DeclineMerge(expired) error = %v, want svcroot.ErrValidation", err)
+		}
+		if len(env.oidcStore.mergeTokens) != 1 {
+			t.Errorf("expired token row was deleted: %d remaining", len(env.oidcStore.mergeTokens))
+		}
+	})
+
+	t.Run("deleted target account", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		env.addUser(targetID, "Ana")
+		pending, err := env.service.pendingMerge(ctx, "slack", "slack-deleted", targetID, "ana@example.com")
+		if err != nil {
+			t.Fatalf("pendingMerge() error = %v", err)
+		}
+		env.oidcStore.mu.Lock()
+		delete(env.oidcStore.users, targetID)
+		env.oidcStore.mu.Unlock()
+		if _, err := env.service.ConfirmMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
+			t.Fatalf("ConfirmMerge(deleted target) error = %v, want svcroot.ErrValidation", err)
+		}
+		if env.oidcStore.sessionCalls != 0 || len(env.oidcStore.identities) != 0 {
+			t.Error("merge for deleted target created session or identity")
+		}
+	})
+
+	t.Run("identity already linked to another account", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		otherID := uuid.MustParse("01900000-0000-7000-8000-000000000002")
+		env.addUser(targetID, "Ana")
+		env.addUser(otherID, "Other")
+		env.oidcStore.mu.Lock()
+		env.oidcStore.identities[identityKey("slack", "slack-conflict")] = otherID
+		env.oidcStore.mu.Unlock()
+		pending, err := env.service.pendingMerge(ctx, "slack", "slack-conflict", targetID, "ana@example.com")
+		if err != nil {
+			t.Fatalf("pendingMerge() error = %v", err)
+		}
+		if _, err := env.service.ConfirmMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrConflict) {
+			t.Fatalf("ConfirmMerge(conflict) error = %v, want svcroot.ErrConflict", err)
+		}
+		if env.oidcStore.sessionCalls != 0 {
+			t.Errorf("conflicting merge created %d sessions, want 0", env.oidcStore.sessionCalls)
+		}
+		if linked := env.oidcStore.identities[identityKey("slack", "slack-conflict")]; linked != otherID {
+			t.Errorf("identity owner after conflict = %v, want %v", linked, otherID)
+		}
+		if len(env.oidcStore.mergeTokens) != 1 {
+			t.Errorf("conflicting merge changed token rows: %d remaining", len(env.oidcStore.mergeTokens))
+		}
+	})
+
+	t.Run("identity already linked to target", func(t *testing.T) {
+		env := newMergeTestEnv(t)
+		env.addUser(targetID, "Ana")
+		env.oidcStore.mu.Lock()
+		env.oidcStore.identities[identityKey("slack", "slack-same")] = targetID
+		env.oidcStore.mu.Unlock()
+		pending, err := env.service.pendingMerge(ctx, "slack", "slack-same", targetID, "ana@example.com")
+		if err != nil {
+			t.Fatalf("pendingMerge() error = %v", err)
+		}
+		result, err := env.service.ConfirmMerge(ctx, pending.MergeToken)
+		if err != nil {
+			t.Fatalf("ConfirmMerge(same identity) error = %v", err)
+		}
+		if result.SessionToken == "" || env.oidcStore.sessionUserID != targetID {
+			t.Errorf("ConfirmMerge(same identity) = %+v, session user %v", result, env.oidcStore.sessionUserID)
+		}
+		if len(env.oidcStore.mergeTokens) != 0 {
+			t.Errorf("token remains after idempotent confirm: %d", len(env.oidcStore.mergeTokens))
+		}
+	})
 }
