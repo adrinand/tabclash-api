@@ -236,8 +236,8 @@ func (s *MemoryOIDCStateStore) Consume(state string, now time.Time) (OIDCLoginSt
 
 // OIDCStore persists identities, users, and merge tokens for OIDC sign-in.
 type OIDCStore interface {
-	FindUserByIdentity(ctx context.Context, provider, subject string) (service.User, bool, error)
-	FindUserByEmail(ctx context.Context, email string) (service.User, bool, error)
+	FindUserByIdentity(ctx context.Context, provider, subject string) (User, bool, error)
+	FindUserByEmail(ctx context.Context, email string) (User, bool, error)
 	CreateUserWithIdentity(ctx context.Context, userID, identityID uuid.UUID, name, email string, avatar *string, provider, subject string) error
 	CreateMergeToken(ctx context.Context, id uuid.UUID, tokenHash []byte, provider, subject string, targetUserID uuid.UUID, createdAt, expiresAt time.Time) error
 	ConfirmMerge(ctx context.Context, tokenHash []byte, identityID uuid.UUID, now time.Time, sessionID []byte, sessionExpiresAt time.Time) (uuid.UUID, error)
@@ -310,77 +310,77 @@ func (s *OIDCService) Start(_ context.Context, providerName string) (string, str
 		Provider:     providerName,
 		CodeVerifier: codeVerifier,
 		Nonce:        nonce,
-		ExpiresAt:    now.Add(service.OIDCStateTTL),
+		ExpiresAt:    now.Add(OIDCStateTTL),
 	})
 	return provider.authURL(state, nonce, codeVerifier), state, nil
 }
 
 // Callback consumes the login state, exchanges the code with PKCE, verifies
 // the ID token, and either creates a session or starts a confirmed merge.
-func (s *OIDCService) Callback(ctx context.Context, providerName, code, state string) (service.OIDCLoginResult, error) {
+func (s *OIDCService) Callback(ctx context.Context, providerName, code, state string) (OIDCLoginResult, error) {
 	provider, err := s.provider(providerName)
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	if strings.TrimSpace(code) == "" || strings.TrimSpace(state) == "" {
-		return service.OIDCLoginResult{}, fmt.Errorf("%w: missing code or state", service.ErrValidation)
+		return OIDCLoginResult{}, fmt.Errorf("%w: missing code or state", service.ErrValidation)
 	}
 	loginState, ok := s.states.Consume(state, s.now().UTC())
 	if !ok || loginState.Provider != providerName {
-		return service.OIDCLoginResult{}, fmt.Errorf("%w: invalid or expired state", service.ErrValidation)
+		return OIDCLoginResult{}, fmt.Errorf("%w: invalid or expired state", service.ErrValidation)
 	}
 
 	oauthToken, err := provider.exchange(ctx, code, loginState.CodeVerifier)
 	if err != nil {
-		return service.OIDCLoginResult{}, oidcProviderError(err, "token exchange failed")
+		return OIDCLoginResult{}, oidcProviderError(err, "token exchange failed")
 	}
 	rawIDToken, ok := oauthToken.Extra("id_token").(string)
 	if !ok || rawIDToken == "" {
-		return service.OIDCLoginResult{}, fmt.Errorf("%w: missing id_token", service.ErrValidation)
+		return OIDCLoginResult{}, fmt.Errorf("%w: missing id_token", service.ErrValidation)
 	}
 	idToken, err := provider.verifyIDToken(ctx, rawIDToken)
 	if err != nil {
-		return service.OIDCLoginResult{}, oidcProviderError(err, "id_token verification failed")
+		return OIDCLoginResult{}, oidcProviderError(err, "id_token verification failed")
 	}
 	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(loginState.Nonce)) != 1 {
-		return service.OIDCLoginResult{}, fmt.Errorf("%w: nonce mismatch", service.ErrValidation)
+		return OIDCLoginResult{}, fmt.Errorf("%w: nonce mismatch", service.ErrValidation)
 	}
 
 	var claims oidcProfileClaims
 	if err := idToken.Claims(&claims); err != nil {
-		return service.OIDCLoginResult{}, fmt.Errorf("%w: invalid claims", service.ErrValidation)
+		return OIDCLoginResult{}, fmt.Errorf("%w: invalid claims", service.ErrValidation)
 	}
 	if provider.useUserInfo {
 		info, err := provider.userInfo(ctx, oauthToken, idToken.Subject)
 		if err != nil {
-			return service.OIDCLoginResult{}, oidcProviderError(err, "userinfo failed")
+			return OIDCLoginResult{}, oidcProviderError(err, "userinfo failed")
 		}
 		claims = info
 	}
 	email := strings.ToLower(strings.TrimSpace(claims.Email))
 	if !claims.EmailVerified || email == "" || idToken.Subject == "" {
-		return service.OIDCLoginResult{}, fmt.Errorf("%w: verified email required", service.ErrValidation)
+		return OIDCLoginResult{}, fmt.Errorf("%w: verified email required", service.ErrValidation)
 	}
 
 	if user, found, err := s.store.FindUserByIdentity(ctx, provider.name, idToken.Subject); err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	} else if found {
 		return s.issueSession(ctx, user.ID)
 	}
 
 	if user, found, err := s.store.FindUserByEmail(ctx, email); err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	} else if found {
 		return s.pendingMerge(ctx, provider.name, idToken.Subject, user.ID, email)
 	}
 
 	userID, err := uuid.NewV7()
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	identityID, err := uuid.NewV7()
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	name := strings.TrimSpace(claims.Name)
 	if name == "" {
@@ -402,7 +402,7 @@ func (s *OIDCService) Callback(ctx context.Context, providerName, code, state st
 				return s.pendingMerge(ctx, provider.name, idToken.Subject, user.ID, email)
 			}
 		}
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	return s.issueSession(ctx, userID)
 }
@@ -421,52 +421,52 @@ func oidcProviderError(err error, message string) error {
 	return fmt.Errorf("%w: %s", service.ErrValidation, message)
 }
 
-func (s *OIDCService) issueSession(ctx context.Context, userID uuid.UUID) (service.OIDCLoginResult, error) {
+func (s *OIDCService) issueSession(ctx context.Context, userID uuid.UUID) (OIDCLoginResult, error) {
 	rawToken, expiresAt, err := s.sessions.CreateSession(ctx, userID)
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
-	return service.OIDCLoginResult{SessionToken: rawToken, SessionExpiresAt: expiresAt}, nil
+	return OIDCLoginResult{SessionToken: rawToken, SessionExpiresAt: expiresAt}, nil
 }
 
-func (s *OIDCService) pendingMerge(ctx context.Context, provider, subject string, targetUserID uuid.UUID, email string) (service.OIDCLoginResult, error) {
+func (s *OIDCService) pendingMerge(ctx context.Context, provider, subject string, targetUserID uuid.UUID, email string) (OIDCLoginResult, error) {
 	rawToken, err := s.randomToken()
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	id, err := uuid.NewV7()
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	now := s.now().UTC()
-	expiresAt := now.Add(service.MergeTokenTTL)
+	expiresAt := now.Add(MergeTokenTTL)
 	if err := s.store.CreateMergeToken(ctx, id, HashToken(rawToken), provider, subject, targetUserID, now, expiresAt); err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
-	return service.OIDCLoginResult{MergeToken: rawToken, MergeEmail: email}, nil
+	return OIDCLoginResult{MergeToken: rawToken, MergeEmail: email}, nil
 }
 
 // ConfirmMerge consumes a single-use merge token, attaches its provider
 // identity to the bound target account, and issues a new session in the same
 // store transaction so a failed session write cannot strand the token.
-func (s *OIDCService) ConfirmMerge(ctx context.Context, rawToken string) (service.OIDCLoginResult, error) {
+func (s *OIDCService) ConfirmMerge(ctx context.Context, rawToken string) (OIDCLoginResult, error) {
 	tokenHash, err := parseMergeToken(rawToken)
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	identityID, err := uuid.NewV7()
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	now := s.now().UTC()
 	rawSessionToken, sessionID, sessionExpiresAt, err := s.sessions.prepareSession(now)
 	if err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
 	if _, err := s.store.ConfirmMerge(ctx, tokenHash, identityID, now, sessionID, sessionExpiresAt); err != nil {
-		return service.OIDCLoginResult{}, err
+		return OIDCLoginResult{}, err
 	}
-	return service.OIDCLoginResult{SessionToken: rawSessionToken, SessionExpiresAt: sessionExpiresAt}, nil
+	return OIDCLoginResult{SessionToken: rawSessionToken, SessionExpiresAt: sessionExpiresAt}, nil
 }
 
 // DeclineMerge discards a valid single-use merge token without touching the

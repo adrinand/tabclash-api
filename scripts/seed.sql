@@ -25,12 +25,10 @@ VALUES
     ('01900000-0000-7000-8000-000000000003', '01900000-0000-7000-8000-000000000101', 'member')
 ON CONFLICT DO NOTHING;
 
-INSERT INTO invites (id, group_id, created_by, token, active)
+INSERT INTO invites (group_id, created_by, token)
 VALUES (
-    '01900000-0000-7000-8000-000000000201',
     '01900000-0000-7000-8000-000000000101',
     '01900000-0000-7000-8000-000000000001',
-    'local-dev-invite',
-    true
+    'local-dev-invite'
 )
 ON CONFLICT DO NOTHING;

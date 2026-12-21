@@ -157,6 +157,17 @@ const (
 	MatchCreationParticipantsOnly MatchCreationPolicy = "participants_only"
 )
 
+// InvitePolicy controls who can see and share a group's invite link. Managing
+// the link (regenerating, re-enabling, disabling) stays owner/admin-only.
+type InvitePolicy string
+
+const (
+	// InvitePolicyAdmins allows only the owner and admins to see the link.
+	InvitePolicyAdmins InvitePolicy = "admins"
+	// InvitePolicyMembers allows every group member to see the link.
+	InvitePolicyMembers InvitePolicy = "members"
+)
+
 // MembershipFor finds an actor's valid membership in a group.
 func MembershipFor(memberships []Membership, userID, groupID uuid.UUID) (Membership, bool) {
 	if userID == uuid.Nil || groupID == uuid.Nil {
@@ -477,6 +488,31 @@ func (p *PolicyService) CanManageMember(actorID, groupID uuid.UUID, membership, 
 		return Deny(DenyNotFound)
 	}
 	if target.Role == RoleOwner {
+		return Deny(DenyForbidden)
+	}
+	return Allow()
+}
+
+// CanViewInvite allows the owner and admins to see the group's invite link, and
+// any member when the group's invite policy is members. Managing the link stays
+// restricted to CanManageGroup.
+func (p *PolicyService) CanViewInvite(actorID, groupID uuid.UUID, membership *Membership, invitePolicy InvitePolicy) Decision {
+	if decision := p.CanViewGroup(actorID, groupID, membership); !decision.Allowed() {
+		return decision
+	}
+	if membership.Role.canManageGroup() || invitePolicy == InvitePolicyMembers {
+		return Allow()
+	}
+	return Deny(DenyForbidden)
+}
+
+// CanLeaveGroup allows a member or admin to remove their own membership. The
+// owner cannot leave; ownership must be transferred first.
+func (p *PolicyService) CanLeaveGroup(actorID, groupID uuid.UUID, membership *Membership) Decision {
+	if decision := p.CanViewGroup(actorID, groupID, membership); !decision.Allowed() {
+		return decision
+	}
+	if membership.Role == RoleOwner {
 		return Deny(DenyForbidden)
 	}
 	return Allow()

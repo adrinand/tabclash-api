@@ -5,7 +5,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
 
 // RatingsStore reads rating-derived data such as placement counts.
@@ -20,7 +20,7 @@ func NewRatingsStore(db DBTX) *RatingsStore {
 
 // PlacementCounts returns valid, non-excluded match and distinct opposing
 // player counts grouped by sport and format.
-func (s *RatingsStore) PlacementCounts(ctx context.Context, userID uuid.UUID) ([]service.PlacementCount, error) {
+func (s *RatingsStore) PlacementCounts(ctx context.Context, userID uuid.UUID) ([]placement.PlacementCount, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT
 			m.sport,
@@ -39,9 +39,9 @@ func (s *RatingsStore) PlacementCounts(ctx context.Context, userID uuid.UUID) ([
 	}
 	defer rows.Close()
 
-	counts := make([]service.PlacementCount, 0)
+	counts := make([]placement.PlacementCount, 0)
 	for rows.Next() {
-		var count service.PlacementCount
+		var count placement.PlacementCount
 		if err := rows.Scan(&count.Sport, &count.Format, &count.Matches, &count.Opponents); err != nil {
 			return nil, err
 		}

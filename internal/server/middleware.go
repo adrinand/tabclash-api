@@ -112,8 +112,9 @@ func (s *Server) observeMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		excluded := r.URL.Path == "/metrics"
 		route := "excluded"
+		logPath := "excluded"
 		if !excluded {
-			route = s.routeLabel(r)
+			route, logPath = s.routeMatch(r)
 		}
 
 		// Always wrap the writer so downstream recovery and timeout middleware
@@ -136,7 +137,7 @@ func (s *Server) observeMiddleware(next http.Handler) http.Handler {
 
 		s.logger.InfoContext(r.Context(), "http request",
 			"method", r.Method,
-			"path", r.URL.Path,
+			"path", logPath,
 			"route", route,
 			"status", recorder.status,
 			"duration_ms", float64(duration.Microseconds())/1000.0,

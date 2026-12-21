@@ -29,7 +29,7 @@ func newTestServer(t *testing.T, requestTimeout time.Duration) (*Server, *bytes.
 		SessionTTL:             time.Hour,
 		SessionRefreshInterval: time.Minute,
 	}
-	return New(cfg, logger, nil, nil), &logs
+	return New(cfg, logger, nil, nil, nil), &logs
 }
 
 func logLines(t *testing.T, logs *bytes.Buffer) []map[string]any {
@@ -200,6 +200,40 @@ func TestRequestLogAndMetrics(t *testing.T) {
 	}
 	if !strings.Contains(weirdMetrics.Body.String(), `http_requests_total{method="OTHER",route="unmatched",status="405"} 1`) {
 		t.Errorf("custom method was not normalized to OTHER in metrics:\n%s", weirdMetrics.Body.String())
+	}
+}
+
+func TestRequestLogRedactsPathParameters(t *testing.T) {
+	srv, logs := newTestServer(t, time.Second)
+	const token = "secret-invite-token"
+
+	joinRecorder := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(joinRecorder, httptest.NewRequest(http.MethodPost, "/api/invites/"+token+"/join", nil))
+	if joinRecorder.Code != http.StatusUnauthorized {
+		t.Fatalf("join status = %d, want 401", joinRecorder.Code)
+	}
+
+	wrongMethodRecorder := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(wrongMethodRecorder, httptest.NewRequest(http.MethodGet, "/api/invites/"+token+"/join", nil))
+	if wrongMethodRecorder.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("wrong-method status = %d, want 405", wrongMethodRecorder.Code)
+	}
+
+	if strings.Contains(logs.String(), token) {
+		t.Fatalf("request logs leaked invite token: %s", logs.String())
+	}
+	lines := logLines(t, logs)
+	if len(lines) != 2 {
+		t.Fatalf("log lines = %d, want 2: %s", len(lines), logs.String())
+	}
+	if lines[0]["path"] != "/api/invites/{token}/join" {
+		t.Errorf("join path = %v, want route template", lines[0]["path"])
+	}
+	if lines[0]["route"] != "/api/invites/{token}/join" {
+		t.Errorf("join route = %v, want route template", lines[0]["route"])
+	}
+	if lines[1]["path"] != "unmatched" {
+		t.Errorf("unmatched path = %v, want unmatched", lines[1]["path"])
 	}
 }
 

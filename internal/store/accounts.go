@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/auth"
 )
 
 // AccountsStore persists users, identities, sessions, merge tokens, and
@@ -38,9 +39,9 @@ func (s *AccountsStore) CreateSession(ctx context.Context, id []byte, userID uui
 
 // GetSessionUser resolves a live session and its user. Expired, missing, or
 // anonymized-user sessions are reported as service.ErrUnauthenticated.
-func (s *AccountsStore) GetSessionUser(ctx context.Context, id []byte, now time.Time) (service.SessionUser, error) {
+func (s *AccountsStore) GetSessionUser(ctx context.Context, id []byte, now time.Time) (auth.SessionUser, error) {
 	var (
-		resolved service.SessionUser
+		resolved auth.SessionUser
 		email    pgtype.Text
 		avatar   pgtype.Text
 	)
@@ -67,9 +68,9 @@ func (s *AccountsStore) GetSessionUser(ctx context.Context, id []byte, now time.
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return service.SessionUser{}, service.ErrUnauthenticated
+			return auth.SessionUser{}, service.ErrUnauthenticated
 		}
-		return service.SessionUser{}, err
+		return auth.SessionUser{}, err
 	}
 	if email.Valid {
 		value := email.String
@@ -110,9 +111,9 @@ func (s *AccountsStore) DeleteSessionsForUser(ctx context.Context, userID uuid.U
 	return err
 }
 
-func scanUser(row pgx.Row) (service.User, error) {
+func scanUser(row pgx.Row) (auth.User, error) {
 	var (
-		user   service.User
+		user   auth.User
 		email  pgtype.Text
 		avatar pgtype.Text
 	)
@@ -126,7 +127,7 @@ func scanUser(row pgx.Row) (service.User, error) {
 		&user.IsPlatformAdmin,
 	)
 	if err != nil {
-		return service.User{}, err
+		return auth.User{}, err
 	}
 	if email.Valid {
 		value := email.String
@@ -140,7 +141,7 @@ func scanUser(row pgx.Row) (service.User, error) {
 }
 
 // GetAccount loads the user and linked identities, without placement progress.
-func (s *AccountsStore) GetAccount(ctx context.Context, userID uuid.UUID) (service.User, []service.Identity, error) {
+func (s *AccountsStore) GetAccount(ctx context.Context, userID uuid.UUID) (auth.User, []auth.Identity, error) {
 	user, err := scanUser(s.db.QueryRow(ctx, `
 		SELECT id, name, email, avatar, leaderboard_opt_in, general_board_status, is_platform_admin
 		FROM users
@@ -148,29 +149,29 @@ func (s *AccountsStore) GetAccount(ctx context.Context, userID uuid.UUID) (servi
 	`, userID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return service.User{}, nil, service.ErrUnauthenticated
+			return auth.User{}, nil, service.ErrUnauthenticated
 		}
-		return service.User{}, nil, err
+		return auth.User{}, nil, err
 	}
 
 	rows, err := s.db.Query(ctx, `
 		SELECT provider FROM identities WHERE user_id = $1 ORDER BY provider
 	`, userID)
 	if err != nil {
-		return service.User{}, nil, err
+		return auth.User{}, nil, err
 	}
 	defer rows.Close()
 
-	identities := make([]service.Identity, 0)
+	identities := make([]auth.Identity, 0)
 	for rows.Next() {
-		var identity service.Identity
+		var identity auth.Identity
 		if err := rows.Scan(&identity.Provider); err != nil {
-			return service.User{}, nil, err
+			return auth.User{}, nil, err
 		}
 		identities = append(identities, identity)
 	}
 	if err := rows.Err(); err != nil {
-		return service.User{}, nil, err
+		return auth.User{}, nil, err
 	}
 	return user, identities, nil
 }
@@ -193,7 +194,7 @@ func (s *AccountsStore) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.
 }
 
 // FindUserByIdentity returns the user linked to provider+subject.
-func (s *AccountsStore) FindUserByIdentity(ctx context.Context, provider, subject string) (service.User, bool, error) {
+func (s *AccountsStore) FindUserByIdentity(ctx context.Context, provider, subject string) (auth.User, bool, error) {
 	user, err := scanUser(s.db.QueryRow(ctx, `
 		SELECT u.id, u.name, u.email, u.avatar, u.leaderboard_opt_in, u.general_board_status, u.is_platform_admin
 		FROM identities i
@@ -202,15 +203,15 @@ func (s *AccountsStore) FindUserByIdentity(ctx context.Context, provider, subjec
 	`, provider, subject))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return service.User{}, false, nil
+			return auth.User{}, false, nil
 		}
-		return service.User{}, false, err
+		return auth.User{}, false, err
 	}
 	return user, true, nil
 }
 
 // FindUserByEmail returns the non-deleted user with email.
-func (s *AccountsStore) FindUserByEmail(ctx context.Context, email string) (service.User, bool, error) {
+func (s *AccountsStore) FindUserByEmail(ctx context.Context, email string) (auth.User, bool, error) {
 	user, err := scanUser(s.db.QueryRow(ctx, `
 		SELECT id, name, email, avatar, leaderboard_opt_in, general_board_status, is_platform_admin
 		FROM users
@@ -218,9 +219,9 @@ func (s *AccountsStore) FindUserByEmail(ctx context.Context, email string) (serv
 	`, email))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return service.User{}, false, nil
+			return auth.User{}, false, nil
 		}
-		return service.User{}, false, err
+		return auth.User{}, false, err
 	}
 	return user, true, nil
 }

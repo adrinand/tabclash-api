@@ -6,18 +6,16 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-
-	"github.com/adrinand/tabclash-api/internal/service"
 )
 
 type fakeRatingsStore struct {
-	counts []service.PlacementCount
+	counts []PlacementCount
 	err    error
 	userID uuid.UUID
 	calls  int
 }
 
-func (f *fakeRatingsStore) PlacementCounts(_ context.Context, userID uuid.UUID) ([]service.PlacementCount, error) {
+func (f *fakeRatingsStore) PlacementCounts(_ context.Context, userID uuid.UUID) ([]PlacementCount, error) {
 	f.calls++
 	f.userID = userID
 	return f.counts, f.err
@@ -29,7 +27,7 @@ func TestProgressReportsAllCombinationsAndRequirements(t *testing.T) {
 	}
 
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
-	ratings := &fakeRatingsStore{counts: []service.PlacementCount{
+	ratings := &fakeRatingsStore{counts: []PlacementCount{
 		{Sport: "foosball", Format: "singles", Matches: MatchesRequired, Opponents: OpponentsRequired},
 		{Sport: "foosball", Format: "doubles", Matches: MatchesRequired - 1, Opponents: OpponentsRequired},
 		{Sport: "table_tennis", Format: "singles", Matches: MatchesRequired, Opponents: OpponentsRequired - 1},
@@ -46,7 +44,7 @@ func TestProgressReportsAllCombinationsAndRequirements(t *testing.T) {
 		t.Fatalf("Progress() entries = %d, want %d", len(placement), len(combinations))
 	}
 
-	bySportFormat := make(map[string]service.PlacementProgress)
+	bySportFormat := make(map[string]PlacementProgress)
 	for _, entry := range placement {
 		bySportFormat[entry.Sport+"/"+entry.Format] = entry
 		if entry.MatchesRequired != MatchesRequired || entry.OpponentsRequired != OpponentsRequired {

@@ -1,4 +1,4 @@
-// Package service defines shared service-layer errors and contracts.
+// Package service defines shared service-layer errors.
 package service
 
 import "errors"

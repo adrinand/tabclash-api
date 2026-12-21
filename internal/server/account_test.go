@@ -16,13 +16,15 @@ import (
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/auth"
+	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
 
 type fakeAccounts struct {
-	state            service.AuthState
+	state            auth.AuthState
 	authErr          error
 	lastRawToken     string
-	me               service.Me
+	me               auth.Me
 	meErr            error
 	logoutSessionIDs [][]byte
 	logoutErr        error
@@ -40,10 +42,10 @@ type fakeAccounts struct {
 	deleteErr error
 }
 
-func (f *fakeAccounts) Authenticate(_ context.Context, rawToken string) (service.AuthState, error) {
+func (f *fakeAccounts) Authenticate(_ context.Context, rawToken string) (auth.AuthState, error) {
 	f.lastRawToken = rawToken
 	if f.authErr != nil {
-		return service.AuthState{}, f.authErr
+		return auth.AuthState{}, f.authErr
 	}
 	return f.state, nil
 }
@@ -58,20 +60,20 @@ func (f *fakeAccounts) LogoutAll(_ context.Context, userID uuid.UUID) error {
 	return f.logoutAllErr
 }
 
-func (f *fakeAccounts) Me(_ context.Context, _ uuid.UUID) (service.Me, error) {
+func (f *fakeAccounts) Me(_ context.Context, _ uuid.UUID) (auth.Me, error) {
 	if f.meErr != nil {
-		return service.Me{}, f.meErr
+		return auth.Me{}, f.meErr
 	}
 	return f.me, nil
 }
 
-func (f *fakeAccounts) UpdateLeaderboardOptIn(_ context.Context, userID uuid.UUID, optIn bool) (service.Me, error) {
+func (f *fakeAccounts) UpdateLeaderboardOptIn(_ context.Context, userID uuid.UUID, optIn bool) (auth.Me, error) {
 	f.optInCalls = append(f.optInCalls, struct {
 		userID uuid.UUID
 		optIn  bool
 	}{userID: userID, optIn: optIn})
 	if f.optInErr != nil {
-		return service.Me{}, f.optInErr
+		return auth.Me{}, f.optInErr
 	}
 	me := f.me
 	me.LeaderboardOptIn = optIn
@@ -99,7 +101,7 @@ func newAccountTestServer(t *testing.T, accounts AuthService) (*Server, *bytes.B
 		SessionTTL:             720 * time.Hour,
 		SessionRefreshInterval: time.Hour,
 	}
-	return New(cfg, logger, accounts, nil), &logs
+	return New(cfg, logger, accounts, nil, nil), &logs
 }
 
 func authenticatedRequest(method, path, rawToken string, body *bytes.Buffer) *http.Request {
@@ -114,31 +116,31 @@ func authenticatedRequest(method, path, rawToken string, body *bytes.Buffer) *ht
 	return req
 }
 
-func sampleAuthState() (uuid.UUID, []byte, service.AuthState) {
+func sampleAuthState() (uuid.UUID, []byte, auth.AuthState) {
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	sessionID := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	state := service.AuthState{
-		Session: service.Session{
+	state := auth.AuthState{
+		Session: auth.Session{
 			ID:        sessionID,
 			UserID:    userID,
 			ExpiresAt: time.Date(2027, 1, 17, 10, 0, 0, 0, time.UTC),
 		},
-		User: service.User{ID: userID, Name: "Ana"},
+		User: auth.User{ID: userID, Name: "Ana"},
 	}
 	return userID, sessionID, state
 }
 
-func sampleMe() service.Me {
-	return service.Me{
+func sampleMe() auth.Me {
+	return auth.Me{
 		ID:                 uuid.MustParse("01900000-0000-7000-8000-000000000001"),
 		Name:               "Ana",
 		Email:              stringPtr("ana@example.com"),
 		Avatar:             nil,
-		Identities:         []service.Identity{{Provider: "google"}, {Provider: "slack"}},
+		Identities:         []auth.Identity{{Provider: "google"}, {Provider: "slack"}},
 		LeaderboardOptIn:   false,
 		GeneralBoardStatus: "eligible",
 		IsPlatformAdmin:    false,
-		Placement: []service.PlacementProgress{
+		Placement: []placement.PlacementProgress{
 			{Sport: "foosball", Format: "singles", Matches: 2, Opponents: 1, MatchesRequired: 10, OpponentsRequired: 5},
 		},
 	}
@@ -215,7 +217,7 @@ func TestGetMeReturnsCurrentUser(t *testing.T) {
 	if fake.lastRawToken != "raw-token" {
 		t.Errorf("Authenticate token = %q, want raw-token", fake.lastRawToken)
 	}
-	var got service.Me
+	var got auth.Me
 	if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
 		t.Fatalf("response is not JSON: %v", err)
 	}
@@ -302,7 +304,7 @@ func TestPutLeaderboardOptIn(t *testing.T) {
 			if len(fake.optInCalls) != 1 || fake.optInCalls[0].userID != userID || fake.optInCalls[0].optIn != tt.wantOptIn {
 				t.Errorf("opt-in calls = %+v", fake.optInCalls)
 			}
-			var me service.Me
+			var me auth.Me
 			if err := json.Unmarshal(recorder.Body.Bytes(), &me); err != nil {
 				t.Fatalf("response is not JSON: %v", err)
 			}
