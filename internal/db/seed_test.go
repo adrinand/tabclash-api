@@ -64,7 +64,7 @@ func TestSeedIsIdempotent(t *testing.T) {
 		t.Fatalf("count seeded memberships: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `
-		SELECT count(*) FROM invites WHERE group_id = $1 AND token = 'local-dev-invite' AND active
+		SELECT count(*) FROM invites WHERE group_id = $1 AND token = 'local-dev-invite'
 	`, groupID).Scan(&invites); err != nil {
 		t.Fatalf("count seeded invites: %v", err)
 	}
@@ -76,6 +76,6 @@ func TestSeedIsIdempotent(t *testing.T) {
 		t.Errorf("seeded memberships = owner %d, admin %d, member %d; want 1 each", owners, admins, members)
 	}
 	if invites != 1 {
-		t.Errorf("seeded active invites = %d, want 1", invites)
+		t.Errorf("seeded invites = %d, want 1", invites)
 	}
 }

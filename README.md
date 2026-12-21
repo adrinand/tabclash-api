@@ -8,13 +8,13 @@ The API follows the layered architecture in ADR 0021. These boundaries are manda
 
 - **`cmd/api`** is the composition root: it constructs concrete stores, services, and the server. It contains no business logic.
 - **`internal/server`** handles HTTP transport only: routing, middleware, cookies, redirects, request decoding, response encoding, and mapping service errors to HTTP status/envelopes. It declares consumer-side interfaces for the services it uses (for example `AuthService`, `OIDCService`). It must not import `internal/store`, `internal/service/policy`, database drivers, or contain SQL, domain authorization, or business logic. Handlers never inline policy checks.
-- **`internal/service`** (root package) holds shared service errors (`ErrUnauthenticated`, `ErrForbidden`, `ErrNotFound`, `ErrValidation`, `ErrConflict`, `ErrUnavailable`) and shared domain/service models only.
-- **`internal/service/<area>`** owns business logic and authorization for its area. Keep `internal/service/auth` cohesive for sessions, OIDC, current-account views, and opt-in, and `internal/service/placement` for general-board placement progress rules. Services declare the interfaces they consume. They must not import `net/http`, `internal/httpx`, `internal/server`, `internal/store`, or `pgx`/`pgconn`/SQL drivers. Services inject `*policy.PolicyService` and map policy denials to shared service errors.
+- **`internal/service`** (root package) holds shared service errors (`ErrUnauthenticated`, `ErrForbidden`, `ErrNotFound`, `ErrValidation`, `ErrConflict`, `ErrUnavailable`) only.
+- **`internal/service/<area>`** owns its models, business logic, and authorization for its area. Keep `internal/service/auth` cohesive for sessions, OIDC, current-account views, and opt-in, and `internal/service/placement` for general-board placement progress rules. Keep each area's types beside the logic that uses them (for example `groups.BestOf` and groups settings in `internal/service/groups`). Services declare the interfaces they consume. They must not import `net/http`, `internal/httpx`, `internal/server`, `internal/store`, or `pgx`/`pgconn`/SQL drivers. Services inject `*policy.PolicyService` and map policy denials to shared service errors.
 - **`internal/service/policy`** exposes `PolicyService` and returns pure domain decisions (`Decision`/`DenyReason`). It has no HTTP status/transport concerns, IO, or database access. Only services call it; handlers must not import it.
 - **`internal/store`** is a flat package with one file per logical app part (`accounts.go`, `ratings.go`, and later files such as `groups.go`, `matches.go`, `notifications.go`). It owns production SQL and maps database constraint errors to shared service errors. Do not add a generic `PostgresStore`, CRUD/repository base, or one store per table. Stores return persistence data and do not encode business rules or HTTP handling. Use only the minimal `tx.go` `DBTX`/`TxRunner.WithTx` helper when an operation needs multiple statements to commit atomically.
 - **`internal/db`** is limited to opening the pool (`Open`) and schema/seed/store integration tests. Production business SQL does not live here.
 - **`internal/httpx`** holds generic HTTP helpers only (`WriteJSON`, `WriteError`, `WriteUnauthorized`, `RequireJSONRequest`, JSON decoding). Do not define generic HTTP helpers inside handlers when they belong in this package. Domain logic must not live here.
-- **Dependencies are one-way:** `cmd/api` wires concrete implementations; `internal/server` depends on `internal/service` contracts and `internal/httpx`; services depend on the shared service package, policy service, and consumer-side store interfaces; stores may depend on shared `internal/service` models/errors and `pgx`. Services and handlers must never import `internal/store` or database drivers, and handlers must never import `internal/service/policy`.
+- **Dependencies are one-way:** `cmd/api` wires concrete implementations; `internal/server` depends on area service contracts and `internal/httpx`; services depend on shared service errors, other area models they consume, the policy service, and consumer-side store interfaces; stores may depend on area service models (`auth.User`, `groups.Group`, `placement.PlacementCount`, …) and shared service errors, plus `pgx`. Services and handlers must never import `internal/store` or database drivers, and handlers must never import `internal/service/policy`.
 - **Tests follow the same seams:** service tests use fakes for consumer store interfaces, server tests use fake service interfaces, and Postgres integration tests live in `internal/db` behind `TEST_DATABASE_URL`. Unit tests must not require a live database.
 
 ## Requirements
@@ -94,6 +94,18 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `GET /api/auth/slack/callback` — complete Slack OIDC sign-in
 - `POST /api/auth/merge/confirm` — confirm a pending account merge with `{"merge_token":"..."}`; attaches the identity, consumes the token, and sets the session cookie
 - `POST /api/auth/merge/decline` — decline a pending account merge with `{"merge_token":"..."}`; discards the token without linking the identity
+- `POST /api/groups` — create a group with `{"name":"...","description":"..."}`, its owner membership, and its invite token (session cookie, JSON body)
+- `GET /api/groups` — list the caller's live groups with their role (session cookie)
+- `GET /api/groups/{id}` — group detail and settings with the caller's role, plus `invite` (`{"active":true,"token":"..."}` or `null`) for admins/owners and for all members when `invite_policy` is `members`; 404 for non-members and deleted groups (session cookie)
+- `PATCH /api/groups/{id}` — partial update of name, description, and per-sport settings (`enabled`, `best_of`: `"any"` or an odd number); admin or owner only (session cookie, JSON body)
+- `DELETE /api/groups/{id}` — soft delete the group and remove its invite token; owner only (session cookie, no body)
+- `POST /api/groups/{id}/invites` — return the group's invite token, or replace it in place with `{"regenerate":true}`; issues a fresh token if disabled; admin or owner only regardless of `invite_policy` (session cookie, optional JSON body)
+- `DELETE /api/groups/{id}/invites` — remove the group's invite token; admin or owner only (session cookie, no body)
+- `POST /api/invites/{token}/join` — idempotently join a group via its invite token; new joiners become members (session cookie, no body)
+- `GET /api/groups/{id}/members` — list members with roles, owner first (session cookie)
+- `PATCH /api/groups/{id}/members/{uid}` — promote or demote a non-owner member with `{"role":"admin"|"member"}`; admin or owner only (session cookie, JSON body)
+- `DELETE /api/groups/{id}/members/{uid}` — remove a non-owner member, or leave the group by passing your own user ID; admins/owners for others, any non-owner for self (session cookie, no body)
+- `POST /api/groups/{id}/transfer` — transfer ownership to an existing admin with `{"user_id":"..."}`; owner only (session cookie, JSON body)
 
 ## Tests
 

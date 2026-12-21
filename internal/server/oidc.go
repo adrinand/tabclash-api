@@ -9,6 +9,7 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/auth"
 )
 
 func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
@@ -23,7 +24,7 @@ func (s *Server) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 		s.writeOIDCError(w, r, err)
 		return
 	}
-	setOIDCStateCookie(w, state, service.OIDCStateTTL)
+	setOIDCStateCookie(w, state, auth.OIDCStateTTL)
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 

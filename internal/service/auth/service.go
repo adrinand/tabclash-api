@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
@@ -20,11 +21,11 @@ const AccountReauthWindow = 5 * time.Minute
 // AccountsStore is the persistence contract consumed by auth services.
 type AccountsStore interface {
 	CreateSession(ctx context.Context, id []byte, userID uuid.UUID, createdAt, expiresAt time.Time) error
-	GetSessionUser(ctx context.Context, id []byte, now time.Time) (service.SessionUser, error)
+	GetSessionUser(ctx context.Context, id []byte, now time.Time) (SessionUser, error)
 	TouchSession(ctx context.Context, id []byte, lastSeenAt, expiresAt, now time.Time) error
 	DeleteSession(ctx context.Context, id []byte) error
 	DeleteSessionsForUser(ctx context.Context, userID uuid.UUID) error
-	GetAccount(ctx context.Context, userID uuid.UUID) (service.User, []service.Identity, error)
+	GetAccount(ctx context.Context, userID uuid.UUID) (User, []Identity, error)
 	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) error
 	DeleteAccount(ctx context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error
 }
@@ -32,7 +33,7 @@ type AccountsStore interface {
 // PlacementService is the placement progress behavior consumed by account
 // views.
 type PlacementService interface {
-	Progress(ctx context.Context, userID uuid.UUID) ([]service.PlacementProgress, error)
+	Progress(ctx context.Context, userID uuid.UUID) ([]placement.PlacementProgress, error)
 }
 
 // Service manages sessions and account operations.
@@ -89,25 +90,25 @@ func (s *Service) prepareSession(now time.Time) (rawToken string, id []byte, exp
 
 // Authenticate resolves a raw session token to a user, rejects expired or
 // revoked sessions, and slides expiry at most once per refresh interval.
-func (s *Service) Authenticate(ctx context.Context, rawToken string) (service.AuthState, error) {
+func (s *Service) Authenticate(ctx context.Context, rawToken string) (AuthState, error) {
 	sessionID, err := parseSessionToken(rawToken)
 	if err != nil {
-		return service.AuthState{}, service.ErrUnauthenticated
+		return AuthState{}, service.ErrUnauthenticated
 	}
 	now := s.now().UTC()
 	resolved, err := s.accounts.GetSessionUser(ctx, sessionID, now)
 	if err != nil {
-		return service.AuthState{}, err
+		return AuthState{}, err
 	}
 
-	state := service.AuthState{
+	state := AuthState{
 		Session: resolved.Session,
 		User:    resolved.User,
 	}
 	if !now.Before(resolved.Session.LastSeenAt.Add(s.refreshInterval)) {
 		newExpiresAt := now.Add(s.sessionTTL)
 		if err := s.accounts.TouchSession(ctx, resolved.Session.ID, now, newExpiresAt, now); err != nil {
-			return service.AuthState{}, err
+			return AuthState{}, err
 		}
 		state.Session.LastSeenAt = now
 		state.Session.ExpiresAt = newExpiresAt
@@ -127,16 +128,16 @@ func (s *Service) LogoutAll(ctx context.Context, userID uuid.UUID) error {
 }
 
 // Me loads the current user, linked identities, and placement progress.
-func (s *Service) Me(ctx context.Context, userID uuid.UUID) (service.Me, error) {
+func (s *Service) Me(ctx context.Context, userID uuid.UUID) (Me, error) {
 	user, identities, err := s.accounts.GetAccount(ctx, userID)
 	if err != nil {
-		return service.Me{}, err
+		return Me{}, err
 	}
 	placement, err := s.placement.Progress(ctx, userID)
 	if err != nil {
-		return service.Me{}, err
+		return Me{}, err
 	}
-	return service.Me{
+	return Me{
 		ID:                 user.ID,
 		Name:               user.Name,
 		Email:              user.Email,
@@ -151,9 +152,9 @@ func (s *Service) Me(ctx context.Context, userID uuid.UUID) (service.Me, error) 
 
 // UpdateLeaderboardOptIn persists the opt-in flag without touching ratings
 // and returns the updated account view.
-func (s *Service) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (service.Me, error) {
+func (s *Service) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (Me, error) {
 	if err := s.accounts.UpdateLeaderboardOptIn(ctx, userID, optIn); err != nil {
-		return service.Me{}, err
+		return Me{}, err
 	}
 	return s.Me(ctx, userID)
 }

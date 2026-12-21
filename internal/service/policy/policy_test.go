@@ -367,6 +367,25 @@ func TestManageGroupAndOwnership(t *testing.T) {
 	assertDecision(t, testPolicy.CanManageMember(userD, groupA, nil, targetMember), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanManageMember(userB, groupA, admin, targetOtherGroupAdmin), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanManageMember(userB, groupA, admin, nil), false, DenyNotFound)
+	// Leave group: any non-owner may remove themselves; the owner must transfer
+	// ownership first.
+	assertDecision(t, testPolicy.CanLeaveGroup(userB, groupA, admin), true, 0)
+	assertDecision(t, testPolicy.CanLeaveGroup(userC, groupA, member), true, 0)
+	assertDecision(t, testPolicy.CanLeaveGroup(userA, groupA, owner), false, DenyForbidden)
+	assertDecision(t, testPolicy.CanLeaveGroup(userD, groupA, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanLeaveGroup(userD, groupA, member), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanLeaveGroup(userA, groupB, owner), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanLeaveGroup(uuid.Nil, groupA, nil), false, DenyUnauthenticated)
+	// Invite visibility: owner/admin always; members only when the policy
+	// allows all members to see the link.
+	assertDecision(t, testPolicy.CanViewInvite(userA, groupA, owner, InvitePolicyAdmins), true, 0)
+	assertDecision(t, testPolicy.CanViewInvite(userB, groupA, admin, InvitePolicyAdmins), true, 0)
+	assertDecision(t, testPolicy.CanViewInvite(userC, groupA, member, InvitePolicyAdmins), false, DenyForbidden)
+	assertDecision(t, testPolicy.CanViewInvite(userB, groupA, admin, InvitePolicyMembers), true, 0)
+	assertDecision(t, testPolicy.CanViewInvite(userC, groupA, member, InvitePolicyMembers), true, 0)
+	assertDecision(t, testPolicy.CanViewInvite(userD, groupA, nil, InvitePolicyMembers), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanViewInvite(userD, groupA, member, InvitePolicyMembers), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanViewInvite(uuid.Nil, groupA, owner, InvitePolicyMembers), false, DenyUnauthenticated)
 	assertDecision(t, testPolicy.CanChangeMemberRole(userA, groupA, owner, targetMember, RoleAdmin), true, 0)
 	assertDecision(t, testPolicy.CanChangeMemberRole(userB, groupA, admin, targetAdmin, RoleMember), true, 0)
 	assertDecision(t, testPolicy.CanChangeMemberRole(userB, groupA, admin, targetMember, RoleOwner), false, DenyForbidden)

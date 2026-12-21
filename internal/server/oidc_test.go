@@ -14,6 +14,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/auth"
 )
 
 type fakeOIDCService struct {
@@ -22,14 +23,14 @@ type fakeOIDCService struct {
 	startErr      error
 	startProvider string
 
-	callbackResult   service.OIDCLoginResult
+	callbackResult   auth.OIDCLoginResult
 	callbackErr      error
 	callbackProvider string
 	callbackCode     string
 	callbackState    string
 	callbackCalls    int
 
-	confirmResult service.OIDCLoginResult
+	confirmResult auth.OIDCLoginResult
 	confirmErr    error
 	confirmToken  string
 	confirmCalls  int
@@ -47,22 +48,22 @@ func (f *fakeOIDCService) Start(_ context.Context, provider string) (string, str
 	return f.startURL, f.startState, nil
 }
 
-func (f *fakeOIDCService) Callback(_ context.Context, provider, code, state string) (service.OIDCLoginResult, error) {
+func (f *fakeOIDCService) Callback(_ context.Context, provider, code, state string) (auth.OIDCLoginResult, error) {
 	f.callbackCalls++
 	f.callbackProvider = provider
 	f.callbackCode = code
 	f.callbackState = state
 	if f.callbackErr != nil {
-		return service.OIDCLoginResult{}, f.callbackErr
+		return auth.OIDCLoginResult{}, f.callbackErr
 	}
 	return f.callbackResult, nil
 }
 
-func (f *fakeOIDCService) ConfirmMerge(_ context.Context, rawToken string) (service.OIDCLoginResult, error) {
+func (f *fakeOIDCService) ConfirmMerge(_ context.Context, rawToken string) (auth.OIDCLoginResult, error) {
 	f.confirmCalls++
 	f.confirmToken = rawToken
 	if f.confirmErr != nil {
-		return service.OIDCLoginResult{}, f.confirmErr
+		return auth.OIDCLoginResult{}, f.confirmErr
 	}
 	return f.confirmResult, nil
 }
@@ -86,7 +87,7 @@ func newOIDCTestServer(t *testing.T, oidc OIDCService) (*Server, *bytes.Buffer) 
 		SessionTTL:             720 * time.Hour,
 		SessionRefreshInterval: time.Hour,
 	}
-	return New(cfg, logger, nil, oidc), &logs
+	return New(cfg, logger, nil, oidc, nil), &logs
 }
 
 func cookieByName(cookies []*http.Cookie, name string) *http.Cookie {
@@ -174,7 +175,7 @@ func callbackRequest(provider, query, stateCookie string) *http.Request {
 func TestOIDCCallbackIssuesSessionOrPendingMerge(t *testing.T) {
 	t.Run("session", func(t *testing.T) {
 		expires := time.Date(2027, 1, 17, 10, 0, 0, 0, time.UTC)
-		fake := &fakeOIDCService{callbackResult: service.OIDCLoginResult{
+		fake := &fakeOIDCService{callbackResult: auth.OIDCLoginResult{
 			SessionToken:     "raw-session-token",
 			SessionExpiresAt: expires,
 		}}
@@ -209,7 +210,7 @@ func TestOIDCCallbackIssuesSessionOrPendingMerge(t *testing.T) {
 	})
 
 	t.Run("pending merge", func(t *testing.T) {
-		fake := &fakeOIDCService{callbackResult: service.OIDCLoginResult{
+		fake := &fakeOIDCService{callbackResult: auth.OIDCLoginResult{
 			MergeToken: "merge-token-1",
 			MergeEmail: "ana@example.com",
 		}}
@@ -383,7 +384,7 @@ func mergeTestRequest(path, body string, contentType bool) *http.Request {
 func TestMergeConfirm(t *testing.T) {
 	t.Run("success sets session cookie", func(t *testing.T) {
 		expires := time.Date(2027, 1, 17, 10, 0, 0, 0, time.UTC)
-		fake := &fakeOIDCService{confirmResult: service.OIDCLoginResult{
+		fake := &fakeOIDCService{confirmResult: auth.OIDCLoginResult{
 			SessionToken:     "raw-merge-session-token",
 			SessionExpiresAt: expires,
 		}}

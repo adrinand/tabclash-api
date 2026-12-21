@@ -200,6 +200,79 @@ func TestSchemaMigrations(t *testing.T) {
 	runTern(t, databaseURL, "0")
 }
 
+func TestInviteMigrationDropsInactiveAndDuplicateTokens(t *testing.T) {
+	databaseURL := requireTestDatabaseURL(t)
+	ctx := context.Background()
+
+	runTern(t, databaseURL, "0")
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = ternMigrate(cleanupCtx, databaseURL, "0")
+	})
+
+	runTern(t, databaseURL, "4")
+
+	pool, err := OpenConnection(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer pool.Close()
+
+	userID := uuid.NewString()
+	mixedGroupID := uuid.NewString()
+	inactiveGroupID := uuid.NewString()
+	activeGroupID := uuid.NewString()
+	execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Ana')`, userID)
+	execOK(t, pool, `
+		INSERT INTO groups (id, created_by, name)
+		VALUES ($1, $2, 'Mixed'), ($3, $2, 'Inactive'), ($4, $2, 'Active')
+	`, mixedGroupID, userID, inactiveGroupID, activeGroupID)
+	execOK(t, pool, `
+		INSERT INTO invites (id, group_id, created_by, token, active)
+		VALUES
+			($1, $2, $3, 'mixed-inactive', false),
+			($4, $2, $3, 'mixed-b', true),
+			($5, $2, $3, 'mixed-a', true),
+			($6, $7, $3, 'inactive-only', false),
+			($8, $9, $3, 'single-active', true)
+	`, uuid.NewString(), mixedGroupID, userID, uuid.NewString(), uuid.NewString(), uuid.NewString(), inactiveGroupID, uuid.NewString(), activeGroupID)
+
+	runTern(t, databaseURL, "5")
+
+	rows, err := pool.Query(ctx, `SELECT group_id::text || '/' || token FROM invites ORDER BY token`)
+	if err != nil {
+		t.Fatalf("query migrated invites: %v", err)
+	}
+	var got []string
+	for rows.Next() {
+		var entry string
+		if err := rows.Scan(&entry); err != nil {
+			t.Fatalf("scan migrated invite: %v", err)
+		}
+		got = append(got, entry)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate migrated invites: %v", err)
+	}
+	want := []string{mixedGroupID + "/mixed-a", activeGroupID + "/single-active"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("migrated invites = %v, want %v", got, want)
+	}
+
+	var removedColumns int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'invites'
+		  AND column_name IN ('id', 'active')
+	`).Scan(&removedColumns); err != nil {
+		t.Fatalf("query invites columns: %v", err)
+	}
+	if removedColumns != 0 {
+		t.Errorf("invites still has %d legacy columns, want 0", removedColumns)
+	}
+}
+
 func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 	ctx := context.Background()
@@ -238,7 +311,7 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "merge_tokens", column: "token_hash", dataType: "bytea", nullable: "NO"},
 		{table: "groups", column: "settings", dataType: "jsonb", nullable: "NO", defaultPart: "'{}'"},
 		{table: "memberships", column: "joined_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
-		{table: "invites", column: "active", dataType: "boolean", nullable: "NO", defaultPart: "true"},
+		{table: "invites", column: "token", dataType: "text", nullable: "NO"},
 		{table: "matches", column: "group_id", dataType: "uuid", nullable: "YES"},
 		{table: "matches", column: "state", dataType: "text", nullable: "NO", defaultPart: "'open'"},
 		{table: "matches", column: "general_excluded", dataType: "boolean", nullable: "NO", defaultPart: "false"},
@@ -870,9 +943,10 @@ func assertAccountConstraints(t *testing.T, pool *pgxpool.Pool) {
 	execOK(t, pool, `INSERT INTO memberships (user_id, group_id, role) VALUES ($1, $2, 'owner')`, user3, secondGroupID)
 	execFails(t, pool, `INSERT INTO memberships (user_id, group_id, role) VALUES ($1, $2, 'owner')`, user2, secondGroupID)
 
-	execOK(t, pool, `INSERT INTO invites (id, group_id, created_by, token) VALUES ($1, $2, $3, 'invite-token-1')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO invites (id, group_id, created_by, token) VALUES ($1, $2, $3, 'invite-token-1')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO invites (id, group_id, created_by, token) VALUES ($1, $2, $3, '')`, uuid.NewString(), groupID, user1)
+	execOK(t, pool, `INSERT INTO invites (group_id, created_by, token) VALUES ($1, $2, 'invite-token-1')`, groupID, user1)
+	execFails(t, pool, `INSERT INTO invites (group_id, created_by, token) VALUES ($1, $2, 'invite-token-2')`, groupID, user1)
+	execFails(t, pool, `INSERT INTO invites (group_id, created_by, token) VALUES ($1, $2, 'invite-token-1')`, secondGroupID, user3)
+	execFails(t, pool, `INSERT INTO invites (group_id, created_by, token) VALUES ($1, $2, '')`, secondGroupID, user3)
 
 	execOK(t, pool, `UPDATE users SET deleted_at = now(), name = 'Deleted user', email = NULL, avatar = NULL WHERE id = $1`, user1)
 	var name string

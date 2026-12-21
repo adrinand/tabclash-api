@@ -1,9 +1,11 @@
-package service
+package auth
 
 import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
 
 const (
@@ -31,38 +33,17 @@ type Identity struct {
 	Provider string `json:"provider"`
 }
 
-// PlacementCount is the raw valid-match and distinct-opponent count for one
-// sport and format returned by the ratings store.
-type PlacementCount struct {
-	Sport     string
-	Format    string
-	Matches   int
-	Opponents int
-}
-
-// PlacementProgress is a player's general-board placement progress for one
-// sport and format.
-type PlacementProgress struct {
-	Sport             string `json:"sport"`
-	Format            string `json:"format"`
-	Matches           int    `json:"matches"`
-	Opponents         int    `json:"opponents"`
-	MatchesRequired   int    `json:"matches_required"`
-	OpponentsRequired int    `json:"opponents_required"`
-	Placed            bool   `json:"placed"`
-}
-
 // Me is the API representation of the current user.
 type Me struct {
-	ID                 uuid.UUID           `json:"id"`
-	Name               string              `json:"name"`
-	Email              *string             `json:"email"`
-	Avatar             *string             `json:"avatar"`
-	Identities         []Identity          `json:"identities"`
-	LeaderboardOptIn   bool                `json:"leaderboard_opt_in"`
-	GeneralBoardStatus string              `json:"general_board_status"`
-	IsPlatformAdmin    bool                `json:"is_platform_admin"`
-	Placement          []PlacementProgress `json:"placement"`
+	ID                 uuid.UUID                     `json:"id"`
+	Name               string                        `json:"name"`
+	Email              *string                       `json:"email"`
+	Avatar             *string                       `json:"avatar"`
+	Identities         []Identity                    `json:"identities"`
+	LeaderboardOptIn   bool                          `json:"leaderboard_opt_in"`
+	GeneralBoardStatus string                        `json:"general_board_status"`
+	IsPlatformAdmin    bool                          `json:"is_platform_admin"`
+	Placement          []placement.PlacementProgress `json:"placement"`
 }
 
 // Session is a server-side session row. ID is the SHA-256 hash of the raw

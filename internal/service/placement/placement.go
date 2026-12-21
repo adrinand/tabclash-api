@@ -5,13 +5,11 @@ import (
 	"context"
 
 	"github.com/google/uuid"
-
-	"github.com/adrinand/tabclash-api/internal/service"
 )
 
 // RatingsStore is the read contract for rating-derived placement counts.
 type RatingsStore interface {
-	PlacementCounts(ctx context.Context, userID uuid.UUID) ([]service.PlacementCount, error)
+	PlacementCounts(ctx context.Context, userID uuid.UUID) ([]PlacementCount, error)
 }
 
 const (
@@ -45,7 +43,7 @@ func NewService(ratings RatingsStore) *Service {
 
 // Progress returns placement progress for every supported sport and format
 // combination.
-func (s *Service) Progress(ctx context.Context, userID uuid.UUID) ([]service.PlacementProgress, error) {
+func (s *Service) Progress(ctx context.Context, userID uuid.UUID) ([]PlacementProgress, error) {
 	counts, err := s.ratings.PlacementCounts(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -53,20 +51,20 @@ func (s *Service) Progress(ctx context.Context, userID uuid.UUID) ([]service.Pla
 	return progress(counts), nil
 }
 
-func progress(counts []service.PlacementCount) []service.PlacementProgress {
+func progress(counts []PlacementCount) []PlacementProgress {
 	type progressKey struct {
 		sport  string
 		format string
 	}
-	byKey := make(map[progressKey]service.PlacementCount, len(counts))
+	byKey := make(map[progressKey]PlacementCount, len(counts))
 	for _, count := range counts {
 		byKey[progressKey{sport: count.Sport, format: count.Format}] = count
 	}
 
-	result := make([]service.PlacementProgress, 0, len(combinations))
+	result := make([]PlacementProgress, 0, len(combinations))
 	for _, combination := range combinations {
 		count := byKey[progressKey{sport: combination.sport, format: combination.format}]
-		result = append(result, service.PlacementProgress{
+		result = append(result, PlacementProgress{
 			Sport:             combination.sport,
 			Format:            combination.format,
 			Matches:           count.Matches,

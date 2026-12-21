@@ -47,7 +47,7 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 		t.Fatalf("CreateSession() error = %v", err)
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(rawToken)
-	if err != nil || len(decoded) != service.SessionTokenBytes {
+	if err != nil || len(decoded) != authsvc.SessionTokenBytes {
 		t.Fatalf("raw token decode len = %d, err = %v", len(decoded), err)
 	}
 	if expiresAt.Before(time.Now().Add(719 * time.Hour)) {
@@ -264,7 +264,7 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	if len(me.Placement) != 4 {
 		t.Fatalf("Placement entries = %d, want 4: %+v", len(me.Placement), me.Placement)
 	}
-	progress := make(map[string]service.PlacementProgress)
+	progress := make(map[string]placementsvc.PlacementProgress)
 	for _, entry := range me.Placement {
 		progress[entry.Sport+"/"+entry.Format] = entry
 		if entry.MatchesRequired != placementsvc.MatchesRequired || entry.OpponentsRequired != placementsvc.OpponentsRequired {

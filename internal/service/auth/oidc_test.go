@@ -205,7 +205,7 @@ func (m *mockOIDCProvider) userInfoRequestCount() int {
 
 type fakeOIDCStore struct {
 	mu               sync.Mutex
-	users            map[uuid.UUID]svcroot.User
+	users            map[uuid.UUID]User
 	identities       map[string]uuid.UUID
 	emailToUser      map[string]uuid.UUID
 	createCalls      int
@@ -232,7 +232,7 @@ type mergeTokenRecord struct {
 
 func newFakeOIDCStore() *fakeOIDCStore {
 	return &fakeOIDCStore{
-		users:       make(map[uuid.UUID]svcroot.User),
+		users:       make(map[uuid.UUID]User),
 		identities:  make(map[string]uuid.UUID),
 		emailToUser: make(map[string]uuid.UUID),
 	}
@@ -240,7 +240,7 @@ func newFakeOIDCStore() *fakeOIDCStore {
 
 func identityKey(provider, subject string) string { return provider + "|" + subject }
 
-func (f *fakeOIDCStore) addUser(user svcroot.User) {
+func (f *fakeOIDCStore) addUser(user User) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.users[user.ID] = user
@@ -249,23 +249,23 @@ func (f *fakeOIDCStore) addUser(user svcroot.User) {
 	}
 }
 
-func (f *fakeOIDCStore) FindUserByIdentity(_ context.Context, provider, subject string) (svcroot.User, bool, error) {
+func (f *fakeOIDCStore) FindUserByIdentity(_ context.Context, provider, subject string) (User, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	userID, ok := f.identities[identityKey(provider, subject)]
 	if !ok {
-		return svcroot.User{}, false, nil
+		return User{}, false, nil
 	}
 	user, ok := f.users[userID]
 	return user, ok, nil
 }
 
-func (f *fakeOIDCStore) FindUserByEmail(_ context.Context, email string) (svcroot.User, bool, error) {
+func (f *fakeOIDCStore) FindUserByEmail(_ context.Context, email string) (User, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	userID, ok := f.emailToUser[email]
 	if !ok {
-		return svcroot.User{}, false, nil
+		return User{}, false, nil
 	}
 	user, ok := f.users[userID]
 	return user, ok, nil
@@ -279,7 +279,7 @@ func (f *fakeOIDCStore) CreateUserWithIdentity(_ context.Context, userID, identi
 		return f.createErr
 	}
 	_ = identityID
-	user := svcroot.User{ID: userID, Name: name, Email: &email, Avatar: avatar, GeneralBoardStatus: "eligible"}
+	user := User{ID: userID, Name: name, Email: &email, Avatar: avatar, GeneralBoardStatus: "eligible"}
 	f.users[userID] = user
 	f.emailToUser[email] = userID
 	f.identities[identityKey(provider, subject)] = userID
@@ -329,7 +329,7 @@ func (f *fakeOIDCStore) ConfirmMerge(_ context.Context, tokenHash []byte, identi
 	if existing, linked := f.identities[key]; linked && existing != record.targetUserID {
 		return uuid.Nil, svcroot.ErrConflict
 	}
-	if len(sessionID) != svcroot.SessionTokenBytes || !sessionExpiresAt.After(now) {
+	if len(sessionID) != SessionTokenBytes || !sessionExpiresAt.After(now) {
 		return uuid.Nil, fmt.Errorf("invalid session")
 	}
 	_ = identityID
@@ -550,7 +550,7 @@ func TestOIDCCallbackExistingEmailStartsPendingMerge(t *testing.T) {
 	oidcStore := newFakeOIDCStore()
 	existingID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	existingEmail := "ana@example.com"
-	oidcStore.addUser(svcroot.User{ID: existingID, Name: "Ana", Email: &existingEmail})
+	oidcStore.addUser(User{ID: existingID, Name: "Ana", Email: &existingEmail})
 	service, sessionStore := newOIDCTestService(t, mock, oidcStore)
 
 	_, state, nonce := startAndSetChallenge(t, mock, service, "google")
@@ -585,8 +585,8 @@ func TestOIDCCallbackExistingEmailStartsPendingMerge(t *testing.T) {
 	if string(record.tokenHash) != string(HashToken(result.MergeToken)) || len(record.tokenHash) != 32 {
 		t.Error("merge token hash mismatch")
 	}
-	if record.expiresAt.Sub(record.createdAt) != svcroot.MergeTokenTTL {
-		t.Errorf("merge TTL = %v, want %v", record.expiresAt.Sub(record.createdAt), svcroot.MergeTokenTTL)
+	if record.expiresAt.Sub(record.createdAt) != MergeTokenTTL {
+		t.Errorf("merge TTL = %v, want %v", record.expiresAt.Sub(record.createdAt), MergeTokenTTL)
 	}
 }
 
@@ -632,7 +632,7 @@ func TestOIDCCallbackRejectsInvalidFlowAndTokens(t *testing.T) {
 		service.now = func() time.Time { return current }
 		_, state, nonce := startAndSetChallenge(t, mock, service, "google")
 		mock.setTokenBehavior(baseClaims(mock, "sub-1", "ana@example.com", nonce), mock.expectedChallenge, redirect)
-		current = current.Add(svcroot.OIDCStateTTL + time.Second)
+		current = current.Add(OIDCStateTTL + time.Second)
 		if _, err := service.Callback(ctx, "google", "code-1", state); !errors.Is(err, svcroot.ErrValidation) {
 			t.Errorf("expired Callback() error = %v, want svcroot.ErrValidation", err)
 		}
@@ -959,7 +959,7 @@ func TestOIDCSlackExistingIdentityAndCrossProviderMerge(t *testing.T) {
 		oidcStore := newFakeOIDCStore()
 		existingID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 		existingEmail := "slack@example.com"
-		oidcStore.addUser(svcroot.User{ID: existingID, Name: "Slack Ana", Email: &existingEmail})
+		oidcStore.addUser(User{ID: existingID, Name: "Slack Ana", Email: &existingEmail})
 		oidcStore.identities[identityKey("slack", "slack-sub")] = existingID
 		service, sessionStore := newSlackOIDCTestService(t, mock, oidcStore)
 
@@ -1032,7 +1032,7 @@ func TestOIDCSlackExistingIdentityAndCrossProviderMerge(t *testing.T) {
 }
 
 func TestParseSessionTokenShape(t *testing.T) {
-	raw := base64.RawURLEncoding.EncodeToString(make([]byte, svcroot.SessionTokenBytes))
+	raw := base64.RawURLEncoding.EncodeToString(make([]byte, SessionTokenBytes))
 	if _, err := parseSessionToken(raw); err != nil {
 		t.Errorf("parseSessionToken(valid) error = %v", err)
 	}
@@ -1045,7 +1045,7 @@ func TestParseSessionTokenShape(t *testing.T) {
 }
 
 func TestParseMergeTokenShape(t *testing.T) {
-	raw := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, svcroot.SessionTokenBytes))
+	raw := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{5}, SessionTokenBytes))
 	hash, err := parseMergeToken(raw)
 	if err != nil {
 		t.Fatalf("parseMergeToken(valid) error = %v", err)
@@ -1091,7 +1091,7 @@ func newMergeTestEnv(t *testing.T) *mergeTestEnv {
 }
 
 func (e *mergeTestEnv) addUser(id uuid.UUID, name string) {
-	e.oidcStore.addUser(svcroot.User{ID: id, Name: name})
+	e.oidcStore.addUser(User{ID: id, Name: name})
 }
 
 func TestConfirmMergeConsumesTokenLinksIdentityAndIssuesSession(t *testing.T) {
@@ -1120,7 +1120,7 @@ func TestConfirmMergeConsumesTokenLinksIdentityAndIssuesSession(t *testing.T) {
 	if record.provider != "slack" || record.subject != "slack-sub" || record.targetUserID != targetID {
 		t.Errorf("stored merge binding = %q %q %v", record.provider, record.subject, record.targetUserID)
 	}
-	if !record.createdAt.Equal(env.now) || !record.expiresAt.Equal(env.now.Add(svcroot.MergeTokenTTL)) {
+	if !record.createdAt.Equal(env.now) || !record.expiresAt.Equal(env.now.Add(MergeTokenTTL)) {
 		t.Errorf("stored merge times = created %v expires %v", record.createdAt, record.expiresAt)
 	}
 	if len(env.oidcStore.identities) != 0 {
@@ -1245,7 +1245,7 @@ func TestMergeEndpointsRejectInvalidExpiredAndConflictingTokens(t *testing.T) {
 
 	t.Run("unknown token", func(t *testing.T) {
 		env := newMergeTestEnv(t)
-		raw := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, svcroot.SessionTokenBytes))
+		raw := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{8}, SessionTokenBytes))
 		if _, err := env.service.ConfirmMerge(ctx, raw); !errors.Is(err, svcroot.ErrValidation) {
 			t.Errorf("ConfirmMerge(unknown) error = %v, want svcroot.ErrValidation", err)
 		}
@@ -1264,7 +1264,7 @@ func TestMergeEndpointsRejectInvalidExpiredAndConflictingTokens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pendingMerge() error = %v", err)
 		}
-		env.now = env.now.Add(svcroot.MergeTokenTTL)
+		env.now = env.now.Add(MergeTokenTTL)
 		if _, err := env.service.ConfirmMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
 			t.Fatalf("ConfirmMerge(expired) error = %v, want svcroot.ErrValidation", err)
 		}
@@ -1283,7 +1283,7 @@ func TestMergeEndpointsRejectInvalidExpiredAndConflictingTokens(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pendingMerge() error = %v", err)
 		}
-		env.now = env.now.Add(svcroot.MergeTokenTTL)
+		env.now = env.now.Add(MergeTokenTTL)
 		if err := env.service.DeclineMerge(ctx, pending.MergeToken); !errors.Is(err, svcroot.ErrValidation) {
 			t.Fatalf("DeclineMerge(expired) error = %v, want svcroot.ErrValidation", err)
 		}

@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	authsvc "github.com/adrinand/tabclash-api/internal/service/auth"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -66,7 +67,7 @@ func TestOIDCStoreIdentitiesUsersAndMergeTokens(t *testing.T) {
 	mergeID := uuid.MustParse("01900000-0000-7000-8000-000000000201")
 	hash := bytes.Repeat([]byte{9}, 32)
 	createdAt := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	expiresAt := createdAt.Add(service.MergeTokenTTL)
+	expiresAt := createdAt.Add(authsvc.MergeTokenTTL)
 	if err := accounts.CreateMergeToken(ctx, mergeID, hash, "google", "new-sub", userID, createdAt, expiresAt); err != nil {
 		t.Fatalf("CreateMergeToken() error = %v", err)
 	}
@@ -187,7 +188,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 
 	t.Run("confirm attaches once and consumes token", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{1}, 32)
-		createToken(t, hash, "slack", "slack-sub", targetID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "slack", "slack-sub", targetID, now.Add(authsvc.MergeTokenTTL))
 		identityID := uuid.New()
 
 		sessionID := newSessionID()
@@ -222,7 +223,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 
 	t.Run("decline discards token without attaching identity", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{2}, 32)
-		createToken(t, hash, "google", "google-decline", targetID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "google", "google-decline", targetID, now.Add(authsvc.MergeTokenTTL))
 
 		if err := accounts.DeclineMerge(ctx, hash, now); err != nil {
 			t.Fatalf("DeclineMerge() error = %v", err)
@@ -246,7 +247,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 
 	t.Run("expired token preserved and rejected", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{3}, 32)
-		createdAt := now.Add(-service.MergeTokenTTL - time.Minute)
+		createdAt := now.Add(-authsvc.MergeTokenTTL - time.Minute)
 		expiresAt := now.Add(-time.Minute)
 		if err := accounts.CreateMergeToken(ctx, uuid.New(), hash, "google", "google-expired", targetID, createdAt, expiresAt); err != nil {
 			t.Fatalf("CreateMergeToken(expired) error = %v", err)
@@ -282,7 +283,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 
 	t.Run("deleted target rejected and token rolled back", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{5}, 32)
-		createToken(t, hash, "google", "google-deleted-target", deletedID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "google", "google-deleted-target", deletedID, now.Add(authsvc.MergeTokenTTL))
 		if _, err := accounts.ConfirmMerge(ctx, hash, uuid.New(), now, newSessionID(), sessionExpiresAt); !errors.Is(err, service.ErrValidation) {
 			t.Fatalf("ConfirmMerge(deleted target) error = %v, want ErrValidation", err)
 		}
@@ -300,7 +301,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 			VALUES ($1, $2, 'slack', 'slack-conflict')
 		`, uuid.New(), otherID)
 		hash := bytes.Repeat([]byte{6}, 32)
-		createToken(t, hash, "slack", "slack-conflict", targetID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "slack", "slack-conflict", targetID, now.Add(authsvc.MergeTokenTTL))
 
 		if _, err := accounts.ConfirmMerge(ctx, hash, uuid.New(), now, newSessionID(), sessionExpiresAt); !errors.Is(err, service.ErrConflict) {
 			t.Fatalf("ConfirmMerge(conflict) error = %v, want ErrConflict", err)
@@ -320,7 +321,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 			VALUES ($1, $2, 'slack', 'slack-same')
 		`, uuid.New(), targetID)
 		hash := bytes.Repeat([]byte{7}, 32)
-		createToken(t, hash, "slack", "slack-same", targetID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "slack", "slack-same", targetID, now.Add(authsvc.MergeTokenTTL))
 		newIdentityID := uuid.New()
 
 		if _, err := accounts.ConfirmMerge(ctx, hash, newIdentityID, now, newSessionID(), sessionExpiresAt); err != nil {
@@ -339,7 +340,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 
 	t.Run("session insert failure rolls back token and identity", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{9}, 32)
-		createToken(t, hash, "google", "google-session-failure", targetID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "google", "google-session-failure", targetID, now.Add(authsvc.MergeTokenTTL))
 
 		if _, err := accounts.ConfirmMerge(ctx, hash, uuid.New(), now, []byte("too-short"), sessionExpiresAt); err == nil {
 			t.Fatal("ConfirmMerge(invalid session) error = nil, want failure")
@@ -370,7 +371,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 			raceUserID := uuid.New()
 			execOK(t, pool, `INSERT INTO users (id, name, email) VALUES ($1, 'Racer', $2)`, raceUserID, fmt.Sprintf("racer-%d@example.com", i))
 			hash := bytes.Repeat([]byte{byte(100 + i)}, 32)
-			createToken(t, hash, "google", fmt.Sprintf("race-sub-%d", i), raceUserID, raceNow.Add(service.MergeTokenTTL))
+			createToken(t, hash, "google", fmt.Sprintf("race-sub-%d", i), raceUserID, raceNow.Add(authsvc.MergeTokenTTL))
 
 			start := make(chan struct{})
 			var wg sync.WaitGroup
@@ -432,7 +433,7 @@ func TestOIDCStoreConfirmAndDeclineMerge(t *testing.T) {
 
 	t.Run("concurrent confirmation succeeds exactly once", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{8}, 32)
-		createToken(t, hash, "slack", "slack-race", otherID, now.Add(service.MergeTokenTTL))
+		createToken(t, hash, "slack", "slack-race", otherID, now.Add(authsvc.MergeTokenTTL))
 
 		type result struct {
 			userID uuid.UUID

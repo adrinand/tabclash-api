@@ -20,7 +20,7 @@ func parseSessionToken(rawToken string) ([]byte, error) {
 		return nil, service.ErrUnauthenticated
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(rawToken)
-	if err != nil || len(decoded) != service.SessionTokenBytes {
+	if err != nil || len(decoded) != SessionTokenBytes {
 		return nil, service.ErrUnauthenticated
 	}
 	return HashToken(rawToken), nil
@@ -31,14 +31,14 @@ func parseMergeToken(rawToken string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: missing merge token", service.ErrValidation)
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(rawToken)
-	if err != nil || len(decoded) != service.SessionTokenBytes {
+	if err != nil || len(decoded) != SessionTokenBytes {
 		return nil, fmt.Errorf("%w: invalid merge token", service.ErrValidation)
 	}
 	return HashToken(rawToken), nil
 }
 
 func generateRawToken(random io.Reader) (string, error) {
-	raw := make([]byte, service.SessionTokenBytes)
+	raw := make([]byte, SessionTokenBytes)
 	if _, err := io.ReadFull(random, raw); err != nil {
 		return "", err
 	}

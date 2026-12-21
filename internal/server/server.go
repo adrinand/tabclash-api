@@ -15,25 +15,43 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/httpx"
-	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/auth"
+	"github.com/adrinand/tabclash-api/internal/service/groups"
 )
 
 // AuthService is the session/account behavior consumed by HTTP handlers.
 type AuthService interface {
-	Authenticate(ctx context.Context, rawToken string) (service.AuthState, error)
+	Authenticate(ctx context.Context, rawToken string) (auth.AuthState, error)
 	Logout(ctx context.Context, sessionID []byte) error
 	LogoutAll(ctx context.Context, userID uuid.UUID) error
-	Me(ctx context.Context, userID uuid.UUID) (service.Me, error)
-	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (service.Me, error)
+	Me(ctx context.Context, userID uuid.UUID) (auth.Me, error)
+	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (auth.Me, error)
 	DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error
 }
 
 // OIDCService is the OIDC sign-in behavior consumed by HTTP handlers.
 type OIDCService interface {
 	Start(ctx context.Context, provider string) (authURL string, state string, err error)
-	Callback(ctx context.Context, provider, code, state string) (service.OIDCLoginResult, error)
-	ConfirmMerge(ctx context.Context, rawToken string) (service.OIDCLoginResult, error)
+	Callback(ctx context.Context, provider, code, state string) (auth.OIDCLoginResult, error)
+	ConfirmMerge(ctx context.Context, rawToken string) (auth.OIDCLoginResult, error)
 	DeclineMerge(ctx context.Context, rawToken string) error
+}
+
+// GroupService is the group, membership, and invite behavior consumed by HTTP
+// handlers.
+type GroupService interface {
+	Create(ctx context.Context, actorID uuid.UUID, name, description string) (groups.Group, error)
+	List(ctx context.Context, userID uuid.UUID) ([]groups.GroupSummary, error)
+	Get(ctx context.Context, userID, groupID uuid.UUID) (groups.GroupDetail, error)
+	Update(ctx context.Context, userID, groupID uuid.UUID, input groups.GroupUpdate) (groups.Group, error)
+	Delete(ctx context.Context, userID, groupID uuid.UUID) error
+	ListMembers(ctx context.Context, userID, groupID uuid.UUID) ([]groups.GroupMember, error)
+	ChangeMemberRole(ctx context.Context, userID, groupID, targetID uuid.UUID, role string) (groups.MemberRole, error)
+	RemoveMember(ctx context.Context, userID, groupID, targetID uuid.UUID) error
+	TransferOwnership(ctx context.Context, userID, groupID, targetID uuid.UUID) error
+	CreateInvite(ctx context.Context, userID, groupID uuid.UUID, regenerate bool) (string, error)
+	DisableInvite(ctx context.Context, userID, groupID uuid.UUID) error
+	Join(ctx context.Context, userID uuid.UUID, token string) (groups.Group, error)
 }
 
 // Server wires the HTTP router, middleware chain, and metrics registry.
@@ -42,6 +60,7 @@ type Server struct {
 	logger *slog.Logger
 	auth   AuthService
 	oidc   OIDCService
+	groups GroupService
 
 	router *mux.Router
 
@@ -54,8 +73,8 @@ type Server struct {
 
 // New constructs a Server with the health endpoint, account/OIDC routes,
 // metrics endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService) *Server {
-	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc}
+func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService) *Server {
+	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(
@@ -89,6 +108,18 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(s.handleMe)).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteMe))).Methods(http.MethodDelete)
 	s.router.HandleFunc("/api/me/leaderboard-optin", s.requireAuthMiddleware(s.handleLeaderboardOptIn)).Methods(http.MethodPut)
+	s.router.HandleFunc("/api/groups", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroup))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups", s.requireAuthMiddleware(s.handleListGroups)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}", s.requireAuthMiddleware(s.handleGetGroup)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateGroup))).Methods(http.MethodPatch)
+	s.router.HandleFunc("/api/groups/{id}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteGroup))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/groups/{id}/invites", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateInvite))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups/{id}/invites", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteInvite))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/invites/{token}/join", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleJoinGroup))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups/{id}/members", s.requireAuthMiddleware(s.handleListMembers)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}/members/{uid}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateMember))).Methods(http.MethodPatch)
+	s.router.HandleFunc("/api/groups/{id}/members/{uid}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleRemoveMember))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/groups/{id}/transfer", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleTransferOwnership))).Methods(http.MethodPost)
 	s.router.Handle("/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})).Methods(http.MethodGet)
 
 	var h http.Handler = s.router
@@ -114,12 +145,18 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, healthResponse{Status: "ok"})
 }
 
-func (s *Server) routeLabel(r *http.Request) string {
+// routeMatch returns the matched route template and a path safe to log.
+// Parameterized routes log their template so path variables (such as invite
+// tokens) never reach the logs; unmatched requests are logged without a path.
+func (s *Server) routeMatch(r *http.Request) (route, logPath string) {
 	var match mux.RouteMatch
 	if s.router.Match(r, &match) && match.Route != nil {
 		if template, err := match.Route.GetPathTemplate(); err == nil && template != "" {
-			return template
+			if len(match.Vars) > 0 {
+				return template, template
+			}
+			return template, r.URL.Path
 		}
 	}
-	return "unmatched"
+	return "unmatched", "unmatched"
 }
