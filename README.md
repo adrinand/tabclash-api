@@ -72,9 +72,10 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
 | `SESSION_TTL` | `720h` | Session lifetime |
 | `SESSION_REFRESH_INTERVAL` | `1h` | Minimum interval between sliding session refreshes |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URL` | unset / unset / `http://localhost:5173/auth/callback/google` | Google OIDC client; leave ID and secret blank to disable sign-in locally |
+| `PUBLIC_APP_URL` | `https://tabclash.party` | Base URL for match share links (`{PUBLIC_APP_URL}/m/{token}`) and derived OIDC callbacks (`{PUBLIC_APP_URL}/auth/callback/{provider}`); `.env.example` sets `http://localhost:5173` locally |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset / unset | Google OIDC client; leave ID and secret blank to disable sign-in locally. Redirect URI is derived from `PUBLIC_APP_URL` |
 | `GOOGLE_ISSUER_URL` | `https://accounts.google.com` | Optional Google OIDC issuer override |
-| `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` / `SLACK_REDIRECT_URL` | unset / unset / `http://localhost:5173/auth/callback/slack` | Slack OIDC client (identity scopes only); leave ID and secret blank to disable locally |
+| `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | unset / unset | Slack OIDC client (identity scopes only); leave ID and secret blank to disable locally. Redirect URI is derived from `PUBLIC_APP_URL` |
 | `SLACK_ISSUER_URL` | `https://slack.com` | Optional Slack OIDC issuer override |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_PORT` | `tabclash` / `tabclash` / `tabclash` / `5432` | Local Compose database credentials and host port |
 | `TEST_DATABASE_URL` | unset | Optional Postgres integration test database; name must end in `_test` |
@@ -106,6 +107,17 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `PATCH /api/groups/{id}/members/{uid}` — promote or demote a non-owner member with `{"role":"admin"|"member"}`; admin or owner only (session cookie, JSON body)
 - `DELETE /api/groups/{id}/members/{uid}` — remove a non-owner member, or leave the group by passing your own user ID; admins/owners for others, any non-owner for self (session cookie, no body)
 - `POST /api/groups/{id}/transfer` — transfer ownership to an existing admin with `{"user_id":"..."}`; owner only (session cookie, JSON body)
+- `POST /api/groups/{id}/matches` — create a group match lobby with `{"sport":"foosball|table_tennis","format":"singles|doubles","best_of":1}`; creator is on Team A and the remaining slots stay open; respects enabled sports, per-sport `best_of` and `match_creation` (`members` or `admins`) (session cookie, JSON body)
+- `POST /api/matches` — create a general match lobby with no owning group and the same body; any signed-in user, creator on Team A (session cookie, JSON body)
+- `GET /api/groups/{id}/matches` — list the group's matches with cursor pagination (`limit` 1–100 default 20, `cursor`) and filters `sport`, `format`, `state`, `player`; returns `{matches, next_cursor}` without `share`/`events`; group member only (session cookie)
+- `GET /api/me/matches` — list all matches the caller participated in (group and general), same cursor pagination and list item shape, no filters (session cookie)
+- `GET /api/matches/{id}` — match detail including participants, open slots, share link and event timeline; participant or group member for group matches, participant only for general matches (session cookie)
+- `GET /api/matches/{id}/stream` — Server-Sent Events (`text/event-stream`) stream for live open-match updates; sends `match_updated` events with `match_id`, `state` and optional terminal `status` (`score_submitted` closes every stream for the match), plus periodic heartbeat comments; same access as match detail, `409` for non-open matches (session cookie); not subject to the normal request timeout; connections are capped per match/user and end after 30 minutes so EventSource reconnects while open
+- `POST /api/matches/{id}/share` — return the current share `{token,url,open_slots}`, or rotate it in place with `{"regenerate":true}`; group member or participant (session cookie, optional JSON body)
+- `GET /api/matches/share/{token}` — public preview of a shared match: sport, format, best-of, state, `group` (`{id,name}` or `null`), participants and open slots (public, no session)
+- `GET /api/matches/share/{token}/stream` — public Server-Sent Events stream for an active, open share token; closes when the token is rotated or the score is submitted (public, no session); same per-match cap and 30-minute lifetime. Connection-attempt rate limiting is tracked in #39
+- `POST /api/matches/share/{token}/join` — claim an open slot with `{"side":"A"|"B"}`; joining is acceptance, idempotent for existing participants, 403 for a non-member of a group match, 409 for a full side or non-open match (session cookie, JSON body)
+- `POST /api/matches/{id}/result` — submit `{"final":[10,7]}` for best-of-1 or `{"final":[2,1],"games":[[11,9],[11,13],[11,7]]}` for best-of-N; validates targets/leads/series length, moves `open → pending`, returns `{match:{id,state:"pending"},preview:null}` until the rating engine is wired; participant only with a full roster (session cookie, JSON body)
 
 ## Tests
 

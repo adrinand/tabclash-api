@@ -6,7 +6,7 @@ VALUES
     ('01900000-0000-7000-8000-000000000001', 'Ana Owner', 'ana.owner@example.com', true, 'eligible'),
     ('01900000-0000-7000-8000-000000000002', 'Ben Admin', 'ben.admin@example.com', true, 'eligible'),
     ('01900000-0000-7000-8000-000000000003', 'Cara Member', 'cara.member@example.com', false, 'eligible'),
-    ('01900000-0000-7000-8000-000000000004', 'Dani Guest', 'dani.guest@example.com', false, 'eligible')
+    ('01900000-0000-7000-8000-000000000004', 'Dani Player', 'dani.player@example.com', false, 'eligible')
 ON CONFLICT DO NOTHING;
 
 INSERT INTO groups (id, created_by, name, description)

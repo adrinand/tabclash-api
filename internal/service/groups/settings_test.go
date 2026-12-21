@@ -25,7 +25,7 @@ func TestDefaultSettings(t *testing.T) {
 }
 
 func TestNormalizeSettingsFillsPartialDocuments(t *testing.T) {
-	got := normalizeSettings(GroupSettings{
+	got := NormalizeSettings(GroupSettings{
 		Sports: map[string]SportSettings{
 			SportFoosball: {Enabled: true, BestOf: BestOf{Fixed: true, Value: 7}},
 		},
@@ -39,7 +39,16 @@ func TestNormalizeSettingsFillsPartialDocuments(t *testing.T) {
 		InvitePolicy:  InvitePolicyAdmins,
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("normalizeSettings() = %+v, want %+v", got, want)
+		t.Errorf("NormalizeSettings() = %+v, want %+v", got, want)
+	}
+}
+
+func TestNormalizeMatchCreation(t *testing.T) {
+	if got := NormalizeSettings(GroupSettings{MatchCreation: "unknown"}); got.MatchCreation != MatchCreationMembers {
+		t.Errorf("unknown match_creation normalized to %q, want members", got.MatchCreation)
+	}
+	if got := NormalizeSettings(GroupSettings{MatchCreation: MatchCreationAdmins}); got.MatchCreation != MatchCreationAdmins {
+		t.Errorf("admins normalized to %q, want admins", got.MatchCreation)
 	}
 }
 
@@ -71,6 +80,13 @@ func TestMergeSettings(t *testing.T) {
 	})
 	if err != nil || merged.Sports[SportTableTennis].BestOf != eleven {
 		t.Errorf("table tennis best_of = %+v, %v; want %+v", merged.Sports[SportTableTennis].BestOf, err, eleven)
+	}
+
+	// match_creation accepts the role-based admins policy.
+	admins := MatchCreationAdmins
+	merged, err = MergeSettings(base, GroupSettingsPatch{MatchCreation: &admins})
+	if err != nil || merged.MatchCreation != MatchCreationAdmins {
+		t.Errorf("match_creation = %q, %v; want admins", merged.MatchCreation, err)
 	}
 
 	// Disabling a sport preserves its format and leaves the other enabled.
@@ -139,7 +155,7 @@ func TestMergeSettings(t *testing.T) {
 		},
 		{
 			name:  "unknown match creation",
-			patch: GroupSettingsPatch{MatchCreation: strPtr("admins")},
+			patch: GroupSettingsPatch{MatchCreation: strPtr("everyone")},
 		},
 		{
 			name:  "unknown invite policy",

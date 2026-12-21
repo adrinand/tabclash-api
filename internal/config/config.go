@@ -19,8 +19,7 @@ const (
 	DefaultShutdownTimeout        = 10 * time.Second
 	DefaultSessionTTL             = 720 * time.Hour
 	DefaultSessionRefreshInterval = time.Hour
-	DefaultGoogleRedirectURL      = "http://localhost:5173/auth/callback/google"
-	DefaultSlackRedirectURL       = "http://localhost:5173/auth/callback/slack"
+	DefaultPublicAppURL           = "https://tabclash.party"
 )
 
 // OIDCConfig holds one OIDC identity provider's settings.
@@ -46,6 +45,7 @@ type Config struct {
 	ShutdownTimeout        time.Duration
 	SessionTTL             time.Duration
 	SessionRefreshInterval time.Duration
+	PublicAppURL           string
 	GoogleOIDC             OIDCConfig
 	SlackOIDC              OIDCConfig
 }
@@ -69,13 +69,15 @@ func Load(getenv lookupFunc) (Config, error) {
 		ShutdownTimeout:        DefaultShutdownTimeout,
 		SessionTTL:             DefaultSessionTTL,
 		SessionRefreshInterval: DefaultSessionRefreshInterval,
+		PublicAppURL:           DefaultPublicAppURL,
 	}
 
 	var problems []string
 
 	requireHTTPS := strings.TrimSpace(getenv("ENV")) == "prod"
-	cfg.GoogleOIDC = loadOIDCConfig(getenv, "GOOGLE", "https://accounts.google.com", DefaultGoogleRedirectURL, requireHTTPS, &problems)
-	cfg.SlackOIDC = loadOIDCConfig(getenv, "SLACK", "https://slack.com", DefaultSlackRedirectURL, requireHTTPS, &problems)
+	cfg.PublicAppURL = loadPublicAppURL(getenv, requireHTTPS, &problems)
+	cfg.GoogleOIDC = loadOIDCConfig(getenv, "GOOGLE", "google", "https://accounts.google.com", cfg.PublicAppURL, requireHTTPS, &problems)
+	cfg.SlackOIDC = loadOIDCConfig(getenv, "SLACK", "slack", "https://slack.com", cfg.PublicAppURL, requireHTTPS, &problems)
 
 	if cfg.DatabaseURL == "" {
 		problems = append(problems, "DATABASE_URL is required")
@@ -144,16 +146,38 @@ func Load(getenv lookupFunc) (Config, error) {
 	return cfg, nil
 }
 
-func loadOIDCConfig(getenv lookupFunc, prefix, defaultIssuer, defaultRedirect string, requireHTTPS bool, problems *[]string) OIDCConfig {
+// loadPublicAppURL validates the public web base URL used for share links and
+// derived OIDC redirect URIs. It falls back to the default when unset.
+func loadPublicAppURL(getenv lookupFunc, requireHTTPS bool, problems *[]string) string {
+	raw := strings.TrimSpace(getenv("PUBLIC_APP_URL"))
+	if raw == "" {
+		return DefaultPublicAppURL
+	}
+	trimmed := strings.TrimRight(raw, "/")
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" || parsed.User != nil ||
+		(parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		*problems = append(*problems, fmt.Sprintf("PUBLIC_APP_URL must be an absolute http(s) URL with a host and no query or fragment, got %q", raw))
+		return DefaultPublicAppURL
+	}
+	if requireHTTPS && parsed.Scheme != "https" {
+		*problems = append(*problems, fmt.Sprintf("PUBLIC_APP_URL must use https in production, got %q", raw))
+		return DefaultPublicAppURL
+	}
+	return trimmed
+}
+
+func loadOIDCConfig(getenv lookupFunc, prefix, provider, defaultIssuer, publicAppURL string, requireHTTPS bool, problems *[]string) OIDCConfig {
 	issuer := strings.TrimSpace(getenv(prefix + "_ISSUER_URL"))
 	if issuer == "" {
 		issuer = defaultIssuer
 	}
 	clientID := strings.TrimSpace(getenv(prefix + "_CLIENT_ID"))
 	clientSecret := strings.TrimSpace(getenv(prefix + "_CLIENT_SECRET"))
-	redirectURL := strings.TrimSpace(getenv(prefix + "_REDIRECT_URL"))
+	redirectURL := publicAppURL + "/auth/callback/" + provider
 
-	validateURL := func(name, raw string) {
+	validateIssuerURL := func(name, raw string) {
 		if raw == "" {
 			return
 		}
@@ -167,7 +191,7 @@ func loadOIDCConfig(getenv lookupFunc, prefix, defaultIssuer, defaultRedirect st
 			*problems = append(*problems, fmt.Sprintf("%s must use https in production, got %q", name, raw))
 		}
 	}
-	validateURL(prefix+"_ISSUER_URL", issuer)
+	validateIssuerURL(prefix+"_ISSUER_URL", issuer)
 
 	cfg := OIDCConfig{
 		IssuerURL:    issuer,
@@ -178,19 +202,11 @@ func loadOIDCConfig(getenv lookupFunc, prefix, defaultIssuer, defaultRedirect st
 	if !cfg.Enabled() {
 		return cfg
 	}
-	if redirectURL == "" {
-		redirectURL = defaultRedirect
-		cfg.RedirectURL = redirectURL
-	}
-	validateURL(prefix+"_REDIRECT_URL", redirectURL)
 	if clientID == "" {
 		*problems = append(*problems, prefix+"_CLIENT_ID is required when OIDC is configured")
 	}
 	if clientSecret == "" {
 		*problems = append(*problems, prefix+"_CLIENT_SECRET is required when OIDC is configured")
-	}
-	if redirectURL == "" {
-		*problems = append(*problems, prefix+"_REDIRECT_URL is required when OIDC is configured")
 	}
 	return cfg
 }

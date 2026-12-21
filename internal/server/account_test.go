@@ -101,7 +101,7 @@ func newAccountTestServer(t *testing.T, accounts AuthService) (*Server, *bytes.B
 		SessionTTL:             720 * time.Hour,
 		SessionRefreshInterval: time.Hour,
 	}
-	return New(cfg, logger, accounts, nil, nil), &logs
+	return New(cfg, logger, accounts, nil, nil, nil), &logs
 }
 
 func authenticatedRequest(method, path, rawToken string, body *bytes.Buffer) *http.Request {

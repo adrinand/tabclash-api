@@ -109,7 +109,7 @@ func (s *Service) Get(ctx context.Context, userID, groupID uuid.UUID) (GroupDeta
 	if err != nil {
 		return GroupDetail{}, err
 	}
-	group.Settings = normalizeSettings(group.Settings)
+	group.Settings = NormalizeSettings(group.Settings)
 	group.Role = string(membership.Role)
 
 	detail := GroupDetail{Group: group}
@@ -162,7 +162,7 @@ func (s *Service) Update(ctx context.Context, userID, groupID uuid.UUID, input G
 		}
 		description = *input.Description
 	}
-	settings := normalizeSettings(current.Settings)
+	settings := NormalizeSettings(current.Settings)
 	if input.Settings != nil {
 		settings, err = MergeSettings(settings, *input.Settings)
 		if err != nil {
@@ -311,7 +311,7 @@ func (s *Service) Join(ctx context.Context, userID uuid.UUID, token string) (Gro
 	if err != nil {
 		return Group{}, err
 	}
-	group.Settings = normalizeSettings(group.Settings)
+	group.Settings = NormalizeSettings(group.Settings)
 	return group, nil
 }
 

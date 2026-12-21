@@ -29,7 +29,7 @@ func newTestServer(t *testing.T, requestTimeout time.Duration) (*Server, *bytes.
 		SessionTTL:             time.Hour,
 		SessionRefreshInterval: time.Minute,
 	}
-	return New(cfg, logger, nil, nil, nil), &logs
+	return New(cfg, logger, nil, nil, nil, nil), &logs
 }
 
 func logLines(t *testing.T, logs *bytes.Buffer) []map[string]any {
@@ -239,9 +239,9 @@ func TestRequestLogRedactsPathParameters(t *testing.T) {
 
 func TestTimeoutMiddlewareReturns503(t *testing.T) {
 	srv, logs := newTestServer(t, 20*time.Millisecond)
-	srv.router.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+	srv.router.HandleFunc("/slow", srv.timed(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
-	}).Methods(http.MethodGet)
+	})).Methods(http.MethodGet)
 
 	recorder := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/slow", nil))
@@ -271,10 +271,10 @@ func TestTimeoutMiddlewareReturns503(t *testing.T) {
 
 func TestTimeoutMiddlewareDoesNotOverrideWrittenResponse(t *testing.T) {
 	srv, _ := newTestServer(t, 10*time.Millisecond)
-	srv.router.HandleFunc("/writes-late", func(w http.ResponseWriter, r *http.Request) {
+	srv.router.HandleFunc("/writes-late", srv.timed(func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "late"})
-	}).Methods(http.MethodGet)
+	})).Methods(http.MethodGet)
 
 	recorder := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/writes-late", nil))

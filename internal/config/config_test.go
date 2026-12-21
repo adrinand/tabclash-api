@@ -43,6 +43,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.SessionRefreshInterval != DefaultSessionRefreshInterval {
 		t.Errorf("SessionRefreshInterval = %v, want %v", cfg.SessionRefreshInterval, DefaultSessionRefreshInterval)
 	}
+	if cfg.PublicAppURL != DefaultPublicAppURL {
+		t.Errorf("PublicAppURL = %q, want %q", cfg.PublicAppURL, DefaultPublicAppURL)
+	}
 	if cfg.Addr() != ":8080" {
 		t.Errorf("Addr() = %q, want :8080", cfg.Addr())
 	}
@@ -70,11 +73,15 @@ func TestLoadOverrides(t *testing.T) {
 		"SHUTDOWN_TIMEOUT":         "20s",
 		"SESSION_TTL":              "48h",
 		"SESSION_REFRESH_INTERVAL": "30m",
+		"PUBLIC_APP_URL":           "https://app.tabclash.party/",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
 
+	if cfg.PublicAppURL != "https://app.tabclash.party" {
+		t.Errorf("PublicAppURL = %q, want trimmed override URL", cfg.PublicAppURL)
+	}
 	if cfg.Port != 9090 {
 		t.Errorf("Port = %d, want 9090", cfg.Port)
 	}
@@ -145,10 +152,11 @@ func TestLoadRejectsPortOutOfRange(t *testing.T) {
 func TestLoadGoogleOIDCConfig(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"PUBLIC_APP_URL":       "http://localhost:5173",
 		"GOOGLE_ISSUER_URL":    "https://issuer.example.com",
 		"GOOGLE_CLIENT_ID":     "google-client",
 		"GOOGLE_CLIENT_SECRET": "google-secret",
-		"GOOGLE_REDIRECT_URL":  "http://localhost:5173/auth/callback/google",
+		"GOOGLE_REDIRECT_URL":  "https://ignored.example.com/callback",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -173,18 +181,20 @@ func TestLoadGoogleOIDCDefaultsRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.GoogleOIDC.RedirectURL != DefaultGoogleRedirectURL {
-		t.Errorf("GoogleOIDC.RedirectURL = %q, want %q", cfg.GoogleOIDC.RedirectURL, DefaultGoogleRedirectURL)
+	want := DefaultPublicAppURL + "/auth/callback/google"
+	if cfg.GoogleOIDC.RedirectURL != want {
+		t.Errorf("GoogleOIDC.RedirectURL = %q, want %q", cfg.GoogleOIDC.RedirectURL, want)
 	}
 }
 
 func TestLoadSlackOIDCConfig(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"PUBLIC_APP_URL":      "http://localhost:5173",
 		"SLACK_ISSUER_URL":    "https://slack-issuer.example.com",
 		"SLACK_CLIENT_ID":     "slack-client",
 		"SLACK_CLIENT_SECRET": "slack-secret",
-		"SLACK_REDIRECT_URL":  "http://localhost:5173/auth/callback/slack",
+		"SLACK_REDIRECT_URL":  "https://ignored.example.com/callback",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -209,50 +219,41 @@ func TestLoadSlackOIDCDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.SlackOIDC.IssuerURL != "https://slack.com" || cfg.SlackOIDC.RedirectURL != DefaultSlackRedirectURL {
-		t.Errorf("SlackOIDC defaults = %+v", cfg.SlackOIDC)
+	want := DefaultPublicAppURL + "/auth/callback/slack"
+	if cfg.SlackOIDC.IssuerURL != "https://slack.com" || cfg.SlackOIDC.RedirectURL != want {
+		t.Errorf("SlackOIDC defaults = %+v, want redirect %q", cfg.SlackOIDC, want)
 	}
 }
 
-func TestLoadRejectsHTTPOIDCInProduction(t *testing.T) {
-	tests := []struct {
-		name     string
-		env      map[string]string
-		fragment string
-	}{
-		{
-			name: "google",
-			env: map[string]string{
-				"GOOGLE_CLIENT_ID":     "google-client",
-				"GOOGLE_CLIENT_SECRET": "google-secret",
-				"GOOGLE_REDIRECT_URL":  "http://localhost:5173/auth/callback/google",
-			},
-			fragment: "GOOGLE_REDIRECT_URL must use https in production",
-		},
-		{
-			name: "slack",
-			env: map[string]string{
-				"SLACK_CLIENT_ID":     "slack-client",
-				"SLACK_CLIENT_SECRET": "slack-secret",
-				"SLACK_REDIRECT_URL":  "http://localhost:5173/auth/callback/slack",
-			},
-			fragment: "SLACK_REDIRECT_URL must use https in production",
-		},
+func TestLoadOIDCRedirectsFromPublicAppURLInProduction(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"ENV":                  "prod",
+		"PUBLIC_APP_URL":       "https://tabclash.example.com/",
+		"GOOGLE_CLIENT_ID":     "google-client",
+		"GOOGLE_CLIENT_SECRET": "google-secret",
+		"SLACK_CLIENT_ID":      "slack-client",
+		"SLACK_CLIENT_SECRET":  "slack-secret",
+	}))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			values := map[string]string{
-				"DATABASE_URL": "postgres://localhost/tabclash",
-				"ENV":          "prod",
-			}
-			for key, value := range tt.env {
-				values[key] = value
-			}
-			_, err := Load(envMap(values))
-			if err == nil || !strings.Contains(err.Error(), tt.fragment) {
-				t.Fatalf("Load() error = %v, want %q", err, tt.fragment)
-			}
-		})
+	if cfg.GoogleOIDC.RedirectURL != "https://tabclash.example.com/auth/callback/google" ||
+		cfg.SlackOIDC.RedirectURL != "https://tabclash.example.com/auth/callback/slack" {
+		t.Errorf("redirects = google %q, slack %q", cfg.GoogleOIDC.RedirectURL, cfg.SlackOIDC.RedirectURL)
+	}
+}
+
+func TestLoadRejectsHTTPPublicAppURLInProduction(t *testing.T) {
+	_, err := Load(envMap(map[string]string{
+		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"ENV":                  "prod",
+		"PUBLIC_APP_URL":       "http://localhost:5173",
+		"GOOGLE_CLIENT_ID":     "google-client",
+		"GOOGLE_CLIENT_SECRET": "google-secret",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "PUBLIC_APP_URL must use https in production") {
+		t.Fatalf("Load() error = %v, want public app https error", err)
 	}
 }
 
@@ -260,39 +261,52 @@ func TestLoadRejectsIncompleteSlackOIDCConfig(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL":        "postgres://localhost/tabclash",
 		"SLACK_CLIENT_SECRET": "slack-secret",
-		"SLACK_REDIRECT_URL":  "not a url",
 	}))
 	if err == nil {
 		t.Fatal("Load() error = nil, want Slack OIDC configuration error")
 	}
-	message := err.Error()
-	for _, fragment := range []string{
-		"SLACK_REDIRECT_URL must be an absolute http(s) URL",
-		"SLACK_CLIENT_ID is required when OIDC is configured",
-	} {
-		if !strings.Contains(message, fragment) {
-			t.Errorf("error %q does not contain %q", message, fragment)
-		}
+	if !strings.Contains(err.Error(), "SLACK_CLIENT_ID is required when OIDC is configured") {
+		t.Errorf("error %q does not contain missing Slack client ID", err)
 	}
 }
 
 func TestLoadRejectsIncompleteGoogleOIDCConfig(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
-		"DATABASE_URL":        "postgres://localhost/tabclash",
-		"GOOGLE_CLIENT_ID":    "google-client",
-		"GOOGLE_REDIRECT_URL": "not a url",
+		"DATABASE_URL":     "postgres://localhost/tabclash",
+		"GOOGLE_CLIENT_ID": "google-client",
 	}))
 	if err == nil {
 		t.Fatal("Load() error = nil, want OIDC configuration error")
 	}
-	message := err.Error()
-	for _, fragment := range []string{
-		"GOOGLE_REDIRECT_URL must be an absolute http(s) URL",
-		"GOOGLE_CLIENT_SECRET is required when OIDC is configured",
+	if !strings.Contains(err.Error(), "GOOGLE_CLIENT_SECRET is required when OIDC is configured") {
+		t.Errorf("error %q does not contain missing Google client secret", err)
+	}
+}
+
+func TestLoadRejectsInvalidPublicAppURL(t *testing.T) {
+	for _, raw := range []string{
+		"not a url",
+		"/relative",
+		"ftp://tabclash.party",
+		"https://tabclash.party?x=1",
+		"https://tabclash.party#fragment",
+		"https://user:pass@tabclash.party",
 	} {
-		if !strings.Contains(message, fragment) {
-			t.Errorf("error %q does not contain %q", message, fragment)
+		_, err := Load(envMap(map[string]string{
+			"DATABASE_URL":   "postgres://localhost/tabclash",
+			"PUBLIC_APP_URL": raw,
+		}))
+		if err == nil || !strings.Contains(err.Error(), "PUBLIC_APP_URL must be an absolute http(s) URL") {
+			t.Errorf("PUBLIC_APP_URL=%q error = %v, want absolute URL error", raw, err)
 		}
+	}
+	_, err := Load(envMap(map[string]string{
+		"DATABASE_URL":   "postgres://localhost/tabclash",
+		"ENV":            "prod",
+		"PUBLIC_APP_URL": "http://tabclash.party",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "PUBLIC_APP_URL must use https in production") {
+		t.Errorf("prod http PUBLIC_APP_URL error = %v, want https error", err)
 	}
 }
 
