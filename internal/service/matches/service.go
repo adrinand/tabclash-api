@@ -10,32 +10,32 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
-	"github.com/adrinand/tabclash-api/internal/service/groups"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
-
-const defaultPublicAppURL = "https://tabclash.party"
 
 // Service implements match lobby, share link, join, and result behavior.
 type Service struct {
 	store        Store
-	policy       *policy.PolicyService
-	broker       *matchUpdateBroker
+	policy       PolicyService
+	groupRules   GroupRules
+	broker       UpdateBroker
 	publicAppURL string
 	now          func() time.Time
 }
 
-// NewService constructs a Service with the share-link base URL.
-func NewService(store Store, policyService *policy.PolicyService, publicAppURL string) *Service {
-	baseURL := strings.TrimRight(strings.TrimSpace(publicAppURL), "/")
-	if baseURL == "" {
-		baseURL = defaultPublicAppURL
-	}
+var (
+	_ PolicyService = (*policy.PolicyService)(nil)
+)
+
+// NewService constructs a Service with its dependencies and the share-link base
+// URL.
+func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string) *Service {
 	return &Service{
 		store:        store,
 		policy:       policyService,
-		broker:       newMatchUpdateBroker(),
-		publicAppURL: baseURL,
+		groupRules:   groupRules,
+		broker:       broker,
+		publicAppURL: strings.TrimRight(strings.TrimSpace(publicAppURL), "/"),
 		now:          time.Now,
 	}
 }
@@ -56,11 +56,11 @@ func (s *Service) CreateGroupMatch(ctx context.Context, actorID, groupID uuid.UU
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	settings := groups.NormalizeSettings(group.Settings)
-	if err := policyError(s.policy.CanCreateMatch(actorID, groupID, &membership, policy.MatchCreationPolicy(settings.MatchCreation))); err != nil {
+	settings := s.groupRules.NormalizeSettings(group.Settings)
+	if err := service.PolicyError(s.policy.CanCreateMatch(actorID, groupID, &membership, policy.MatchCreationPolicy(settings.MatchCreation))); err != nil {
 		return MatchDetail{}, err
 	}
-	bestOf, err := resolveBestOf(input.Sport, input.Format, input.BestOf, &settings)
+	bestOf, err := s.resolveBestOf(input.Sport, input.Format, input.BestOf, &settings)
 	if err != nil {
 		return MatchDetail{}, err
 	}
@@ -69,10 +69,10 @@ func (s *Service) CreateGroupMatch(ctx context.Context, actorID, groupID uuid.UU
 
 // CreateGeneralMatch creates an open lobby with no owning group.
 func (s *Service) CreateGeneralMatch(ctx context.Context, actorID uuid.UUID, input CreateInput) (MatchDetail, error) {
-	if err := policyError(s.policy.CanCreateGeneralMatch(policy.Actor{UserID: actorID})); err != nil {
+	if err := service.PolicyError(s.policy.CanCreateGeneralMatch(policy.Actor{UserID: actorID})); err != nil {
 		return MatchDetail{}, err
 	}
-	bestOf, err := resolveBestOf(input.Sport, input.Format, input.BestOf, nil)
+	bestOf, err := s.resolveBestOf(input.Sport, input.Format, input.BestOf, nil)
 	if err != nil {
 		return MatchDetail{}, err
 	}
@@ -125,7 +125,7 @@ func (s *Service) ListGroupMatches(ctx context.Context, actorID, groupID uuid.UU
 	if !ok {
 		return MatchPage{}, service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanViewGroup(actorID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanViewGroup(actorID, groupID, &membership)); err != nil {
 		return MatchPage{}, err
 	}
 	query, limit, err := s.listQuery(params, true)
@@ -227,7 +227,7 @@ func (s *Service) Get(ctx context.Context, actorID, matchID uuid.UUID) (MatchDet
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	if err := policyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
 		return MatchDetail{}, err
 	}
 	return s.detailFrom(ctx, match)
@@ -244,7 +244,7 @@ func (s *Service) Share(ctx context.Context, actorID, matchID uuid.UUID, regener
 	if err != nil {
 		return ShareResponse{}, err
 	}
-	if err := policyError(s.policy.CanShareMatch(actorID, toPolicyMatch(match), membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanShareMatch(actorID, toPolicyMatch(match), membership)); err != nil {
 		return ShareResponse{}, err
 	}
 	if regenerate {
@@ -257,8 +257,8 @@ func (s *Service) Share(ctx context.Context, actorID, matchID uuid.UUID, regener
 			return ShareResponse{}, err
 		}
 		match.ShareToken = token
-		s.broker.publish(match.ID, match.State, "")
-		s.broker.invalidateToken(oldToken)
+		s.broker.Publish(match.ID, match.State, "")
+		s.broker.InvalidateToken(oldToken)
 	}
 	return ShareResponse{
 		Token:     match.ShareToken,
@@ -337,7 +337,7 @@ func (s *Service) Join(ctx context.Context, actorID uuid.UUID, token, side strin
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	if err := policyError(s.policy.CanJoinSharedMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanJoinSharedMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
 		return MatchDetail{}, err
 	}
 	if match.State != StateOpen {
@@ -359,10 +359,10 @@ func (s *Service) Join(ctx context.Context, actorID uuid.UUID, token, side strin
 	}
 	detail, err := s.loadDetail(ctx, match.ID)
 	if err != nil {
-		s.broker.publish(match.ID, match.State, "")
+		s.broker.Publish(match.ID, match.State, "")
 		return MatchDetail{}, err
 	}
-	s.broker.publish(match.ID, detail.State, "")
+	s.broker.Publish(match.ID, detail.State, "")
 	return detail, nil
 }
 
@@ -376,12 +376,8 @@ func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, 
 	if err != nil {
 		return ResultResponse{}, err
 	}
-	decision := s.policy.CanSubmitResult(actorID, toPolicyMatch(match))
-	if !decision.Allowed() {
-		if decision.Reason() == policy.DenyUnauthenticated {
-			return ResultResponse{}, service.ErrUnauthenticated
-		}
-		return ResultResponse{}, service.ErrConflict
+	if err := service.PolicyError(s.policy.CanSubmitResult(actorID, toPolicyMatch(match))); err != nil {
+		return ResultResponse{}, err
 	}
 	score, err := validateScore(match.Sport, match.BestOf, input)
 	if err != nil {
@@ -425,8 +421,8 @@ func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, 
 		}
 		return ResultResponse{}, err
 	}
-	s.broker.publish(match.ID, StatePending, UpdateStatusScoreSubmitted)
-	s.broker.closeMatch(match.ID)
+	s.broker.Publish(match.ID, StatePending, UpdateStatusScoreSubmitted)
+	s.broker.CloseMatch(match.ID)
 	return pendingResponse, nil
 }
 
@@ -444,7 +440,7 @@ func (s *Service) SubscribeMatch(ctx context.Context, actorID, matchID uuid.UUID
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := policyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
 		return nil, nil, err
 	}
 	return s.subscribeOpenMatch(ctx, match, "", actorID)
@@ -476,9 +472,9 @@ func (s *Service) subscribeOpenMatch(ctx context.Context, match Match, shareToke
 	}
 	updates, unsubscribe, err := func() (<-chan Update, func(), error) {
 		if shareToken == "" {
-			return s.broker.subscribeMatch(match.ID, userID)
+			return s.broker.SubscribeMatch(match.ID, userID)
 		}
-		return s.broker.subscribeToken(match.ID, shareToken)
+		return s.broker.SubscribeToken(match.ID, shareToken)
 	}()
 	if err != nil {
 		return nil, nil, err
@@ -506,7 +502,7 @@ func (s *Service) subscribeOpenMatch(ctx context.Context, match Match, shareToke
 }
 
 func (s *Service) Shutdown() {
-	s.broker.closeAll()
+	s.broker.CloseAll()
 }
 
 func (s *Service) loadDetail(ctx context.Context, matchID uuid.UUID) (MatchDetail, error) {
@@ -587,19 +583,5 @@ func toPolicyMatch(match Match) policy.Match {
 		State:        policy.MatchState(match.State),
 		Participants: participants,
 		ValidAt:      match.ValidAt,
-	}
-}
-
-func policyError(decision policy.Decision) error {
-	if decision.Allowed() {
-		return nil
-	}
-	switch decision.Reason() {
-	case policy.DenyUnauthenticated:
-		return service.ErrUnauthenticated
-	case policy.DenyNotFound:
-		return service.ErrNotFound
-	default:
-		return service.ErrForbidden
 	}
 }

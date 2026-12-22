@@ -73,7 +73,7 @@ func validateListFilters(params ListParams) error {
 // resolveBestOf validates sport, format, and the concrete best_of snapshot.
 // group is nil for a general match; otherwise the sport must be enabled and a
 // fixed group format must be used.
-func resolveBestOf(sport, format string, requested *int, group *groups.GroupSettings) (int, error) {
+func (s *Service) resolveBestOf(sport, format string, requested *int, group *groups.GroupSettings) (int, error) {
 	if sport != SportFoosball && sport != SportTableTennis {
 		return 0, fmt.Errorf("%w: unknown sport %q", service.ErrValidation, sport)
 	}
@@ -85,7 +85,7 @@ func resolveBestOf(sport, format string, requested *int, group *groups.GroupSett
 		if requested == nil {
 			return 1, nil
 		}
-		if err := groups.ValidateBestOfValue(sport, *requested); err != nil {
+		if err := s.groupRules.ValidateBestOf(sport, *requested); err != nil {
 			return 0, err
 		}
 		return *requested, nil
@@ -107,7 +107,7 @@ func resolveBestOf(sport, format string, requested *int, group *groups.GroupSett
 	if requested == nil {
 		return 1, nil
 	}
-	if err := groups.ValidateBestOfValue(sport, *requested); err != nil {
+	if err := s.groupRules.ValidateBestOf(sport, *requested); err != nil {
 		return 0, err
 	}
 	return *requested, nil

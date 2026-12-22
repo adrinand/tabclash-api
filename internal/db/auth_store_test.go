@@ -13,6 +13,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/service"
 	authsvc "github.com/adrinand/tabclash-api/internal/service/auth"
 	placementsvc "github.com/adrinand/tabclash-api/internal/service/placement"
+	policysvc "github.com/adrinand/tabclash-api/internal/service/policy"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -39,6 +40,7 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 	svc := authsvc.NewService(
 		store.NewAccountsStore(pool),
 		placementsvc.NewService(store.NewRatingsStore(pool)),
+		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
 	)
@@ -245,6 +247,7 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	svc := authsvc.NewService(
 		store.NewAccountsStore(pool),
 		placementsvc.NewService(store.NewRatingsStore(pool)),
+		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
 	)
@@ -357,6 +360,7 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 	svc := authsvc.NewService(
 		accounts,
 		placementsvc.NewService(store.NewRatingsStore(pool)),
+		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
 	)

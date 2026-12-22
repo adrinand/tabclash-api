@@ -61,24 +61,7 @@ func (s *MatchesStore) GetGroupContext(ctx context.Context, groupID uuid.UUID) (
 
 // GetMembership loads a user's live membership in a group.
 func (s *MatchesStore) GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error) {
-	var (
-		membership policy.Membership
-		role       string
-	)
-	err := s.db.QueryRow(ctx, `
-		SELECT m.user_id, m.group_id, m.role
-		FROM memberships m
-		JOIN groups g ON g.id = m.group_id
-		WHERE m.user_id = $1 AND m.group_id = $2 AND g.deleted_at IS NULL
-	`, userID, groupID).Scan(&membership.UserID, &membership.GroupID, &role)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return policy.Membership{}, false, nil
-		}
-		return policy.Membership{}, false, err
-	}
-	membership.Role = policy.Role(role)
-	return membership, true, nil
+	return queryMembership(ctx, s.db, groupID, userID)
 }
 
 // CreateMatch inserts the match, its creator on Team A, and the created event
@@ -96,18 +79,12 @@ func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, cre
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		groupMemberAtPlay := false
 		if match.GroupID != nil {
-			var role string
-			err := db.QueryRow(ctx, `
-				SELECT m.role
-				FROM memberships m
-				JOIN groups g ON g.id = m.group_id
-				WHERE m.user_id = $1 AND m.group_id = $2 AND g.deleted_at IS NULL
-			`, creator.UserID, *match.GroupID).Scan(&role)
+			_, ok, err := queryMembership(ctx, db, *match.GroupID, creator.UserID)
 			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return service.ErrForbidden
-				}
 				return err
+			}
+			if !ok {
+				return service.ErrForbidden
 			}
 			groupMemberAtPlay = true
 		}
@@ -391,19 +368,12 @@ func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) e
 		}
 		groupMemberAtPlay := false
 		if groupID.Valid {
-			groupUUID := uuid.UUID(groupID.Bytes)
-			var role string
-			err := db.QueryRow(ctx, `
-				SELECT m.role
-				FROM memberships m
-				JOIN groups g ON g.id = m.group_id
-				WHERE m.user_id = $1 AND m.group_id = $2 AND g.deleted_at IS NULL
-			`, input.UserID, groupUUID).Scan(&role)
+			_, ok, err := queryMembership(ctx, db, uuid.UUID(groupID.Bytes), input.UserID)
 			if err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return service.ErrForbidden
-				}
 				return err
+			}
+			if !ok {
+				return service.ErrForbidden
 			}
 			groupMemberAtPlay = true
 		}

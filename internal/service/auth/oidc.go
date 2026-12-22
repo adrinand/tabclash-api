@@ -58,6 +58,40 @@ func SlackOIDCProviderConfig(issuerURL, clientID, clientSecret, redirectURL stri
 	}
 }
 
+// OIDCProfileClaims is the profile data extracted from a verified identity.
+type OIDCProfileClaims struct {
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name"`
+	Picture       string `json:"picture"`
+}
+
+// OIDCToken is a provider token response used for identity verification and
+// userinfo.
+type OIDCToken struct {
+	IDToken     string
+	AccessToken string
+	TokenType   string
+	Expiry      time.Time
+}
+
+// OIDCIdentity is a verified identity token.
+type OIDCIdentity struct {
+	Subject string
+	Nonce   string
+	Claims  OIDCProfileClaims
+}
+
+// OIDCProviderClient is the provider behavior consumed by OIDC sign-in.
+type OIDCProviderClient interface {
+	Name() string
+	UsesUserInfo() bool
+	AuthURL(state, nonce, codeVerifier string) string
+	Exchange(ctx context.Context, code, codeVerifier string) (OIDCToken, error)
+	VerifyIDToken(ctx context.Context, rawIDToken string) (OIDCIdentity, error)
+	UserInfo(ctx context.Context, token OIDCToken, subject string) (OIDCProfileClaims, error)
+}
+
 // OIDCProvider wraps discovery, authorization URL generation, token exchange,
 // and ID token verification for one provider.
 type OIDCProvider struct {
@@ -96,7 +130,16 @@ func NewOIDCProvider(ctx context.Context, cfg OIDCProviderConfig) (*OIDCProvider
 	}, nil
 }
 
-func (p *OIDCProvider) authURL(state, nonce, codeVerifier string) string {
+var _ OIDCProviderClient = (*OIDCProvider)(nil)
+
+// Name returns the provider name.
+func (p *OIDCProvider) Name() string { return p.name }
+
+// UsesUserInfo reports whether profile claims must be loaded from userinfo.
+func (p *OIDCProvider) UsesUserInfo() bool { return p.useUserInfo }
+
+// AuthURL builds the provider authorization URL for one sign-in attempt.
+func (p *OIDCProvider) AuthURL(state, nonce, codeVerifier string) string {
 	return p.oauth2Config.AuthCodeURL(
 		state,
 		oauth2.S256ChallengeOption(codeVerifier),
@@ -104,40 +147,59 @@ func (p *OIDCProvider) authURL(state, nonce, codeVerifier string) string {
 	)
 }
 
-func (p *OIDCProvider) exchange(ctx context.Context, code, codeVerifier string) (*oauth2.Token, error) {
-	return p.oauth2Config.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
-}
-
-func (p *OIDCProvider) verifyIDToken(ctx context.Context, rawIDToken string) (*oidc.IDToken, error) {
-	return p.verifier.Verify(ctx, rawIDToken)
-}
-
-type oidcProfileClaims struct {
-	Email         string `json:"email"`
-	EmailVerified bool   `json:"email_verified"`
-	Name          string `json:"name"`
-	Picture       string `json:"picture"`
-}
-
-func (p *OIDCProvider) userInfo(ctx context.Context, token *oauth2.Token, subject string) (oidcProfileClaims, error) {
-	if !p.useUserInfo || p.provider == nil {
-		return oidcProfileClaims{}, nil
-	}
-	info, err := p.provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+// Exchange trades an authorization code for a provider token.
+func (p *OIDCProvider) Exchange(ctx context.Context, code, codeVerifier string) (OIDCToken, error) {
+	token, err := p.oauth2Config.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
 	if err != nil {
-		return oidcProfileClaims{}, err
+		return OIDCToken{}, err
+	}
+	rawIDToken, _ := token.Extra("id_token").(string)
+	return OIDCToken{
+		IDToken:     rawIDToken,
+		AccessToken: token.AccessToken,
+		TokenType:   token.TokenType,
+		Expiry:      token.Expiry,
+	}, nil
+}
+
+// VerifyIDToken verifies a raw ID token and returns its identity and claims.
+func (p *OIDCProvider) VerifyIDToken(ctx context.Context, rawIDToken string) (OIDCIdentity, error) {
+	idToken, err := p.verifier.Verify(ctx, rawIDToken)
+	if err != nil {
+		return OIDCIdentity{}, err
+	}
+	var claims OIDCProfileClaims
+	if err := idToken.Claims(&claims); err != nil {
+		return OIDCIdentity{}, err
+	}
+	return OIDCIdentity{Subject: idToken.Subject, Nonce: idToken.Nonce, Claims: claims}, nil
+}
+
+// UserInfo loads profile claims from the provider's userinfo endpoint.
+func (p *OIDCProvider) UserInfo(ctx context.Context, token OIDCToken, subject string) (OIDCProfileClaims, error) {
+	if !p.useUserInfo || p.provider == nil {
+		return OIDCProfileClaims{}, nil
+	}
+	oauthToken := &oauth2.Token{
+		AccessToken: token.AccessToken,
+		TokenType:   token.TokenType,
+		Expiry:      token.Expiry,
+	}
+	info, err := p.provider.UserInfo(ctx, oauth2.StaticTokenSource(oauthToken))
+	if err != nil {
+		return OIDCProfileClaims{}, err
 	}
 	if info.Subject != subject {
-		return oidcProfileClaims{}, fmt.Errorf("userinfo subject mismatch")
+		return OIDCProfileClaims{}, fmt.Errorf("userinfo subject mismatch")
 	}
 	var extra struct {
 		Name    string `json:"name"`
 		Picture string `json:"picture"`
 	}
 	if err := info.Claims(&extra); err != nil {
-		return oidcProfileClaims{}, err
+		return OIDCProfileClaims{}, err
 	}
-	return oidcProfileClaims{
+	return OIDCProfileClaims{
 		Email:         info.Email,
 		EmailVerified: info.EmailVerified,
 		Name:          extra.Name,
@@ -174,6 +236,8 @@ type MemoryOIDCStateStore struct {
 	maxEntries int
 	now        func() time.Time
 }
+
+var _ OIDCStateStore = (*MemoryOIDCStateStore)(nil)
 
 // NewMemoryOIDCStateStore constructs an empty bounded state store.
 func NewMemoryOIDCStateStore() *MemoryOIDCStateStore {
@@ -247,18 +311,16 @@ type OIDCStore interface {
 // OIDCService handles OIDC sign-in starts and callbacks.
 type OIDCService struct {
 	store     OIDCStore
-	sessions  *Service
-	providers map[string]*OIDCProvider
+	sessions  SessionService
+	providers map[string]OIDCProviderClient
 	states    OIDCStateStore
 	now       func() time.Time
 	random    io.Reader
 }
 
-// NewOIDCService constructs an OIDCService.
-func NewOIDCService(store OIDCStore, sessions *Service, providers map[string]*OIDCProvider, states OIDCStateStore) *OIDCService {
-	if states == nil {
-		states = NewMemoryOIDCStateStore()
-	}
+// NewOIDCService constructs an OIDCService. Every dependency is supplied by the
+// composition root.
+func NewOIDCService(store OIDCStore, sessions SessionService, providers map[string]OIDCProviderClient, states OIDCStateStore) *OIDCService {
 	return &OIDCService{
 		store:     store,
 		sessions:  sessions,
@@ -269,7 +331,7 @@ func NewOIDCService(store OIDCStore, sessions *Service, providers map[string]*OI
 	}
 }
 
-func (s *OIDCService) provider(name string) (*OIDCProvider, error) {
+func (s *OIDCService) provider(name string) (OIDCProviderClient, error) {
 	switch name {
 	case "google", "slack":
 	default:
@@ -312,7 +374,7 @@ func (s *OIDCService) Start(_ context.Context, providerName string) (string, str
 		Nonce:        nonce,
 		ExpiresAt:    now.Add(OIDCStateTTL),
 	})
-	return provider.authURL(state, nonce, codeVerifier), state, nil
+	return provider.AuthURL(state, nonce, codeVerifier), state, nil
 }
 
 // Callback consumes the login state, exchanges the code with PKCE, verifies
@@ -330,39 +392,35 @@ func (s *OIDCService) Callback(ctx context.Context, providerName, code, state st
 		return OIDCLoginResult{}, fmt.Errorf("%w: invalid or expired state", service.ErrValidation)
 	}
 
-	oauthToken, err := provider.exchange(ctx, code, loginState.CodeVerifier)
+	oauthToken, err := provider.Exchange(ctx, code, loginState.CodeVerifier)
 	if err != nil {
 		return OIDCLoginResult{}, oidcProviderError(err, "token exchange failed")
 	}
-	rawIDToken, ok := oauthToken.Extra("id_token").(string)
-	if !ok || rawIDToken == "" {
+	if oauthToken.IDToken == "" {
 		return OIDCLoginResult{}, fmt.Errorf("%w: missing id_token", service.ErrValidation)
 	}
-	idToken, err := provider.verifyIDToken(ctx, rawIDToken)
+	identity, err := provider.VerifyIDToken(ctx, oauthToken.IDToken)
 	if err != nil {
 		return OIDCLoginResult{}, oidcProviderError(err, "id_token verification failed")
 	}
-	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(loginState.Nonce)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(identity.Nonce), []byte(loginState.Nonce)) != 1 {
 		return OIDCLoginResult{}, fmt.Errorf("%w: nonce mismatch", service.ErrValidation)
 	}
 
-	var claims oidcProfileClaims
-	if err := idToken.Claims(&claims); err != nil {
-		return OIDCLoginResult{}, fmt.Errorf("%w: invalid claims", service.ErrValidation)
-	}
-	if provider.useUserInfo {
-		info, err := provider.userInfo(ctx, oauthToken, idToken.Subject)
+	claims := identity.Claims
+	if provider.UsesUserInfo() {
+		info, err := provider.UserInfo(ctx, oauthToken, identity.Subject)
 		if err != nil {
 			return OIDCLoginResult{}, oidcProviderError(err, "userinfo failed")
 		}
 		claims = info
 	}
 	email := strings.ToLower(strings.TrimSpace(claims.Email))
-	if !claims.EmailVerified || email == "" || idToken.Subject == "" {
+	if !claims.EmailVerified || email == "" || identity.Subject == "" {
 		return OIDCLoginResult{}, fmt.Errorf("%w: verified email required", service.ErrValidation)
 	}
 
-	if user, found, err := s.store.FindUserByIdentity(ctx, provider.name, idToken.Subject); err != nil {
+	if user, found, err := s.store.FindUserByIdentity(ctx, provider.Name(), identity.Subject); err != nil {
 		return OIDCLoginResult{}, err
 	} else if found {
 		return s.issueSession(ctx, user.ID)
@@ -371,7 +429,7 @@ func (s *OIDCService) Callback(ctx context.Context, providerName, code, state st
 	if user, found, err := s.store.FindUserByEmail(ctx, email); err != nil {
 		return OIDCLoginResult{}, err
 	} else if found {
-		return s.pendingMerge(ctx, provider.name, idToken.Subject, user.ID, email)
+		return s.pendingMerge(ctx, provider.Name(), identity.Subject, user.ID, email)
 	}
 
 	userID, err := uuid.NewV7()
@@ -393,13 +451,13 @@ func (s *OIDCService) Callback(ctx context.Context, providerName, code, state st
 	if picture := strings.TrimSpace(claims.Picture); picture != "" {
 		avatar = &picture
 	}
-	if err := s.store.CreateUserWithIdentity(ctx, userID, identityID, name, email, avatar, provider.name, idToken.Subject); err != nil {
+	if err := s.store.CreateUserWithIdentity(ctx, userID, identityID, name, email, avatar, provider.Name(), identity.Subject); err != nil {
 		if errors.Is(err, service.ErrConflict) {
-			if user, found, lookupErr := s.store.FindUserByIdentity(ctx, provider.name, idToken.Subject); lookupErr == nil && found {
+			if user, found, lookupErr := s.store.FindUserByIdentity(ctx, provider.Name(), identity.Subject); lookupErr == nil && found {
 				return s.issueSession(ctx, user.ID)
 			}
 			if user, found, lookupErr := s.store.FindUserByEmail(ctx, email); lookupErr == nil && found {
-				return s.pendingMerge(ctx, provider.name, idToken.Subject, user.ID, email)
+				return s.pendingMerge(ctx, provider.Name(), identity.Subject, user.ID, email)
 			}
 		}
 		return OIDCLoginResult{}, err
@@ -459,7 +517,7 @@ func (s *OIDCService) ConfirmMerge(ctx context.Context, rawToken string) (OIDCLo
 		return OIDCLoginResult{}, err
 	}
 	now := s.now().UTC()
-	rawSessionToken, sessionID, sessionExpiresAt, err := s.sessions.prepareSession(now)
+	rawSessionToken, sessionID, sessionExpiresAt, err := s.sessions.PrepareSession(now)
 	if err != nil {
 		return OIDCLoginResult{}, err
 	}

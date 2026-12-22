@@ -149,6 +149,24 @@ func validateBestOf(sport string, value BestOf) error {
 	return ValidateBestOfValue(sport, value.Value)
 }
 
+// Rules exposes group settings normalization and best-of validation to other
+// services without coupling them to the group service's persistence.
+type Rules struct{}
+
+// NewRules constructs the stateless settings rules helper.
+func NewRules() Rules { return Rules{} }
+
+// NormalizeSettings fills defaults and canonicalizes a settings document.
+func (Rules) NormalizeSettings(settings GroupSettings) GroupSettings {
+	return NormalizeSettings(settings)
+}
+
+// ValidateBestOf validates a concrete best_of odd number within the sport's
+// allowed range.
+func (Rules) ValidateBestOf(sport string, value int) error {
+	return ValidateBestOfValue(sport, value)
+}
+
 // NormalizeName trims a group name and validates its length.
 func NormalizeName(name string) (string, error) {
 	trimmed := strings.TrimSpace(name)

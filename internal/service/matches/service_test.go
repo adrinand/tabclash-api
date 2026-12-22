@@ -277,7 +277,7 @@ func newFixture(t *testing.T) *fixture {
 		f.admin:  {UserID: f.admin, GroupID: f.group, Role: policy.RoleAdmin},
 		f.member: {UserID: f.member, GroupID: f.group, Role: policy.RoleMember},
 	}
-	f.svc = NewService(store, policy.NewPolicyService(), "https://tabclash.party/")
+	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), newMatchUpdateBroker(), "https://tabclash.party/")
 	f.svc.now = func() time.Time { return f.clock }
 	return f
 }
@@ -686,10 +686,10 @@ func TestSubmitResultFlow(t *testing.T) {
 		t.Errorf("unfilled roster submit error = %v, want ErrConflict", err)
 	}
 
-	// Non-participant: conflict.
+	// Non-participant: not found (outsiders to the match).
 	full := makeFullSingles(SportFoosball, nil)
-	if _, err := f.svc.SubmitResult(ctx, f.out, full.ID, ResultInput{Final: []int{10, 7}}); !errors.Is(err, service.ErrConflict) {
-		t.Errorf("non-participant submit error = %v, want ErrConflict", err)
+	if _, err := f.svc.SubmitResult(ctx, f.out, full.ID, ResultInput{Final: []int{10, 7}}); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("non-participant submit error = %v, want ErrNotFound", err)
 	}
 	// Unknown match: not found; nil actor: unauthenticated.
 	if _, err := f.svc.SubmitResult(ctx, f.owner, uuid.New(), ResultInput{Final: []int{10, 7}}); !errors.Is(err, service.ErrNotFound) {
@@ -913,15 +913,15 @@ func TestLiveMatchUpdates(t *testing.T) {
 func TestUpdateBrokerCoalescesSlowSubscriber(t *testing.T) {
 	broker := newMatchUpdateBroker()
 	matchID := uuid.New()
-	live, unsubscribe, err := broker.subscribeMatch(matchID, uuid.New())
+	live, unsubscribe, err := broker.SubscribeMatch(matchID, uuid.New())
 	if err != nil {
 		t.Fatalf("subscribeMatch() error = %v", err)
 	}
 	defer unsubscribe()
 	for index := 0; index < streamBufferSize; index++ {
-		broker.publish(matchID, StateOpen, "")
+		broker.Publish(matchID, StateOpen, "")
 	}
-	broker.publish(matchID, StatePending, UpdateStatusScoreSubmitted)
+	broker.Publish(matchID, StatePending, UpdateStatusScoreSubmitted)
 	received := 0
 	var updates []Update
 	for {
@@ -943,7 +943,7 @@ func TestUpdateBrokerCoalescesSlowSubscriber(t *testing.T) {
 				if last.State != StatePending || last.Status != UpdateStatusScoreSubmitted {
 					t.Errorf("latest buffered update = %+v", last)
 				}
-				broker.closeMatch(matchID)
+				broker.CloseMatch(matchID)
 				if _, ok := <-live; ok {
 					t.Error("live subscription stayed open after closeMatch")
 				}
@@ -960,19 +960,19 @@ func TestMatchUpdateBrokerLimits(t *testing.T) {
 		broker := newMatchUpdateBroker()
 		matchID := uuid.New()
 		for index := 0; index < maxMatchStreamSubs; index++ {
-			_, unsubscribe, err := broker.subscribeMatch(matchID, uuid.New())
+			_, unsubscribe, err := broker.SubscribeMatch(matchID, uuid.New())
 			if err != nil {
 				t.Fatalf("subscribeMatch(%d) error = %v", index, err)
 			}
 			defer unsubscribe()
 		}
-		if _, _, err := broker.subscribeMatch(matchID, uuid.New()); !errors.Is(err, service.ErrUnavailable) {
+		if _, _, err := broker.SubscribeMatch(matchID, uuid.New()); !errors.Is(err, service.ErrUnavailable) {
 			t.Errorf("subscribeMatch beyond cap error = %v, want ErrUnavailable", err)
 		}
-		if _, _, err := broker.subscribeToken(matchID, "share-token"); !errors.Is(err, service.ErrUnavailable) {
+		if _, _, err := broker.SubscribeToken(matchID, "share-token"); !errors.Is(err, service.ErrUnavailable) {
 			t.Errorf("subscribeToken beyond cap error = %v, want ErrUnavailable", err)
 		}
-		broker.closeAll()
+		broker.CloseAll()
 	})
 
 	t.Run("per-user cap", func(t *testing.T) {
@@ -980,23 +980,23 @@ func TestMatchUpdateBrokerLimits(t *testing.T) {
 		userID := uuid.New()
 		var unsubscribes []func()
 		for index := 0; index < maxUserStreamSubs; index++ {
-			_, unsubscribe, err := broker.subscribeMatch(uuid.New(), userID)
+			_, unsubscribe, err := broker.SubscribeMatch(uuid.New(), userID)
 			if err != nil {
 				t.Fatalf("subscribeMatch(%d) error = %v", index, err)
 			}
 			unsubscribes = append(unsubscribes, unsubscribe)
 		}
-		if _, _, err := broker.subscribeMatch(uuid.New(), userID); !errors.Is(err, service.ErrUnavailable) {
+		if _, _, err := broker.SubscribeMatch(uuid.New(), userID); !errors.Is(err, service.ErrUnavailable) {
 			t.Errorf("subscribeMatch beyond user cap error = %v, want ErrUnavailable", err)
 		}
 		unsubscribes[0]()
-		_, unsubscribe, err := broker.subscribeMatch(uuid.New(), userID)
+		_, unsubscribe, err := broker.SubscribeMatch(uuid.New(), userID)
 		if err != nil {
 			t.Errorf("subscribeMatch after release error = %v", err)
 			return
 		}
 		unsubscribe()
-		broker.closeAll()
+		broker.CloseAll()
 	})
 }
 

@@ -190,24 +190,7 @@ func (s *GroupsStore) ListMembers(ctx context.Context, groupID uuid.UUID) ([]gro
 
 // GetMembership loads a user's live membership in a group.
 func (s *GroupsStore) GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error) {
-	var (
-		membership policy.Membership
-		role       string
-	)
-	err := s.db.QueryRow(ctx, `
-		SELECT m.user_id, m.group_id, m.role
-		FROM memberships m
-		JOIN groups g ON g.id = m.group_id
-		WHERE m.user_id = $1 AND m.group_id = $2 AND g.deleted_at IS NULL
-	`, userID, groupID).Scan(&membership.UserID, &membership.GroupID, &role)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return policy.Membership{}, false, nil
-		}
-		return policy.Membership{}, false, err
-	}
-	membership.Role = policy.Role(role)
-	return membership, true, nil
+	return queryMembership(ctx, s.db, groupID, userID)
 }
 
 // UpdateMemberRole sets a non-owner member's role.
@@ -415,4 +398,28 @@ func decodeSettings(raw []byte) (groups.GroupSettings, error) {
 		return groups.GroupSettings{}, err
 	}
 	return settings, nil
+}
+
+// queryMembership loads a user's live membership in a group using db, which may
+// be the pool or a transaction. It is shared by the group and match stores so
+// the live-membership rule has one definition.
+func queryMembership(ctx context.Context, db DBTX, groupID, userID uuid.UUID) (policy.Membership, bool, error) {
+	var (
+		membership policy.Membership
+		role       string
+	)
+	err := db.QueryRow(ctx, `
+		SELECT m.user_id, m.group_id, m.role
+		FROM memberships m
+		JOIN groups g ON g.id = m.group_id
+		WHERE m.user_id = $1 AND m.group_id = $2 AND g.deleted_at IS NULL
+	`, userID, groupID).Scan(&membership.UserID, &membership.GroupID, &role)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return policy.Membership{}, false, nil
+		}
+		return policy.Membership{}, false, err
+	}
+	membership.Role = policy.Role(role)
+	return membership, true, nil
 }

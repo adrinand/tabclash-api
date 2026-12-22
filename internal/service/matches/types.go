@@ -240,3 +240,22 @@ type Store interface {
 	JoinMatch(ctx context.Context, input JoinInput) error
 	MarkResultPending(ctx context.Context, input ResultTransition) error
 }
+
+// PolicyService is the authorization behavior consumed by match services.
+type PolicyService interface {
+	CanCreateMatch(actorID, groupID uuid.UUID, membership *policy.Membership, creationPolicy policy.MatchCreationPolicy) policy.Decision
+	CanCreateGeneralMatch(actor policy.Actor) policy.Decision
+	CanViewGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
+	CanViewMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
+	CanShareMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
+	CanJoinSharedMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
+	CanSubmitResult(actorID uuid.UUID, match policy.Match) policy.Decision
+}
+
+// GroupRules is the group-settings behavior consumed by match creation.
+type GroupRules interface {
+	NormalizeSettings(settings groups.GroupSettings) groups.GroupSettings
+	ValidateBestOf(sport string, value int) error
+}
+
+var _ GroupRules = groups.Rules{}

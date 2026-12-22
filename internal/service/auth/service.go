@@ -36,25 +36,37 @@ type PlacementService interface {
 	Progress(ctx context.Context, userID uuid.UUID) ([]placement.PlacementProgress, error)
 }
 
+// PolicyService is the authorization behavior consumed by auth services.
+type PolicyService interface {
+	CanDeleteOwnAccount(actorID, targetID uuid.UUID) policy.Decision
+}
+
+// SessionService is the session behavior consumed by OIDC sign-in.
+type SessionService interface {
+	CreateSession(ctx context.Context, userID uuid.UUID) (string, time.Time, error)
+	PrepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error)
+}
+
+var (
+	_ PlacementService = (*placement.Service)(nil)
+	_ PolicyService    = (*policy.PolicyService)(nil)
+	_ SessionService   = (*Service)(nil)
+)
+
 // Service manages sessions and account operations.
 type Service struct {
 	accounts        AccountsStore
 	placement       PlacementService
-	policy          *policy.PolicyService
+	policy          PolicyService
 	sessionTTL      time.Duration
 	refreshInterval time.Duration
 	now             func() time.Time
 	random          io.Reader
 }
 
-// NewService constructs a Service with the configured session lifetime and
-// sliding-refresh interval. An optional PolicyService is injected by the
-// composition root.
-func NewService(accounts AccountsStore, placement PlacementService, sessionTTL, refreshInterval time.Duration, policies ...*policy.PolicyService) *Service {
-	policyService := policy.NewPolicyService()
-	if len(policies) > 0 && policies[0] != nil {
-		policyService = policies[0]
-	}
+// NewService constructs a Service with its dependencies, session lifetime, and
+// sliding-refresh interval.
+func NewService(accounts AccountsStore, placement PlacementService, policyService PolicyService, sessionTTL, refreshInterval time.Duration) *Service {
 	return &Service{
 		accounts:        accounts,
 		placement:       placement,
@@ -70,7 +82,7 @@ func NewService(accounts AccountsStore, placement PlacementService, sessionTTL, 
 // raw token and its expiry. Only the token hash is stored server-side.
 func (s *Service) CreateSession(ctx context.Context, userID uuid.UUID) (string, time.Time, error) {
 	now := s.now().UTC()
-	rawToken, id, expiresAt, err := s.prepareSession(now)
+	rawToken, id, expiresAt, err := s.PrepareSession(now)
 	if err != nil {
 		return "", time.Time{}, err
 	}
@@ -80,7 +92,10 @@ func (s *Service) CreateSession(ctx context.Context, userID uuid.UUID) (string, 
 	return rawToken, expiresAt, nil
 }
 
-func (s *Service) prepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error) {
+// PrepareSession generates a raw session token, its stored hash, and expiry
+// without persisting the session. OIDC merge confirmation uses it to create the
+// session row in the same store transaction as the merge.
+func (s *Service) PrepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error) {
 	rawToken, err = generateRawToken(s.random)
 	if err != nil {
 		return "", nil, time.Time{}, err
@@ -164,7 +179,7 @@ func (s *Service) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, 
 // UI, matching the no-body DELETE contract. The session must have been created
 // by a recent sign-in.
 func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error {
-	if err := policyError(s.policy.CanDeleteOwnAccount(userID, userID)); err != nil {
+	if err := service.PolicyError(s.policy.CanDeleteOwnAccount(userID, userID)); err != nil {
 		return err
 	}
 	now := s.now().UTC()
@@ -176,18 +191,4 @@ func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCr
 		return err
 	}
 	return s.accounts.DeleteAccount(ctx, userID, now, auditEventID)
-}
-
-func policyError(decision policy.Decision) error {
-	if decision.Allowed() {
-		return nil
-	}
-	switch decision.Reason() {
-	case policy.DenyUnauthenticated:
-		return service.ErrUnauthenticated
-	case policy.DenyNotFound:
-		return service.ErrNotFound
-	default:
-		return service.ErrForbidden
-	}
 }

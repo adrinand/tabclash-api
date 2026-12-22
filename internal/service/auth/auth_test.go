@@ -12,6 +12,7 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/service"
 	"github.com/adrinand/tabclash-api/internal/service/placement"
+	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
 type fakeAccountsStore struct {
@@ -127,7 +128,7 @@ func (f *fakePlacementService) Progress(_ context.Context, userID uuid.UUID) ([]
 }
 
 func newTestService(accounts AccountsStore, placement PlacementService) *Service {
-	svc := NewService(accounts, placement, 720*time.Hour, time.Hour)
+	svc := NewService(accounts, placement, policy.NewPolicyService(), 720*time.Hour, time.Hour)
 	svc.now = func() time.Time { return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) }
 	return svc
 }

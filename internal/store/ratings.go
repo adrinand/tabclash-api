@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
@@ -13,9 +14,9 @@ type RatingsStore struct {
 	db DBTX
 }
 
-// NewRatingsStore constructs a RatingsStore over db.
-func NewRatingsStore(db DBTX) *RatingsStore {
-	return &RatingsStore{db: db}
+// NewRatingsStore constructs a RatingsStore over pool.
+func NewRatingsStore(pool *pgxpool.Pool) *RatingsStore {
+	return &RatingsStore{db: pool}
 }
 
 // PlacementCounts returns valid, non-excluded match and distinct opposing

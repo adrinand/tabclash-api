@@ -71,6 +71,15 @@ type MatchService interface {
 	SubscribeShare(ctx context.Context, token string) (<-chan matches.Update, func(), error)
 }
 
+// Compile-time checks that the concrete services satisfy the handler
+// contracts.
+var (
+	_ AuthService  = (*auth.Service)(nil)
+	_ OIDCService  = (*auth.OIDCService)(nil)
+	_ GroupService = (*groups.Service)(nil)
+	_ MatchService = (*matches.Service)(nil)
+)
+
 // Server wires the HTTP router, middleware chain, and metrics registry.
 type Server struct {
 	cfg     config.Config

@@ -52,7 +52,7 @@ func TestMatchesLiveUpdatesIntegration(t *testing.T) {
 			($2, $3, 'member')
 	`, ownerID, memberID, groupID)
 
-	svc := matches.NewService(store.NewMatchesStore(pool), policy.NewPolicyService(), "https://tabclash.party")
+	svc := matches.NewService(store.NewMatchesStore(pool), policy.NewPolicyService(), groups.NewRules(), matches.NewMemoryUpdateBroker(), "https://tabclash.party")
 	match, err := svc.CreateGroupMatch(ctx, ownerID, groupID, matches.CreateInput{
 		Sport: matches.SportFoosball, Format: matches.FormatSingles,
 	})

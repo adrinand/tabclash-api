@@ -49,7 +49,7 @@ func run() int {
 	}
 	defer pool.Close()
 
-	providers := map[string]*authservice.OIDCProvider{}
+	providers := map[string]authservice.OIDCProviderClient{}
 	if cfg.GoogleOIDC.Enabled() {
 		provider, err := authservice.NewOIDCProvider(startupCtx, authservice.GoogleOIDCProviderConfig(
 			cfg.GoogleOIDC.IssuerURL,
@@ -86,10 +86,16 @@ func run() int {
 	matchesStore := store.NewMatchesStore(pool)
 	placementService := placement.NewService(ratingsStore)
 	policyService := policy.NewPolicyService()
-	authService := authservice.NewService(accountsStore, placementService, cfg.SessionTTL, cfg.SessionRefreshInterval, policyService)
+	authService := authservice.NewService(accountsStore, placementService, policyService, cfg.SessionTTL, cfg.SessionRefreshInterval)
 	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
 	groupsService := groupsservice.NewService(groupsStore, policyService)
-	matchesService := matchesservice.NewService(matchesStore, policyService, cfg.PublicAppURL)
+	matchesService := matchesservice.NewService(
+		matchesStore,
+		policyService,
+		groupsservice.NewRules(),
+		matchesservice.NewMemoryUpdateBroker(),
+		cfg.PublicAppURL,
+	)
 	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),

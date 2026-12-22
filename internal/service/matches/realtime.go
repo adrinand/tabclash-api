@@ -14,6 +14,18 @@ const (
 	maxUserStreamSubs  = 8
 )
 
+// UpdateBroker fans out live match updates to authenticated and public
+// subscribers. The in-process implementation serves the single-replica
+// deployment; a shared bus can replace it behind this interface.
+type UpdateBroker interface {
+	SubscribeMatch(matchID, userID uuid.UUID) (<-chan Update, func(), error)
+	SubscribeToken(matchID uuid.UUID, token string) (<-chan Update, func(), error)
+	Publish(matchID uuid.UUID, state, status string)
+	CloseMatch(matchID uuid.UUID)
+	InvalidateToken(token string)
+	CloseAll()
+}
+
 // matchUpdateBroker fans out lightweight match updates to authenticated match
 // subscribers and public share-token subscribers.
 type matchUpdateBroker struct {
@@ -39,7 +51,12 @@ func newMatchUpdateBroker() *matchUpdateBroker {
 	}
 }
 
-func (b *matchUpdateBroker) subscribeMatch(matchID, userID uuid.UUID) (<-chan Update, func(), error) {
+// NewMemoryUpdateBroker constructs the in-process update broker.
+func NewMemoryUpdateBroker() UpdateBroker { return newMatchUpdateBroker() }
+
+var _ UpdateBroker = (*matchUpdateBroker)(nil)
+
+func (b *matchUpdateBroker) SubscribeMatch(matchID, userID uuid.UUID) (<-chan Update, func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -59,7 +76,7 @@ func (b *matchUpdateBroker) subscribeMatch(matchID, userID uuid.UUID) (<-chan Up
 	return sub.ch, func() { b.unsubscribe(sub) }, nil
 }
 
-func (b *matchUpdateBroker) subscribeToken(matchID uuid.UUID, token string) (<-chan Update, func(), error) {
+func (b *matchUpdateBroker) SubscribeToken(matchID uuid.UUID, token string) (<-chan Update, func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -117,7 +134,7 @@ func (b *matchUpdateBroker) removeLocked(sub *matchUpdateSubscriber) {
 
 // publish sends an update without blocking on slow subscribers. A full
 // subscriber buffer drops its oldest pending signal so the latest one fits.
-func (b *matchUpdateBroker) publish(matchID uuid.UUID, state, status string) {
+func (b *matchUpdateBroker) Publish(matchID uuid.UUID, state, status string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -142,7 +159,7 @@ func (b *matchUpdateBroker) publish(matchID uuid.UUID, state, status string) {
 
 // closeMatch closes every subscriber stream bound to a match, including public
 // share-token subscribers. Used after a terminal update or non-open state.
-func (b *matchUpdateBroker) closeMatch(matchID uuid.UUID) {
+func (b *matchUpdateBroker) CloseMatch(matchID uuid.UUID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for sub := range b.byMatch[matchID] {
@@ -151,7 +168,7 @@ func (b *matchUpdateBroker) closeMatch(matchID uuid.UUID) {
 }
 
 // invalidateToken closes every subscriber bound to a rotated-out share token.
-func (b *matchUpdateBroker) invalidateToken(token string) {
+func (b *matchUpdateBroker) InvalidateToken(token string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for sub := range b.byToken[token] {
@@ -160,7 +177,7 @@ func (b *matchUpdateBroker) invalidateToken(token string) {
 }
 
 // closeAll closes every subscriber stream and rejects new subscriptions.
-func (b *matchUpdateBroker) closeAll() {
+func (b *matchUpdateBroker) CloseAll() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
