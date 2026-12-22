@@ -13,6 +13,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/service"
 	authsvc "github.com/adrinand/tabclash-api/internal/service/auth"
 	placementsvc "github.com/adrinand/tabclash-api/internal/service/placement"
+	policysvc "github.com/adrinand/tabclash-api/internal/service/policy"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -39,6 +40,7 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 	svc := authsvc.NewService(
 		store.NewAccountsStore(pool),
 		placementsvc.NewService(store.NewRatingsStore(pool)),
+		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
 	)
@@ -195,13 +197,13 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	insertMatch := func(sport, format, state string, generalExcluded bool, participants map[uuid.UUID]string) uuid.UUID {
 		id := uuid.New()
 		execOK(t, pool, `
-			INSERT INTO matches (id, created_by, sport, format, state, best_of, general_excluded)
-			VALUES ($1, $2, $3, $4, $5, 1, $6)
-		`, id, user1, sport, format, state, generalExcluded)
+			INSERT INTO matches (id, created_by, sport, format, state, best_of, general_excluded, share_token)
+			VALUES ($1, $2, $3, $4, $5, 1, $6, $7)
+		`, id, user1, sport, format, state, generalExcluded, id.String())
 		for userID, side := range participants {
 			execOK(t, pool, `
-				INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-				VALUES ($1, $2, $3, false, true)
+				INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
+				VALUES ($1, $2, $3, true)
 			`, id, userID, side)
 		}
 		return id
@@ -245,6 +247,7 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	svc := authsvc.NewService(
 		store.NewAccountsStore(pool),
 		placementsvc.NewService(store.NewRatingsStore(pool)),
+		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
 	)
@@ -357,6 +360,7 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 	svc := authsvc.NewService(
 		accounts,
 		placementsvc.NewService(store.NewRatingsStore(pool)),
+		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
 	)
@@ -384,13 +388,13 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 			($3, $2, 'member')
 	`, userID, groupID, opponentID)
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, submitted_by, sport, format, state, best_of)
-		VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1)
+		INSERT INTO matches (id, group_id, created_by, submitted_by, sport, format, state, best_of, share_token)
+		VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1, 'auth-store-share-1')
 	`, matchID, groupID, userID)
 	execOK(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play) VALUES
-			($1, $2, 'A', false, true),
-			($1, $3, 'B', false, true)
+		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play) VALUES
+			($1, $2, 'A', true),
+			($1, $3, 'B', true)
 	`, matchID, userID, opponentID)
 	execOK(t, pool, `
 		INSERT INTO match_events (id, match_id, actor_id, type)

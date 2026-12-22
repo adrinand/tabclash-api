@@ -165,6 +165,17 @@ func TestSchemaMigrations(t *testing.T) {
 		t.Errorf("found %d played_at columns, want 0", playedAtColumns)
 	}
 
+	var isGuestColumns int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND column_name = 'is_guest'
+	`).Scan(&isGuestColumns); err != nil {
+		t.Fatalf("query is_guest columns: %v", err)
+	}
+	if isGuestColumns != 0 {
+		t.Errorf("found %d is_guest columns, want 0", isGuestColumns)
+	}
+
 	var sessionIDType string
 	if err := pool.QueryRow(ctx, `
 		SELECT data_type FROM information_schema.columns
@@ -315,6 +326,8 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "matches", column: "group_id", dataType: "uuid", nullable: "YES"},
 		{table: "matches", column: "state", dataType: "text", nullable: "NO", defaultPart: "'open'"},
 		{table: "matches", column: "general_excluded", dataType: "boolean", nullable: "NO", defaultPart: "false"},
+		{table: "matches", column: "share_token", dataType: "text", nullable: "NO"},
+		{table: "match_participants", column: "group_member_at_play", dataType: "boolean", nullable: "NO"},
 		{table: "matches", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 		{table: "matches", column: "submitted_at", dataType: "timestamp with time zone", nullable: "YES"},
 		{table: "matches", column: "valid_at", dataType: "timestamp with time zone", nullable: "YES"},
@@ -376,6 +389,7 @@ func assertSchemaIndexes(t *testing.T, pool *pgxpool.Pool) {
 		"matches_state_created_at_idx",
 		"matches_state_submitted_at_idx",
 		"matches_state_valid_at_idx",
+		"matches_share_token_key",
 		"match_participants_user_id_idx",
 		"match_events_match_id_created_at_idx",
 		"group_rating_seeds_group_idx",
@@ -436,8 +450,8 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 
 	matchID := uuid.NewString()
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, sport, format, best_of)
-		VALUES ($1, $2, $3, 'foosball', 'singles', 1)
+		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token)
+		VALUES ($1, $2, $3, 'foosball', 'singles', 1, 'schema-share-1')
 	`, matchID, groupID, user1)
 	var matchState string
 	var generalExcluded, hasCreatedAt bool
@@ -450,12 +464,15 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 		t.Errorf("match defaults = state %q general_excluded %v has_created_at %v", matchState, generalExcluded, hasCreatedAt)
 	}
 
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'pingpong', 'singles', 1)`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'foosball', 'triples', 1)`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, state, best_of) VALUES ($1, $2, 'foosball', 'singles', 'cancelled', 1)`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'foosball', 'singles', 0)`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'foosball', 'singles', 2)`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'foosball', 'singles', -1)`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'foosball', 'singles', 1)`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', 1, '')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', 1, 'schema-share-1')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'pingpong', 'singles', 1, 'schema-share-2')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'triples', 1, 'schema-share-3')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, state, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', 'cancelled', 1, 'schema-share-4')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', 0, 'schema-share-5')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', 2, 'schema-share-6')`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', -1, 'schema-share-7')`, uuid.NewString(), user1)
 
 	execOK(t, pool, `UPDATE matches SET score = $2::jsonb WHERE id = $1`, matchID, `{"final":[10,7]}`)
 	execOK(t, pool, `UPDATE matches SET score = $2::jsonb WHERE id = $1`, matchID, `{"final":[10,7],"games":[[11,9],[11,13],[11,7]]}`)
@@ -464,36 +481,28 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 	execFails(t, pool, `UPDATE matches SET score = $2::jsonb WHERE id = $1`, matchID, `{"final":[10,"7"]}`)
 	execFails(t, pool, `UPDATE matches SET score = $2::jsonb WHERE id = $1`, matchID, `[10,7]`)
 
-	// Cross-group match (no owning group) and odd best-of values are valid.
-	crossGroupMatchID := uuid.NewString()
+	// General match (no owning group) and odd best-of values are valid.
+	generalMatchID := uuid.NewString()
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, sport, format, best_of)
-		VALUES ($1, NULL, $2, 'table_tennis', 'doubles', 3)
-	`, crossGroupMatchID, user1)
+		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token)
+		VALUES ($1, NULL, $2, 'table_tennis', 'doubles', 3, 'schema-share-general')
+	`, generalMatchID, user1)
 
 	execOK(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'A', false, true)
+		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
+		VALUES ($1, $2, 'A', true)
 	`, matchID, user1)
 	execFails(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'A', false, true)
+		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
+		VALUES ($1, $2, 'A', true)
 	`, matchID, user1)
 	execFails(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'C', false, true)
-	`, matchID, user2)
-	execFails(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'B', true, true)
-	`, matchID, user2)
-	execFails(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'B', false, false)
+		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
+		VALUES ($1, $2, 'C', true)
 	`, matchID, user2)
 	execOK(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'B', true, false)
+		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
+		VALUES ($1, $2, 'B', false)
 	`, matchID, user2)
 
 	eventID := uuid.NewString()
@@ -814,12 +823,12 @@ func assertGroupHardPurgeCascades(t *testing.T, pool *pgxpool.Pool) {
 	execOK(t, pool, `INSERT INTO groups (id, created_by, name) VALUES ($1, $2, 'Cascade Group')`, groupID, user1)
 	matchID := uuid.NewString()
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, sport, format, best_of)
-		VALUES ($1, $2, $3, 'foosball', 'singles', 1)
+		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token)
+		VALUES ($1, $2, $3, 'foosball', 'singles', 1, 'schema-share-cascade')
 	`, matchID, groupID, user1)
 	execOK(t, pool, `
-		INSERT INTO match_participants (match_id, user_id, side, is_guest, group_member_at_play)
-		VALUES ($1, $2, 'A', false, true)
+		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
+		VALUES ($1, $2, 'A', true)
 	`, matchID, user1)
 	execOK(t, pool, `
 		INSERT INTO match_events (id, match_id, actor_id, type)

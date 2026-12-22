@@ -37,22 +37,35 @@ type Store interface {
 	JoinByInvite(ctx context.Context, token string, userID uuid.UUID) (Group, error)
 }
 
+// PolicyService is the authorization behavior consumed by group services.
+type PolicyService interface {
+	CanCreateGroup(actor policy.Actor) policy.Decision
+	CanViewGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
+	CanManageGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
+	CanDeleteGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
+	CanChangeMemberRole(actorID, groupID uuid.UUID, membership, target *policy.Membership, newRole policy.Role) policy.Decision
+	CanViewInvite(actorID, groupID uuid.UUID, membership *policy.Membership, invitePolicy policy.InvitePolicy) policy.Decision
+	CanLeaveGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
+	CanManageMember(actorID, groupID uuid.UUID, membership, target *policy.Membership) policy.Decision
+	CanTransferOwnership(actorID, groupID uuid.UUID, membership, target *policy.Membership) policy.Decision
+}
+
 // Service implements group, membership, and invite behavior.
 type Service struct {
 	store  Store
-	policy *policy.PolicyService
+	policy PolicyService
 	now    func() time.Time
 }
 
 // NewService constructs a Service.
-func NewService(store Store, policyService *policy.PolicyService) *Service {
+func NewService(store Store, policyService PolicyService) *Service {
 	return &Service{store: store, policy: policyService, now: time.Now}
 }
 
 // Create creates a group, its owner membership, and its invite token
 // atomically.
 func (s *Service) Create(ctx context.Context, actorID uuid.UUID, name, description string) (Group, error) {
-	if err := policyError(s.policy.CanCreateGroup(policy.Actor{UserID: actorID})); err != nil {
+	if err := service.PolicyError(s.policy.CanCreateGroup(policy.Actor{UserID: actorID})); err != nil {
 		return Group{}, err
 	}
 	trimmedName, err := NormalizeName(name)
@@ -102,14 +115,14 @@ func (s *Service) Get(ctx context.Context, userID, groupID uuid.UUID) (GroupDeta
 	if !ok {
 		return GroupDetail{}, service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanViewGroup(userID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanViewGroup(userID, groupID, &membership)); err != nil {
 		return GroupDetail{}, err
 	}
 	group, err := s.store.GetGroup(ctx, groupID)
 	if err != nil {
 		return GroupDetail{}, err
 	}
-	group.Settings = normalizeSettings(group.Settings)
+	group.Settings = NormalizeSettings(group.Settings)
 	group.Role = string(membership.Role)
 
 	detail := GroupDetail{Group: group}
@@ -136,7 +149,7 @@ func (s *Service) Update(ctx context.Context, userID, groupID uuid.UUID, input G
 	if !ok {
 		return Group{}, service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanManageGroup(userID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanManageGroup(userID, groupID, &membership)); err != nil {
 		return Group{}, err
 	}
 	if input.Name == nil && input.Description == nil && input.Settings == nil {
@@ -162,7 +175,7 @@ func (s *Service) Update(ctx context.Context, userID, groupID uuid.UUID, input G
 		}
 		description = *input.Description
 	}
-	settings := normalizeSettings(current.Settings)
+	settings := NormalizeSettings(current.Settings)
 	if input.Settings != nil {
 		settings, err = MergeSettings(settings, *input.Settings)
 		if err != nil {
@@ -192,7 +205,7 @@ func (s *Service) Delete(ctx context.Context, userID, groupID uuid.UUID) error {
 	if !ok {
 		return service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanDeleteGroup(userID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanDeleteGroup(userID, groupID, &membership)); err != nil {
 		return err
 	}
 	return s.store.SoftDeleteGroup(ctx, groupID, s.now().UTC())
@@ -207,7 +220,7 @@ func (s *Service) ListMembers(ctx context.Context, userID, groupID uuid.UUID) ([
 	if !ok {
 		return nil, service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanViewGroup(userID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanViewGroup(userID, groupID, &membership)); err != nil {
 		return nil, err
 	}
 	return s.store.ListMembers(ctx, groupID)
@@ -222,7 +235,7 @@ func (s *Service) ChangeMemberRole(ctx context.Context, userID, groupID, targetI
 	if err != nil {
 		return MemberRole{}, err
 	}
-	if err := policyError(s.policy.CanChangeMemberRole(userID, groupID, actor, target, policy.Role(role))); err != nil {
+	if err := service.PolicyError(s.policy.CanChangeMemberRole(userID, groupID, actor, target, policy.Role(role))); err != nil {
 		return MemberRole{}, err
 	}
 	if err := s.store.UpdateMemberRole(ctx, groupID, targetID, policy.Role(role)); err != nil {
@@ -244,7 +257,7 @@ func (s *Service) RemoveMember(ctx context.Context, userID, groupID, targetID uu
 	} else {
 		decision = s.policy.CanManageMember(userID, groupID, actor, target)
 	}
-	if err := policyError(decision); err != nil {
+	if err := service.PolicyError(decision); err != nil {
 		return err
 	}
 	return s.store.DeleteMembership(ctx, groupID, targetID)
@@ -256,7 +269,7 @@ func (s *Service) TransferOwnership(ctx context.Context, userID, groupID, target
 	if err != nil {
 		return err
 	}
-	if err := policyError(s.policy.CanTransferOwnership(userID, groupID, actor, target)); err != nil {
+	if err := service.PolicyError(s.policy.CanTransferOwnership(userID, groupID, actor, target)); err != nil {
 		return err
 	}
 	return s.store.TransferOwnership(ctx, groupID, userID, targetID)
@@ -272,7 +285,7 @@ func (s *Service) CreateInvite(ctx context.Context, userID, groupID uuid.UUID, r
 	if !ok {
 		return "", service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanManageGroup(userID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanManageGroup(userID, groupID, &membership)); err != nil {
 		return "", err
 	}
 	token, err := newInviteToken()
@@ -291,7 +304,7 @@ func (s *Service) DisableInvite(ctx context.Context, userID, groupID uuid.UUID) 
 	if !ok {
 		return service.ErrNotFound
 	}
-	if err := policyError(s.policy.CanManageGroup(userID, groupID, &membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanManageGroup(userID, groupID, &membership)); err != nil {
 		return err
 	}
 	return s.store.DisableInvites(ctx, groupID)
@@ -311,7 +324,7 @@ func (s *Service) Join(ctx context.Context, userID uuid.UUID, token string) (Gro
 	if err != nil {
 		return Group{}, err
 	}
-	group.Settings = normalizeSettings(group.Settings)
+	group.Settings = NormalizeSettings(group.Settings)
 	return group, nil
 }
 
@@ -340,18 +353,4 @@ func newInviteToken() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
-}
-
-func policyError(decision policy.Decision) error {
-	if decision.Allowed() {
-		return nil
-	}
-	switch decision.Reason() {
-	case policy.DenyUnauthenticated:
-		return service.ErrUnauthenticated
-	case policy.DenyNotFound:
-		return service.ErrNotFound
-	default:
-		return service.ErrForbidden
-	}
 }

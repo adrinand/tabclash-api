@@ -87,7 +87,7 @@ func newOIDCTestServer(t *testing.T, oidc OIDCService) (*Server, *bytes.Buffer) 
 		SessionTTL:             720 * time.Hour,
 		SessionRefreshInterval: time.Hour,
 	}
-	return New(cfg, logger, nil, oidc, nil), &logs
+	return New(cfg, logger, nil, oidc, nil, nil), &logs
 }
 
 func cookieByName(cookies []*http.Cookie, name string) *http.Cookie {

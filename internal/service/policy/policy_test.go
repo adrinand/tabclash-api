@@ -162,27 +162,31 @@ func TestViewGroupAndCreateMatch(t *testing.T) {
 	assertDecision(t, testPolicy.CanCreateGroup(Actor{UserID: userA}), true, 0)
 	assertDecision(t, testPolicy.CanCreateGroup(Actor{}), false, DenyUnauthenticated)
 
-	// Create match: any member by default; restricted to listed participants.
-	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, nil, MatchCreationMembers), true, 0)
-	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, nil, ""), true, 0)
-	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, []uuid.UUID{userA, userB}, MatchCreationParticipantsOnly), true, 0)
-	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, []uuid.UUID{userB}, MatchCreationParticipantsOnly), false, DenyForbidden)
-	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, nil, MatchCreationPolicy("unknown")), false, DenyForbidden)
-	assertDecision(t, testPolicy.CanCreateMatch(userD, groupA, member, nil, MatchCreationMembers), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanCreateMatch(userA, groupB, membershipFor(userA, groupA, RoleOwner), nil, MatchCreationMembers), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanCreateMatch(uuid.Nil, groupA, member, nil, MatchCreationMembers), false, DenyUnauthenticated)
+	// Create match: any member by default; only the owner/admin when the group
+	// restricts creation to admins.
+	admin := membershipFor(userA, groupA, RoleAdmin)
+	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, MatchCreationMembers), true, 0)
+	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, ""), true, 0)
+	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, MatchCreationAdmins), false, DenyForbidden)
+	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, admin, MatchCreationAdmins), true, 0)
+	assertDecision(t, testPolicy.CanCreateMatch(userA, groupA, member, MatchCreationPolicy("unknown")), false, DenyForbidden)
+	assertDecision(t, testPolicy.CanCreateMatch(userD, groupA, member, MatchCreationMembers), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanCreateMatch(userA, groupB, membershipFor(userA, groupA, RoleOwner), MatchCreationMembers), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanCreateMatch(uuid.Nil, groupA, member, MatchCreationMembers), false, DenyUnauthenticated)
+
+	// General match creation: any authenticated user.
+	assertDecision(t, testPolicy.CanCreateGeneralMatch(Actor{UserID: userA}), true, 0)
+	assertDecision(t, testPolicy.CanCreateGeneralMatch(Actor{}), false, DenyUnauthenticated)
 }
 
 func TestMatchAccessShareAndJoin(t *testing.T) {
 	groupID := groupA
-	guestParticipant := Participant{UserID: userC, Side: SideB, IsGuest: true}
 	match := Match{
 		ID:      matchID,
 		GroupID: &groupID,
 		Participants: []Participant{
 			{UserID: userA, Side: SideA},
-			{UserID: userB, Side: SideB},
-			guestParticipant,
+			{UserID: userC, Side: SideB},
 		},
 	}
 	memberOfGroup := membershipFor(userD, groupA, RoleMember)
@@ -190,7 +194,7 @@ func TestMatchAccessShareAndJoin(t *testing.T) {
 
 	// View match and share link: participant or member of the match's group.
 	assertDecision(t, testPolicy.CanViewMatch(userA, match, nil), true, 0)
-	assertDecision(t, testPolicy.CanViewMatch(userC, match, nil), true, 0) // guest participant
+	assertDecision(t, testPolicy.CanViewMatch(userC, match, nil), true, 0)
 	assertDecision(t, testPolicy.CanViewMatch(userD, match, memberOfGroup), true, 0)
 	assertDecision(t, testPolicy.CanShareMatch(userA, match, nil), true, 0)
 	assertDecision(t, testPolicy.CanShareMatch(userC, match, nil), true, 0)
@@ -199,18 +203,23 @@ func TestMatchAccessShareAndJoin(t *testing.T) {
 	assertDecision(t, testPolicy.CanShareMatch(userE, match, nil), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanViewMatch(uuid.Nil, match, memberOfGroup), false, DenyUnauthenticated)
 
-	// Cross-group match has no owning group, so only participants can view/share.
-	crossGroup := match
-	crossGroup.GroupID = nil
-	assertDecision(t, testPolicy.CanViewMatch(userA, crossGroup, nil), true, 0)
-	assertDecision(t, testPolicy.CanViewMatch(userD, crossGroup, memberOfGroup), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanShareMatch(userD, crossGroup, memberOfGroup), false, DenyNotFound)
+	// General match has no owning group, so only participants can view/share.
+	generalMatch := match
+	generalMatch.GroupID = nil
+	assertDecision(t, testPolicy.CanViewMatch(userA, generalMatch, nil), true, 0)
+	assertDecision(t, testPolicy.CanViewMatch(userD, generalMatch, memberOfGroup), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanShareMatch(userD, generalMatch, memberOfGroup), false, DenyNotFound)
 
-	// Any authenticated user can join through a share link.
-	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{UserID: userE}), true, 0)
-	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{}), false, DenyUnauthenticated)
+	// Any authenticated user can join a general match; group matches accept
+	// only current members of the group.
+	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{UserID: userE}, generalMatch, nil), true, 0)
+	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{}, generalMatch, nil), false, DenyUnauthenticated)
+	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{UserID: userD}, match, memberOfGroup), true, 0)
+	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{UserID: userE}, match, nil), false, DenyForbidden)
+	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{UserID: userE}, match, outsiderGroup), false, DenyForbidden)
+	assertDecision(t, testPolicy.CanJoinSharedMatch(Actor{}, match, memberOfGroup), false, DenyUnauthenticated)
 
-	// Submit result: participants only, guests included.
+	// Submit result: participants only.
 	assertDecision(t, testPolicy.CanSubmitResult(userA, match), true, 0)
 	assertDecision(t, testPolicy.CanSubmitResult(userC, match), true, 0)
 	assertDecision(t, testPolicy.CanSubmitResult(userD, match), false, DenyNotFound)
@@ -229,12 +238,12 @@ func TestConfirmAndDisputeResult(t *testing.T) {
 			{UserID: userA, Side: SideA}, // submitter
 			{UserID: userD, Side: SideA}, // doubles teammate
 			{UserID: userB, Side: SideB}, // opponent
-			{UserID: userC, Side: SideB, IsGuest: true},
+			{UserID: userC, Side: SideB},
 		},
 	}
 
-	// Confirm / dispute: any opposing player, including guests, but not the
-	// submitter, a teammate, or a non-participant.
+	// Confirm / dispute: any opposing player, but not the submitter, a
+	// teammate, or a non-participant.
 	assertDecision(t, testPolicy.CanConfirmResult(userB, match), true, 0)
 	assertDecision(t, testPolicy.CanConfirmResult(userC, match), true, 0)
 	assertDecision(t, testPolicy.CanConfirmResult(userA, match), false, DenyForbidden)
@@ -286,8 +295,8 @@ func TestResolveAndEditMatch(t *testing.T) {
 			{UserID: userB, Side: SideB},
 		},
 	}
-	crossGroupMatch := groupMatch
-	crossGroupMatch.GroupID = nil
+	generalMatch := groupMatch
+	generalMatch.GroupID = nil
 
 	admin := membershipFor(userD, groupA, RoleAdmin)
 	owner := membershipFor(userE, groupA, RoleOwner)
@@ -302,22 +311,22 @@ func TestResolveAndEditMatch(t *testing.T) {
 	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: userD, IsPlatformAdmin: true}, groupMatch, nil), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: userD}, groupMatch, otherGroupAdmin), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: userD}, groupMatch, membershipFor(userE, groupA, RoleAdmin)), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: userD}, crossGroupMatch, admin), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: userD}, generalMatch, admin), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{}, groupMatch, admin), false, DenyUnauthenticated)
 
-	// Cross-group match: platform owner only. Non-platform-owner gets 404.
-	assertDecision(t, testPolicy.CanResolveCrossGroupMatch(platformOwner, crossGroupMatch), true, 0)
-	assertDecision(t, testPolicy.CanResolveCrossGroupMatch(Actor{UserID: userA}, crossGroupMatch), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanResolveCrossGroupMatch(Actor{UserID: userD}, crossGroupMatch), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanResolveCrossGroupMatch(platformOwner, groupMatch), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanResolveCrossGroupMatch(Actor{}, crossGroupMatch), false, DenyUnauthenticated)
+	// General match: platform owner only. Non-platform-owner gets 404.
+	assertDecision(t, testPolicy.CanResolveGeneralMatch(platformOwner, generalMatch), true, 0)
+	assertDecision(t, testPolicy.CanResolveGeneralMatch(Actor{UserID: userA}, generalMatch), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanResolveGeneralMatch(Actor{UserID: userD}, generalMatch), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanResolveGeneralMatch(platformOwner, groupMatch), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanResolveGeneralMatch(Actor{}, generalMatch), false, DenyUnauthenticated)
 
 	// Generic dispatch and edit use the same authorities.
 	assertDecision(t, testPolicy.CanResolveMatch(Actor{UserID: userD}, groupMatch, admin), true, 0)
-	assertDecision(t, testPolicy.CanResolveMatch(platformOwner, crossGroupMatch, nil), true, 0)
-	assertDecision(t, testPolicy.CanResolveMatch(Actor{UserID: userA}, crossGroupMatch, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanResolveMatch(platformOwner, generalMatch, nil), true, 0)
+	assertDecision(t, testPolicy.CanResolveMatch(Actor{UserID: userA}, generalMatch, nil), false, DenyNotFound)
 	assertDecision(t, testPolicy.CanEditMatch(Actor{UserID: userD}, groupMatch, admin), true, 0)
-	assertDecision(t, testPolicy.CanEditMatch(platformOwner, crossGroupMatch, nil), true, 0)
+	assertDecision(t, testPolicy.CanEditMatch(platformOwner, generalMatch, nil), true, 0)
 	assertDecision(t, testPolicy.CanEditMatch(Actor{UserID: userA}, groupMatch, member), false, DenyForbidden)
 }
 
@@ -463,7 +472,7 @@ func TestProfileAndGeneralRatingVisibility(t *testing.T) {
 	assertDecision(t, testPolicy.CanSeeGeneralRating(uuid.Nil, userA, true, GeneralBoardEligible, memberships, matches), false, DenyUnauthenticated)
 }
 
-func TestLeaderboardOwnAccountAndGuestRestrictions(t *testing.T) {
+func TestLeaderboardOwnAccountAndParticipantRestrictions(t *testing.T) {
 	// Appear on the general leaderboard: opt-in + placement-qualified + not
 	// hidden/banned.
 	if !testPolicy.CanAppearOnGeneralLeaderboard(true, true, GeneralBoardEligible) {
@@ -492,8 +501,8 @@ func TestLeaderboardOwnAccountAndGuestRestrictions(t *testing.T) {
 	assertDecision(t, testPolicy.CanDeleteOwnAccount(userA, uuid.Nil), false, DenyForbidden)
 	assertDecision(t, testPolicy.CanDeleteOwnAccount(uuid.Nil, userA), false, DenyUnauthenticated)
 
-	// A guest acts on their match and nothing else: no group access, no rights
-	// on other matches, and no authority over groups.
+	// A participant without a membership acts on their match and nothing else:
+	// no group access, no rights on other matches, and no authority over groups.
 	groupID := groupA
 	theirMatch := Match{
 		ID:          matchID,
@@ -502,7 +511,7 @@ func TestLeaderboardOwnAccountAndGuestRestrictions(t *testing.T) {
 		State:       MatchStatePending,
 		Participants: []Participant{
 			{UserID: userA, Side: SideA},
-			{UserID: userC, Side: SideB, IsGuest: true},
+			{UserID: userC, Side: SideB},
 		},
 	}
 	otherMatch := Match{
@@ -513,22 +522,22 @@ func TestLeaderboardOwnAccountAndGuestRestrictions(t *testing.T) {
 			{UserID: userB, Side: SideB},
 		},
 	}
-	guest := userC
+	participant := userC
 	now := time.Now().UTC()
 
-	assertDecision(t, testPolicy.CanViewMatch(guest, theirMatch, nil), true, 0)
-	assertDecision(t, testPolicy.CanShareMatch(guest, theirMatch, nil), true, 0)
-	assertDecision(t, testPolicy.CanSubmitResult(guest, theirMatch), true, 0)
-	assertDecision(t, testPolicy.CanConfirmResult(guest, theirMatch), true, 0)
-	assertDecision(t, testPolicy.CanDisputeResult(guest, theirMatch, now), true, 0)
+	assertDecision(t, testPolicy.CanViewMatch(participant, theirMatch, nil), true, 0)
+	assertDecision(t, testPolicy.CanShareMatch(participant, theirMatch, nil), true, 0)
+	assertDecision(t, testPolicy.CanSubmitResult(participant, theirMatch), true, 0)
+	assertDecision(t, testPolicy.CanConfirmResult(participant, theirMatch), true, 0)
+	assertDecision(t, testPolicy.CanDisputeResult(participant, theirMatch, now), true, 0)
 
-	assertDecision(t, testPolicy.CanViewGroup(guest, groupA, nil), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanCreateMatch(guest, groupA, nil, []uuid.UUID{guest}, MatchCreationMembers), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanManageGroup(guest, groupA, nil), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanDeleteGroup(guest, groupA, nil), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanViewMatch(guest, otherMatch, nil), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanShareMatch(guest, otherMatch, nil), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanSubmitResult(guest, otherMatch), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanConfirmResult(guest, otherMatch), false, DenyNotFound)
-	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: guest}, theirMatch, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanViewGroup(participant, groupA, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanCreateMatch(participant, groupA, nil, MatchCreationMembers), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanManageGroup(participant, groupA, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanDeleteGroup(participant, groupA, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanViewMatch(participant, otherMatch, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanShareMatch(participant, otherMatch, nil), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanSubmitResult(participant, otherMatch), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanConfirmResult(participant, otherMatch), false, DenyNotFound)
+	assertDecision(t, testPolicy.CanResolveGroupMatch(Actor{UserID: participant}, theirMatch, nil), false, DenyNotFound)
 }

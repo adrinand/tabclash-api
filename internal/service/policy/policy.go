@@ -129,18 +129,16 @@ const (
 	GeneralBoardBanned   GeneralBoardStatus = "banned"
 )
 
-// Participant is a player in a match. Guest participants keep the same match
-// permissions as members for that match only.
+// Participant is a player in a match.
 type Participant struct {
-	UserID  uuid.UUID
-	Side    Side
-	IsGuest bool
+	UserID uuid.UUID
+	Side   Side
 }
 
 // Match is the authorization-relevant view of a match.
 type Match struct {
 	ID           uuid.UUID
-	GroupID      *uuid.UUID // nil for a cross-group match with no owning group
+	GroupID      *uuid.UUID // nil for a general match with no owning group
 	SubmittedBy  *uuid.UUID
 	State        MatchState
 	Participants []Participant
@@ -153,8 +151,8 @@ type MatchCreationPolicy string
 const (
 	// MatchCreationMembers allows any group member to create a match.
 	MatchCreationMembers MatchCreationPolicy = "members"
-	// MatchCreationParticipantsOnly restricts creation to listed participants.
-	MatchCreationParticipantsOnly MatchCreationPolicy = "participants_only"
+	// MatchCreationAdmins restricts creation to the group's owner and admins.
+	MatchCreationAdmins MatchCreationPolicy = "admins"
 )
 
 // InvitePolicy controls who can see and share a group's invite link. Managing
@@ -290,25 +288,32 @@ func (p *PolicyService) CanViewGroup(actorID, groupID uuid.UUID, membership *Mem
 	return Allow()
 }
 
-// CanCreateMatch allows a group member to create a match, optionally restricted
-// by the group's match creation policy to listed participants.
-func (p *PolicyService) CanCreateMatch(actorID, groupID uuid.UUID, membership *Membership, participantIDs []uuid.UUID, creationPolicy MatchCreationPolicy) Decision {
+// CanCreateMatch allows a group member to create a match, optionally
+// restricted by the group's match creation policy to the owner and admins.
+func (p *PolicyService) CanCreateMatch(actorID, groupID uuid.UUID, membership *Membership, creationPolicy MatchCreationPolicy) Decision {
 	if decision := p.CanViewGroup(actorID, groupID, membership); !decision.Allowed() {
 		return decision
 	}
 	switch creationPolicy {
 	case "", MatchCreationMembers:
 		return Allow()
-	case MatchCreationParticipantsOnly:
-		for _, id := range participantIDs {
-			if id == actorID {
-				return Allow()
-			}
+	case MatchCreationAdmins:
+		if membership.Role.canManageGroup() {
+			return Allow()
 		}
 		return Deny(DenyForbidden)
 	default:
 		return Deny(DenyForbidden)
 	}
+}
+
+// CanCreateGeneralMatch allows any authenticated user to create a general
+// match with no owning group.
+func (p *PolicyService) CanCreateGeneralMatch(actor Actor) Decision {
+	if !actor.authenticated() {
+		return Deny(DenyUnauthenticated)
+	}
+	return Allow()
 }
 
 // CanViewMatch allows a participant or a member of the match's group to view it.
@@ -330,17 +335,24 @@ func (p *PolicyService) CanShareMatch(actorID uuid.UUID, match Match, membership
 	return p.CanViewMatch(actorID, match, membership)
 }
 
-// CanJoinSharedMatch allows any authenticated user to claim an open slot via a
-// share link. Slot availability is a separate conflict check.
-func (p *PolicyService) CanJoinSharedMatch(actor Actor) Decision {
+// CanJoinSharedMatch allows any authenticated user to claim an open slot on a
+// general match. A group match accepts only current members of its group;
+// non-members are forbidden. Slot availability and state are separate checks.
+func (p *PolicyService) CanJoinSharedMatch(actor Actor, match Match, membership *Membership) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
 	}
-	return Allow()
+	if match.GroupID == nil {
+		return Allow()
+	}
+	if membership != nil && membership.belongsTo(actor.UserID, *match.GroupID) {
+		return Allow()
+	}
+	return Deny(DenyForbidden)
 }
 
-// CanSubmitResult allows any participant, including guests, to submit a result.
-// The verification state machine (#24) enforces that the match is open.
+// CanSubmitResult allows any participant to submit a result. The verification
+// state machine (#24) enforces that the match is open and the roster is full.
 func (p *PolicyService) CanSubmitResult(actorID uuid.UUID, match Match) Decision {
 	if actorID == uuid.Nil {
 		return Deny(DenyUnauthenticated)
@@ -406,9 +418,9 @@ func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membershi
 	return Allow()
 }
 
-// CanResolveCrossGroupMatch allows a platform owner to resolve a cross-group
-// match. Non-platform-owners get 404, like other platform-only actions.
-func (p *PolicyService) CanResolveCrossGroupMatch(actor Actor, match Match) Decision {
+// CanResolveGeneralMatch allows a platform owner to resolve a general match.
+// Non-platform-owners get 404, like other platform-only actions.
+func (p *PolicyService) CanResolveGeneralMatch(actor Actor, match Match) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
 	}
@@ -422,16 +434,16 @@ func (p *PolicyService) CanResolveCrossGroupMatch(actor Actor, match Match) Deci
 }
 
 // CanResolveMatch allows a group admin/owner to resolve a group match, or a
-// platform owner to resolve a cross-group match.
+// platform owner to resolve a general match.
 func (p *PolicyService) CanResolveMatch(actor Actor, match Match, membership *Membership) Decision {
 	if match.GroupID != nil {
 		return p.CanResolveGroupMatch(actor, match, membership)
 	}
-	return p.CanResolveCrossGroupMatch(actor, match)
+	return p.CanResolveGeneralMatch(actor, match)
 }
 
 // CanEditMatch allows an admin/owner (group match) or platform owner
-// (cross-group match) to edit scores and state. Participants never change.
+// (general match) to edit scores and state. Participants never change.
 func (p *PolicyService) CanEditMatch(actor Actor, match Match, membership *Membership) Decision {
 	return p.CanResolveMatch(actor, match, membership)
 }

@@ -23,12 +23,12 @@ var (
 
 // DefaultSettings returns the settings a newly created group starts with.
 func DefaultSettings() GroupSettings {
-	return normalizeSettings(GroupSettings{})
+	return NormalizeSettings(GroupSettings{})
 }
 
-// normalizeSettings fills defaults and canonicalizes a settings document. It
+// NormalizeSettings fills defaults and canonicalizes a settings document. It
 // is safe on partial or legacy documents because every read passes through it.
-func normalizeSettings(settings GroupSettings) GroupSettings {
+func NormalizeSettings(settings GroupSettings) GroupSettings {
 	sports := make(map[string]SportSettings, len(sportOrder))
 	if len(settings.Sports) == 0 {
 		for _, sport := range sportOrder {
@@ -56,7 +56,7 @@ func normalizeSettings(settings GroupSettings) GroupSettings {
 	}
 
 	matchCreation := settings.MatchCreation
-	if matchCreation != MatchCreationMembers && matchCreation != MatchCreationParticipantsOnly {
+	if matchCreation != MatchCreationMembers && matchCreation != MatchCreationAdmins {
 		matchCreation = MatchCreationMembers
 	}
 	invitePolicy := settings.InvitePolicy
@@ -75,7 +75,7 @@ func normalizeSettings(settings GroupSettings) GroupSettings {
 // result. Unknown sports, non-odd or out-of-range best-of values, disabling
 // every sport, and unknown policy values are rejected.
 func MergeSettings(base GroupSettings, patch GroupSettingsPatch) (GroupSettings, error) {
-	merged := normalizeSettings(base)
+	merged := NormalizeSettings(base)
 
 	for sport, sportPatch := range patch.Sports {
 		current, ok := merged.Sports[sport]
@@ -107,7 +107,7 @@ func MergeSettings(base GroupSettings, patch GroupSettingsPatch) (GroupSettings,
 
 	if patch.MatchCreation != nil {
 		switch *patch.MatchCreation {
-		case MatchCreationMembers, MatchCreationParticipantsOnly:
+		case MatchCreationMembers, MatchCreationAdmins:
 			merged.MatchCreation = *patch.MatchCreation
 		default:
 			return GroupSettings{}, fmt.Errorf("%w: unknown match creation policy %q", service.ErrValidation, *patch.MatchCreation)
@@ -123,21 +123,48 @@ func MergeSettings(base GroupSettings, patch GroupSettingsPatch) (GroupSettings,
 		}
 	}
 
-	return normalizeSettings(merged), nil
+	return NormalizeSettings(merged), nil
 }
 
-func validateBestOf(sport string, value BestOf) error {
+// ValidateBestOfValue validates a concrete best_of odd number within the
+// sport's allowed range.
+func ValidateBestOfValue(sport string, value int) error {
 	allowed, ok := bestOfAllowedRanges[sport]
 	if !ok {
 		return fmt.Errorf("%w: unknown sport %q", service.ErrValidation, sport)
 	}
-	if !value.Fixed {
-		return nil
-	}
-	if value.Value < allowed.min || value.Value > allowed.max || value.Value%2 == 0 {
-		return fmt.Errorf("%w: best_of for %s must be \"any\" or odd between %d and %d", service.ErrValidation, sport, allowed.min, allowed.max)
+	if value < allowed.min || value > allowed.max || value%2 == 0 {
+		return fmt.Errorf("%w: best_of for %s must be an odd number between %d and %d", service.ErrValidation, sport, allowed.min, allowed.max)
 	}
 	return nil
+}
+
+func validateBestOf(sport string, value BestOf) error {
+	if !value.Fixed {
+		if _, ok := bestOfAllowedRanges[sport]; !ok {
+			return fmt.Errorf("%w: unknown sport %q", service.ErrValidation, sport)
+		}
+		return nil
+	}
+	return ValidateBestOfValue(sport, value.Value)
+}
+
+// Rules exposes group settings normalization and best-of validation to other
+// services without coupling them to the group service's persistence.
+type Rules struct{}
+
+// NewRules constructs the stateless settings rules helper.
+func NewRules() Rules { return Rules{} }
+
+// NormalizeSettings fills defaults and canonicalizes a settings document.
+func (Rules) NormalizeSettings(settings GroupSettings) GroupSettings {
+	return NormalizeSettings(settings)
+}
+
+// ValidateBestOf validates a concrete best_of odd number within the sport's
+// allowed range.
+func (Rules) ValidateBestOf(sport string, value int) error {
+	return ValidateBestOfValue(sport, value)
 }
 
 // NormalizeName trims a group name and validates its length.

@@ -15,6 +15,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/server"
 	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
 	groupsservice "github.com/adrinand/tabclash-api/internal/service/groups"
+	matchesservice "github.com/adrinand/tabclash-api/internal/service/matches"
 	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 	"github.com/adrinand/tabclash-api/internal/store"
@@ -48,7 +49,7 @@ func run() int {
 	}
 	defer pool.Close()
 
-	providers := map[string]*authservice.OIDCProvider{}
+	providers := map[string]authservice.OIDCProviderClient{}
 	if cfg.GoogleOIDC.Enabled() {
 		provider, err := authservice.NewOIDCProvider(startupCtx, authservice.GoogleOIDCProviderConfig(
 			cfg.GoogleOIDC.IssuerURL,
@@ -82,12 +83,20 @@ func run() int {
 	accountsStore := store.NewAccountsStore(pool)
 	ratingsStore := store.NewRatingsStore(pool)
 	groupsStore := store.NewGroupsStore(pool)
+	matchesStore := store.NewMatchesStore(pool)
 	placementService := placement.NewService(ratingsStore)
 	policyService := policy.NewPolicyService()
-	authService := authservice.NewService(accountsStore, placementService, cfg.SessionTTL, cfg.SessionRefreshInterval, policyService)
+	authService := authservice.NewService(accountsStore, placementService, policyService, cfg.SessionTTL, cfg.SessionRefreshInterval)
 	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
 	groupsService := groupsservice.NewService(groupsStore, policyService)
-	srv := server.New(cfg, logger, authService, oidcService, groupsService)
+	matchesService := matchesservice.NewService(
+		matchesStore,
+		policyService,
+		groupsservice.NewRules(),
+		matchesservice.NewMemoryUpdateBroker(),
+		cfg.PublicAppURL,
+	)
+	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),
@@ -113,6 +122,7 @@ func run() int {
 		logger.Info("shutdown signal received")
 	}
 
+	matchesService.Shutdown()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {

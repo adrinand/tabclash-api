@@ -1,7 +1,12 @@
-// Package service defines shared service-layer errors.
+// Package service defines shared service-layer errors and the mapping from
+// policy decisions to those errors.
 package service
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/adrinand/tabclash-api/internal/service/policy"
+)
 
 var (
 	// ErrUnauthenticated means no valid authenticated actor is present.
@@ -17,3 +22,19 @@ var (
 	// ErrUnavailable means a dependency or feature is unavailable.
 	ErrUnavailable = errors.New("service unavailable")
 )
+
+// PolicyError maps a policy denial to the shared service error that transport
+// handlers translate into HTTP status codes.
+func PolicyError(decision policy.Decision) error {
+	if decision.Allowed() {
+		return nil
+	}
+	switch decision.Reason() {
+	case policy.DenyUnauthenticated:
+		return ErrUnauthenticated
+	case policy.DenyNotFound:
+		return ErrNotFound
+	default:
+		return ErrForbidden
+	}
+}

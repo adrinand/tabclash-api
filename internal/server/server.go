@@ -17,6 +17,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service/auth"
 	"github.com/adrinand/tabclash-api/internal/service/groups"
+	"github.com/adrinand/tabclash-api/internal/service/matches"
 )
 
 // AuthService is the session/account behavior consumed by HTTP handlers.
@@ -54,13 +55,30 @@ type GroupService interface {
 	Join(ctx context.Context, userID uuid.UUID, token string) (groups.Group, error)
 }
 
+// MatchService is the match, share-link, join, and result behavior consumed by
+// HTTP handlers.
+type MatchService interface {
+	CreateGroupMatch(ctx context.Context, actorID, groupID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
+	CreateGeneralMatch(ctx context.Context, actorID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
+	ListGroupMatches(ctx context.Context, actorID, groupID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
+	ListMyMatches(ctx context.Context, actorID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
+	Get(ctx context.Context, actorID, matchID uuid.UUID) (matches.MatchDetail, error)
+	Share(ctx context.Context, actorID, matchID uuid.UUID, regenerate bool) (matches.ShareResponse, error)
+	Preview(ctx context.Context, token string) (matches.Preview, error)
+	Join(ctx context.Context, actorID uuid.UUID, token, side string) (matches.MatchDetail, error)
+	SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResultInput) (matches.ResultResponse, error)
+	SubscribeMatch(ctx context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error)
+	SubscribeShare(ctx context.Context, token string) (<-chan matches.Update, func(), error)
+}
+
 // Server wires the HTTP router, middleware chain, and metrics registry.
 type Server struct {
-	cfg    config.Config
-	logger *slog.Logger
-	auth   AuthService
-	oidc   OIDCService
-	groups GroupService
+	cfg     config.Config
+	logger  *slog.Logger
+	auth    AuthService
+	oidc    OIDCService
+	groups  GroupService
+	matches MatchService
 
 	router *mux.Router
 
@@ -73,8 +91,8 @@ type Server struct {
 
 // New constructs a Server with the health endpoint, account/OIDC routes,
 // metrics endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService) *Server {
-	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups}
+func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService) *Server {
+	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups, matches: matches}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(
@@ -92,44 +110,59 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	}, []string{"method", "route", "status"})
 
 	s.router = mux.NewRouter()
-	s.router.NotFoundHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.router.NotFoundHandler = s.timeoutMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "Resource not found")
-	})
-	s.router.MethodNotAllowedHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	}))
+	s.router.MethodNotAllowedHandler = s.timeoutMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, http.StatusMethodNotAllowed, httpx.CodeMethodNotAllowed, "Method not allowed")
-	})
-	s.router.HandleFunc("/api/health", s.handleHealth).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/auth/{provider}/start", s.handleOIDCStart).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/auth/{provider}/callback", s.handleOIDCCallback).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/auth/merge/confirm", s.handleMergeConfirm).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/auth/merge/decline", s.handleMergeDecline).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/auth/logout", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogout))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/auth/logout-all", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogoutAll))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(s.handleMe)).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/me", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteMe))).Methods(http.MethodDelete)
-	s.router.HandleFunc("/api/me/leaderboard-optin", s.requireAuthMiddleware(s.handleLeaderboardOptIn)).Methods(http.MethodPut)
-	s.router.HandleFunc("/api/groups", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroup))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/groups", s.requireAuthMiddleware(s.handleListGroups)).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/groups/{id}", s.requireAuthMiddleware(s.handleGetGroup)).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/groups/{id}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateGroup))).Methods(http.MethodPatch)
-	s.router.HandleFunc("/api/groups/{id}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteGroup))).Methods(http.MethodDelete)
-	s.router.HandleFunc("/api/groups/{id}/invites", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateInvite))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/groups/{id}/invites", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteInvite))).Methods(http.MethodDelete)
-	s.router.HandleFunc("/api/invites/{token}/join", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleJoinGroup))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/groups/{id}/members", s.requireAuthMiddleware(s.handleListMembers)).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/groups/{id}/members/{uid}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateMember))).Methods(http.MethodPatch)
-	s.router.HandleFunc("/api/groups/{id}/members/{uid}", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleRemoveMember))).Methods(http.MethodDelete)
-	s.router.HandleFunc("/api/groups/{id}/transfer", s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleTransferOwnership))).Methods(http.MethodPost)
-	s.router.Handle("/metrics", promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{})).Methods(http.MethodGet)
+	}))
+	s.router.HandleFunc("/api/health", s.timed(s.handleHealth)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/{provider}/start", s.timed(s.handleOIDCStart)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/{provider}/callback", s.timed(s.handleOIDCCallback)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/auth/merge/confirm", s.timed(s.handleMergeConfirm)).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/auth/merge/decline", s.timed(s.handleMergeDecline)).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/auth/logout", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogout)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/auth/logout-all", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleLogoutAll)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/me", s.timed(s.requireAuthMiddleware(s.handleMe))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteMe)))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/me/leaderboard-optin", s.timed(s.requireAuthMiddleware(s.handleLeaderboardOptIn))).Methods(http.MethodPut)
+	s.router.HandleFunc("/api/groups", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroup)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups", s.timed(s.requireAuthMiddleware(s.handleListGroups))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}", s.timed(s.requireAuthMiddleware(s.handleGetGroup))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateGroup)))).Methods(http.MethodPatch)
+	s.router.HandleFunc("/api/groups/{id}", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteGroup)))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/groups/{id}/invites", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateInvite)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups/{id}/invites", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteInvite)))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/invites/{token}/join", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleJoinGroup)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups/{id}/members", s.timed(s.requireAuthMiddleware(s.handleListMembers))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}/members/{uid}", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateMember)))).Methods(http.MethodPatch)
+	s.router.HandleFunc("/api/groups/{id}/members/{uid}", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleRemoveMember)))).Methods(http.MethodDelete)
+	s.router.HandleFunc("/api/groups/{id}/transfer", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleTransferOwnership)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups/{id}/matches", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroupMatch)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/groups/{id}/matches", s.timed(s.requireAuthMiddleware(s.handleListGroupMatches))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/matches", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGeneralMatch)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/me/matches", s.timed(s.requireAuthMiddleware(s.handleListMyMatches))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/matches/{id}", s.timed(s.requireAuthMiddleware(s.handleGetMatch))).Methods(http.MethodGet)
+	s.router.HandleFunc(matchStreamRoute, s.requireAuthMiddleware(s.handleMatchStream)).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/matches/{id}/share", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleShareMatch)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/matches/share/{token}", s.timed(s.handlePreviewMatch)).Methods(http.MethodGet)
+	s.router.HandleFunc(shareStreamRoute, s.handleShareStream).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/matches/share/{token}/join", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleJoinMatch)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/matches/{id}/result", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleSubmitResult)))).Methods(http.MethodPost)
+	s.router.Handle("/metrics", s.timeoutMiddleware(promhttp.HandlerFor(s.registry, promhttp.HandlerOpts{}))).Methods(http.MethodGet)
 
 	var h http.Handler = s.router
-	h = s.timeoutMiddleware(h)
 	h = s.recoverMiddleware(h)
 	h = s.observeMiddleware(h)
 	h = s.requestIDMiddleware(h)
 	s.handler = h
 
 	return s
+}
+
+// timed applies the per-request timeout middleware to one endpoint.
+func (s *Server) timed(handler http.HandlerFunc) http.HandlerFunc {
+	return s.timeoutMiddleware(handler).ServeHTTP
 }
 
 // Handler returns the fully wrapped HTTP handler.

@@ -14,8 +14,8 @@ const (
 	SportFoosball    = "foosball"
 	SportTableTennis = "table_tennis"
 
-	MatchCreationMembers          = "members"
-	MatchCreationParticipantsOnly = "participants_only"
+	MatchCreationMembers = "members"
+	MatchCreationAdmins  = "admins"
 
 	InvitePolicyAdmins  = "admins"
 	InvitePolicyMembers = "members"
