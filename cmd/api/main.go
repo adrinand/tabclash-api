@@ -116,8 +116,6 @@ func run() int {
 		logger.Info("shutdown signal received")
 	}
 
-	// Close long-lived match streams so graceful shutdown does not wait on
-	// active SSE connections until the shutdown timeout.
 	matchesService.Shutdown()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()

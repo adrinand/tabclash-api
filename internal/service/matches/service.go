@@ -469,11 +469,7 @@ func (s *Service) SubscribeShare(ctx context.Context, token string) (<-chan Upda
 	return s.subscribeOpenMatch(ctx, match, token, uuid.Nil)
 }
 
-// subscribeOpenMatch registers and revalidates a stream for an open match. The
-// post-subscribe recheck is required because the terminal score_submitted
-// event (or a share-token rotation) can commit between the initial read and
-// broker registration; the event would be published before this subscriber
-// existed and could not close it.
+// subscribeOpenMatch registers and revalidates a stream for an open match.
 func (s *Service) subscribeOpenMatch(ctx context.Context, match Match, shareToken string, userID uuid.UUID) (<-chan Update, func(), error) {
 	if match.State != StateOpen {
 		return nil, nil, service.ErrConflict
@@ -509,8 +505,6 @@ func (s *Service) subscribeOpenMatch(ctx context.Context, match Match, shareToke
 	return updates, unsubscribe, nil
 }
 
-// Shutdown closes every open live stream so server shutdown does not wait on
-// long-lived requests.
 func (s *Service) Shutdown() {
 	s.broker.closeAll()
 }

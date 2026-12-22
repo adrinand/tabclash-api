@@ -15,8 +15,7 @@ const (
 )
 
 // matchUpdateBroker fans out lightweight match updates to authenticated match
-// subscribers and public share-token subscribers. It lives in-process for the
-// single API replica; a multi-replica deployment swaps it for a shared bus.
+// subscribers and public share-token subscribers.
 type matchUpdateBroker struct {
 	mu      sync.Mutex
 	closed  bool

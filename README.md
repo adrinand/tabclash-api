@@ -1,6 +1,6 @@
 # tabclash-api
 
-Go API for Tabclash. The HTTP contract and product docs live in the project vault (`Architecture/API Contract.md`); this repo implements the service, schema migrations, and local tooling.
+Go API for the Tabclash application.
 
 ## Architecture
 
