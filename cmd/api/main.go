@@ -17,6 +17,7 @@ import (
 	groupsservice "github.com/adrinand/tabclash-api/internal/service/groups"
 	matchesservice "github.com/adrinand/tabclash-api/internal/service/matches"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
+	ratingsservice "github.com/adrinand/tabclash-api/internal/service/ratings"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -80,12 +81,14 @@ func run() int {
 	cancelStartup()
 
 	accountsStore := store.NewAccountsStore(pool)
+	ratingsStore := store.NewRatingsStore(pool)
 	groupsStore := store.NewGroupsStore(pool)
 	matchesStore := store.NewMatchesStore(pool)
 	policyService := policy.NewPolicyService()
 	authService := authservice.NewService(accountsStore, policyService, cfg.SessionTTL, cfg.SessionRefreshInterval)
 	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
 	groupsService := groupsservice.NewService(groupsStore, policyService)
+	ratingsService := ratingsservice.NewService(ratingsStore)
 	matchesService := matchesservice.NewService(
 		matchesStore,
 		policyService,
@@ -94,7 +97,9 @@ func run() int {
 		cfg.PublicAppURL,
 		matchesservice.WithTimings(cfg.MatchReminderAfter, cfg.MatchExpiryAfter, cfg.ResultAutoValidateAfter),
 	)
-	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService)
+	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService,
+		server.WithRatings(ratingsService),
+	)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),

@@ -18,6 +18,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/service/auth"
 	"github.com/adrinand/tabclash-api/internal/service/groups"
 	"github.com/adrinand/tabclash-api/internal/service/matches"
+	"github.com/adrinand/tabclash-api/internal/service/ratings"
 )
 
 // AuthService is the session/account behavior consumed by HTTP handlers.
@@ -74,6 +75,11 @@ type MatchService interface {
 	SubscribeShare(ctx context.Context, token string) (<-chan matches.Update, func(), error)
 }
 
+// RatingsService is the group leaderboard behavior consumed by HTTP handlers.
+type RatingsService interface {
+	Leaderboard(ctx context.Context, actorID, groupID uuid.UUID, sport, format string) (ratings.Leaderboard, error)
+}
+
 // Server wires the HTTP router, middleware chain, and metrics registry.
 type Server struct {
 	cfg     config.Config
@@ -82,6 +88,7 @@ type Server struct {
 	oidc    OIDCService
 	groups  GroupService
 	matches MatchService
+	ratings RatingsService
 
 	router *mux.Router
 
@@ -92,10 +99,23 @@ type Server struct {
 	handler http.Handler
 }
 
+// Option configures optional server services.
+type Option func(*Server)
+
+// WithRatings attaches the group leaderboard service.
+func WithRatings(service RatingsService) Option {
+	return func(s *Server) { s.ratings = service }
+}
+
 // New constructs a Server with the health endpoint, account/OIDC routes,
 // metrics endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService) *Server {
+func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService, opts ...Option) *Server {
 	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups, matches: matches}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(
@@ -143,6 +163,7 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/groups/{id}/transfer", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleTransferOwnership)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/groups/{id}/matches", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroupMatch)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/groups/{id}/matches", s.timed(s.requireAuthMiddleware(s.handleListGroupMatches))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}/leaderboards", s.timed(s.requireAuthMiddleware(s.handleGetLeaderboard))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/me/matches", s.timed(s.requireAuthMiddleware(s.handleListMyMatches))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/matches/{id}", s.timed(s.requireAuthMiddleware(s.handleGetMatch))).Methods(http.MethodGet)
 	s.router.HandleFunc(matchStreamRoute, s.requireAuthMiddleware(s.handleMatchStream)).Methods(http.MethodGet)

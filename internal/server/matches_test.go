@@ -173,6 +173,7 @@ func TestMatchRoutesRequireAuth(t *testing.T) {
 	}{
 		{name: "create group match", method: http.MethodPost, path: "/api/groups/" + groupID + "/matches"},
 		{name: "list group matches", method: http.MethodGet, path: "/api/groups/" + groupID + "/matches"},
+		{name: "group leaderboards", method: http.MethodGet, path: "/api/groups/" + groupID + "/leaderboards"},
 		{name: "list my matches", method: http.MethodGet, path: "/api/me/matches"},
 		{name: "get match", method: http.MethodGet, path: "/api/matches/" + matchID},
 		{name: "stream match", method: http.MethodGet, path: "/api/matches/" + matchID + "/stream"},
