@@ -23,10 +23,6 @@ type Service struct {
 	now          func() time.Time
 }
 
-var (
-	_ PolicyService = (*policy.PolicyService)(nil)
-)
-
 // NewService constructs a Service with its dependencies and the share-link base
 // URL.
 func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string) *Service {

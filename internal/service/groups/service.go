@@ -57,8 +57,6 @@ type Service struct {
 	now    func() time.Time
 }
 
-var _ PolicyService = (*policy.PolicyService)(nil)
-
 // NewService constructs a Service.
 func NewService(store Store, policyService PolicyService) *Service {
 	return &Service{store: store, policy: policyService, now: time.Now}

@@ -47,12 +47,6 @@ type SessionService interface {
 	PrepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error)
 }
 
-var (
-	_ PlacementService = (*placement.Service)(nil)
-	_ PolicyService    = (*policy.PolicyService)(nil)
-	_ SessionService   = (*Service)(nil)
-)
-
 // Service manages sessions and account operations.
 type Service struct {
 	accounts        AccountsStore

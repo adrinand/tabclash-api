@@ -54,8 +54,6 @@ func newMatchUpdateBroker() *matchUpdateBroker {
 // NewMemoryUpdateBroker constructs the in-process update broker.
 func NewMemoryUpdateBroker() UpdateBroker { return newMatchUpdateBroker() }
 
-var _ UpdateBroker = (*matchUpdateBroker)(nil)
-
 func (b *matchUpdateBroker) SubscribeMatch(matchID, userID uuid.UUID) (<-chan Update, func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

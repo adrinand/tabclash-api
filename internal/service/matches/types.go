@@ -257,5 +257,3 @@ type GroupRules interface {
 	NormalizeSettings(settings groups.GroupSettings) groups.GroupSettings
 	ValidateBestOf(sport string, value int) error
 }
-
-var _ GroupRules = groups.Rules{}

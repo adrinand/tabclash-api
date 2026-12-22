@@ -130,8 +130,6 @@ func NewOIDCProvider(ctx context.Context, cfg OIDCProviderConfig) (*OIDCProvider
 	}, nil
 }
 
-var _ OIDCProviderClient = (*OIDCProvider)(nil)
-
 // Name returns the provider name.
 func (p *OIDCProvider) Name() string { return p.name }
 
@@ -236,8 +234,6 @@ type MemoryOIDCStateStore struct {
 	maxEntries int
 	now        func() time.Time
 }
-
-var _ OIDCStateStore = (*MemoryOIDCStateStore)(nil)
 
 // NewMemoryOIDCStateStore constructs an empty bounded state store.
 func NewMemoryOIDCStateStore() *MemoryOIDCStateStore {
