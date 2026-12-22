@@ -1,6 +1,6 @@
-// Package jobs provides the in-process poller that executes persisted
+// Package scheduling provides the in-process poller that executes persisted
 // Postgres jobs.
-package jobs
+package scheduling
 
 import (
 	"context"
@@ -28,9 +28,9 @@ type Store interface {
 	FailJob(ctx context.Context, jobID uuid.UUID, now time.Time, retryAt *time.Time, message string) error
 }
 
-// Recomputer runs a rating chain replay.
-type Recomputer interface {
-	Recompute(ctx context.Context, groupID uuid.UUID, sport, format string) error
+// RatingApplier applies agreed match results to group rating snapshots.
+type RatingApplier interface {
+	Apply(ctx context.Context, matchID uuid.UUID) error
 }
 
 // Engagement handles engagement reward jobs.

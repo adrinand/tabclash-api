@@ -1,4 +1,4 @@
-package jobs
+package scheduling
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 // Runner polls, claims and executes persisted jobs.
 type Runner struct {
 	store      Store
-	recomputer Recomputer
+	ratings    RatingApplier
 	engagement Engagement
 	lifecycle  MatchLifecycle
 	cfg        Config
@@ -23,7 +23,7 @@ type Runner struct {
 }
 
 // NewRunner constructs a Runner.
-func NewRunner(store Store, recomputer Recomputer, engagement Engagement, lifecycle MatchLifecycle, cfg Config, logger *slog.Logger) *Runner {
+func NewRunner(store Store, ratings RatingApplier, engagement Engagement, lifecycle MatchLifecycle, cfg Config, logger *slog.Logger) *Runner {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 5 * time.Second
 	}
@@ -44,7 +44,7 @@ func NewRunner(store Store, recomputer Recomputer, engagement Engagement, lifecy
 	}
 	return &Runner{
 		store:      store,
-		recomputer: recomputer,
+		ratings:    ratings,
 		engagement: engagement,
 		lifecycle:  lifecycle,
 		cfg:        cfg,
@@ -162,23 +162,14 @@ func (r *Runner) handle(ctx context.Context, job Job) error {
 			return errors.New("match lifecycle not configured")
 		}
 		return r.lifecycle.AutoValidateMatch(ctx, matchID, now)
-	case "rating_recompute":
-		if r.recomputer == nil {
-			return errors.New("rating recomputer not configured")
-		}
-		var ratingPayload struct {
-			GroupID string `json:"group_id"`
-			Sport   string `json:"sport"`
-			Format  string `json:"format"`
-		}
-		if err := json.Unmarshal(job.Payload, &ratingPayload); err != nil {
-			return fmt.Errorf("decode rating payload: %w", err)
-		}
-		groupID, err := parseUUID(ratingPayload.GroupID)
+	case "rating_apply":
 		if err != nil {
 			return err
 		}
-		return r.recomputer.Recompute(ctx, groupID, ratingPayload.Sport, ratingPayload.Format)
+		if r.ratings == nil {
+			return errors.New("rating applier not configured")
+		}
+		return r.ratings.Apply(ctx, matchID)
 	case "engagement_match_valid":
 		if err != nil {
 			return err

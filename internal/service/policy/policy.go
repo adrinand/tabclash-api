@@ -107,11 +107,12 @@ func (s Side) valid() bool { return s == SideA || s == SideB }
 type MatchState string
 
 const (
-	MatchStateOpen    MatchState = "open"
-	MatchStateExpired MatchState = "expired"
-	MatchStatePending MatchState = "pending"
-	MatchStateValid   MatchState = "valid"
-	MatchStateVoided  MatchState = "voided"
+	MatchStateOpen     MatchState = "open"
+	MatchStateExpired  MatchState = "expired"
+	MatchStatePending  MatchState = "pending"
+	MatchStateDisputed MatchState = "disputed"
+	MatchStateValid    MatchState = "valid"
+	MatchStateVoided   MatchState = "voided"
 )
 
 // Participant is a player in a match.
@@ -350,22 +351,14 @@ func (p *PolicyService) CanConfirmResult(actorID uuid.UUID, match Match) Decisio
 	return Allow()
 }
 
-// CanDisputeResult allows an opposing player to open a dispute flag on a
-// pending or valid result. A dispute never changes the match state or ratings.
+// CanDisputeResult allows an opposing player to dispute a result. The match
+// service enforces that only pending, unagreed results can enter a dispute.
 func (p *PolicyService) CanDisputeResult(actorID uuid.UUID, match Match) Decision {
-	if decision := p.CanConfirmResult(actorID, match); !decision.Allowed() {
-		return decision
-	}
-	switch match.State {
-	case MatchStatePending, MatchStateValid:
-		return Allow()
-	default:
-		return Deny(DenyForbidden)
-	}
+	return p.CanConfirmResult(actorID, match)
 }
 
 // CanResolveGroupMatch allows an admin or owner of the match's owning group to
-// resolve, void, reinstate, or edit the group match.
+// resolve or edit an unsettled group match.
 func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membership *Membership) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)

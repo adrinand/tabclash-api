@@ -4,16 +4,14 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
-	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
 )
 
-// Service replays group rating chains and serves group leaderboards.
+// Service applies agreed match results to group rating snapshots and serves
+// group leaderboards.
 type Service struct {
 	store Store
 }
@@ -23,35 +21,34 @@ func NewService(store Store) *Service {
 	return &Service{store: store}
 }
 
-// Recompute replays the full group chain for one sport and format and replaces
-// its derived snapshots and deltas. Replay is deterministic and idempotent.
-func (s *Service) Recompute(ctx context.Context, groupID uuid.UUID, sport, format string) error {
-	if groupID == uuid.Nil || !ValidSport(sport) || !ValidFormat(format) {
-		return fmt.Errorf("%w: invalid rating chain", service.ErrValidation)
+// Apply applies the match and any other unapplied agreed matches in its group
+// chain to the persisted snapshots. Application is idempotent through the
+// store's match applied marker.
+func (s *Service) Apply(ctx context.Context, matchID uuid.UUID) error {
+	if matchID == uuid.Nil {
+		return fmt.Errorf("%w: match id is required", service.ErrValidation)
 	}
-	matches, err := s.store.LoadGroupRatedMatches(ctx, groupID, sport, format)
-	if err != nil {
-		return err
-	}
-	seeds, err := s.store.LoadGroupSeeds(ctx, groupID, sport, format)
-	if err != nil {
-		return err
-	}
+	return s.store.ApplyPendingRatings(ctx, matchID, applyBatch)
+}
 
-	current := make(map[uuid.UUID]float64)
-	played := make(map[uuid.UUID]int)
-	order := make([]uuid.UUID, 0)
-	ensureUser := func(userID uuid.UUID) {
-		if _, ok := current[userID]; ok {
-			return
+func applyBatch(matches []RatedMatch, current map[uuid.UUID]Snapshot, seeds map[uuid.UUID]int) ([]Snapshot, []Change, error) {
+	state := make(map[uuid.UUID]Snapshot, len(current)+4)
+	for userID, snapshot := range current {
+		state[userID] = snapshot
+	}
+	touched := make(map[uuid.UUID]struct{}, len(current)+4)
+	ensureUser := func(userID uuid.UUID) Snapshot {
+		snapshot, ok := state[userID]
+		if ok {
+			return snapshot
 		}
+		rating := int(DefaultRating)
 		if seed, ok := seeds[userID]; ok {
-			current[userID] = float64(seed)
-		} else {
-			current[userID] = DefaultRating
+			rating = seed
 		}
-		played[userID] = 0
-		order = append(order, userID)
+		snapshot = Snapshot{UserID: userID, Rating: rating}
+		state[userID] = snapshot
+		return snapshot
 	}
 
 	changes := make([]Change, 0)
@@ -82,17 +79,22 @@ func (s *Service) Recompute(ctx context.Context, groupID uuid.UUID, sport, forma
 		sideRating := map[string]float64{}
 		sideCount := map[string]int{}
 		for _, participant := range match.Participants {
-			sideRating[participant.Side] += current[participant.UserID]
+			sideRating[participant.Side] += float64(state[participant.UserID].Rating)
 			sideCount[participant.Side]++
 		}
 		avgA := sideRating["A"] / float64(sideCount["A"])
 		avgB := sideRating["B"] / float64(sideCount["B"])
 
-		before := make(map[uuid.UUID]int, len(match.Participants))
-		after := make(map[uuid.UUID]int, len(match.Participants))
+		type participantUpdate struct {
+			userID uuid.UUID
+			side   string
+			before int
+			after  int
+		}
+		updates := make([]participantUpdate, 0, len(match.Participants))
 		for _, participant := range match.Participants {
-			oldRating := current[participant.UserID]
-			before[participant.UserID] = int(math.Round(oldRating))
+			snapshot := state[participant.UserID]
+			oldRating := float64(snapshot.Rating)
 			myAvg, oppAvg := avgA, avgB
 			if participant.Side == "B" {
 				myAvg, oppAvg = avgB, avgA
@@ -103,51 +105,60 @@ func (s *Service) Recompute(ctx context.Context, groupID uuid.UUID, sport, forma
 				score = 1.0
 			}
 			k := KEstablished
-			if played[participant.UserID] < ProvisionalMatches {
+			if snapshot.MatchesPlayed < ProvisionalMatches {
 				k = KProvisional
 			}
-			after[participant.UserID] = int(math.Round(oldRating + k*(score-expected)))
+			updates = append(updates, participantUpdate{
+				userID: participant.UserID,
+				side:   participant.Side,
+				before: snapshot.Rating,
+				after:  int(math.Round(oldRating + k*(score-expected))),
+			})
 		}
 
 		changeTime := match.SubmittedAt
 		if match.ValidAt != nil {
 			changeTime = *match.ValidAt
 		}
-		for _, participant := range match.Participants {
-			if after[participant.UserID] == before[participant.UserID] {
-				// Still count the match and emit a zero-delta change for history.
+		for _, update := range updates {
+			snapshot := state[update.userID]
+			snapshot.Rating = update.after
+			snapshot.MatchesPlayed++
+			result := "L"
+			if update.side == winnerSide {
+				snapshot.Wins++
+				result = "W"
 			}
-			current[participant.UserID] = float64(after[participant.UserID])
-			played[participant.UserID]++
+			snapshot.RecentForm = prependRecentForm(result, snapshot.RecentForm)
+			state[update.userID] = snapshot
+			touched[update.userID] = struct{}{}
 			changes = append(changes, Change{
 				MatchID:   match.ID,
-				UserID:    participant.UserID,
-				Before:    before[participant.UserID],
-				After:     after[participant.UserID],
+				UserID:    update.userID,
+				Before:    update.before,
+				After:     update.after,
 				CreatedAt: changeTime.UTC(),
 			})
 		}
 	}
 
-	snapshots := make([]Snapshot, 0, len(order))
-	for _, userID := range order {
-		snapshots = append(snapshots, Snapshot{
-			UserID:        userID,
-			Rating:        int(math.Round(current[userID])),
-			MatchesPlayed: played[userID],
-		})
+	snapshots := make([]Snapshot, 0, len(touched))
+	for userID := range touched {
+		snapshots = append(snapshots, state[userID])
 	}
-	if len(snapshots) == 0 {
-		snapshots = []Snapshot{}
+	return snapshots, changes, nil
+}
+
+func prependRecentForm(result, existing string) string {
+	form := result + existing
+	if len(form) > 5 {
+		form = form[:5]
 	}
-	sort.SliceStable(snapshots, func(i, j int) bool {
-		return snapshots[i].UserID.String() < snapshots[j].UserID.String()
-	})
-	return s.store.ReplaceGroupRatings(ctx, groupID, sport, format, snapshots, changes)
+	return form
 }
 
 // Leaderboard returns the ranked group leaderboard for a sport and format to a
-// current group member.
+// current group member from persisted snapshots.
 func (s *Service) Leaderboard(ctx context.Context, actorID, groupID uuid.UUID, sport, format string) (Leaderboard, error) {
 	if actorID == uuid.Nil {
 		return Leaderboard{}, service.ErrUnauthenticated
@@ -171,46 +182,10 @@ func (s *Service) Leaderboard(ctx context.Context, actorID, groupID uuid.UUID, s
 		Format:  format,
 		Entries: make([]LeaderboardEntry, 0, len(rows)),
 	}
-	if len(rows) == 0 {
-		return leaderboard, nil
-	}
-
-	matches, err := s.store.LoadGroupRatedMatches(ctx, groupID, sport, format)
-	if err != nil {
-		return Leaderboard{}, err
-	}
-	wins := make(map[uuid.UUID]int)
-	form := make(map[uuid.UUID][]string)
-	for _, match := range matches {
-		if match.Final[0] == match.Final[1] {
-			continue
-		}
-		winnerSide := "A"
-		if match.Final[1] > match.Final[0] {
-			winnerSide = "B"
-		}
-		for _, participant := range match.Participants {
-			if participant.Side == winnerSide {
-				wins[participant.UserID]++
-				form[participant.UserID] = append(form[participant.UserID], "W")
-			} else {
-				form[participant.UserID] = append(form[participant.UserID], "L")
-			}
-		}
-	}
-
 	for index, row := range rows {
-		recent := form[row.UserID]
-		if len(recent) > 5 {
-			recent = recent[len(recent)-5:]
-		}
-		formString := make([]string, 0, len(recent))
-		for i := len(recent) - 1; i >= 0; i-- {
-			formString = append(formString, recent[i])
-		}
 		winRate := 0.0
 		if row.MatchesPlayed > 0 {
-			winRate = float64(wins[row.UserID]) / float64(row.MatchesPlayed)
+			winRate = float64(row.Wins) / float64(row.MatchesPlayed)
 		}
 		leaderboard.Entries = append(leaderboard.Entries, LeaderboardEntry{
 			Rank:          index + 1,
@@ -219,9 +194,9 @@ func (s *Service) Leaderboard(ctx context.Context, actorID, groupID uuid.UUID, s
 			Avatar:        row.Avatar,
 			Rating:        row.Rating,
 			MatchesPlayed: row.MatchesPlayed,
-			Wins:          wins[row.UserID],
+			Wins:          row.Wins,
 			WinRate:       winRate,
-			RecentForm:    strings.Join(formString, ""),
+			RecentForm:    row.RecentForm,
 		})
 	}
 	return leaderboard, nil
@@ -249,6 +224,3 @@ func ValidateSportFormat(sport, format string) error {
 func SeedFor(reference float64) int {
 	return int(math.Round(1000 + SeedShrink*(reference-1000)))
 }
-
-// WeekBoundary is a helper used by tests to ensure UTC normalization.
-var _ = time.UTC

@@ -12,11 +12,11 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/db"
+	schedulingservice "github.com/adrinand/tabclash-api/internal/scheduling"
 	"github.com/adrinand/tabclash-api/internal/server"
 	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
 	engagementservice "github.com/adrinand/tabclash-api/internal/service/engagement"
 	groupsservice "github.com/adrinand/tabclash-api/internal/service/groups"
-	jobservice "github.com/adrinand/tabclash-api/internal/service/jobs"
 	matchesservice "github.com/adrinand/tabclash-api/internal/service/matches"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 	ratingsservice "github.com/adrinand/tabclash-api/internal/service/ratings"
@@ -103,12 +103,12 @@ func run() int {
 		matchesservice.WithTimings(cfg.MatchReminderAfter, cfg.MatchExpiryAfter, cfg.ResultAutoValidateAfter),
 		matchesservice.WithHeadToHead(engagementService),
 	)
-	jobRunner := jobservice.NewRunner(
+	jobRunner := schedulingservice.NewRunner(
 		jobsStore,
 		ratingsService,
 		engagementService,
 		matchesStore,
-		jobservice.Config{
+		schedulingservice.Config{
 			PollInterval: cfg.JobPollInterval,
 			LockTimeout:  cfg.JobLockTimeout,
 			MaxAttempts:  cfg.JobMaxAttempts,

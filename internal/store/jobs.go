@@ -10,7 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/adrinand/tabclash-api/internal/service/jobs"
+	"github.com/adrinand/tabclash-api/internal/scheduling"
 )
 
 // JobsStore persists and claims background jobs using Postgres row locks.
@@ -81,8 +81,8 @@ func (s *JobsStore) RequeueStale(ctx context.Context, now time.Time, lockTimeout
 
 // ClaimJob locks and returns the next due queued job, or ok=false when none is
 // available.
-func (s *JobsStore) ClaimJob(ctx context.Context, workerID string, now time.Time) (jobs.Job, bool, error) {
-	var job jobs.Job
+func (s *JobsStore) ClaimJob(ctx context.Context, workerID string, now time.Time) (scheduling.Job, bool, error) {
+	var job scheduling.Job
 	claimed := false
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		var payload string
@@ -123,7 +123,7 @@ func (s *JobsStore) ClaimJob(ctx context.Context, workerID string, now time.Time
 		return nil
 	})
 	if err != nil {
-		return jobs.Job{}, false, err
+		return scheduling.Job{}, false, err
 	}
 	return job, claimed, nil
 }

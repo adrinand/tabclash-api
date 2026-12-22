@@ -196,17 +196,11 @@ func (s *EngagementStore) RecordAchievementUnlock(ctx context.Context, userID uu
 			return nil
 		}
 		inserted = true
-		xpID, err := uuid.NewV7()
-		if err != nil {
-			return err
-		}
 		if _, err := db.Exec(ctx, `
-			INSERT INTO xp_ledger (
-				id, user_id, amount, source_type, source_key, achievement_code, created_at
-			)
-			VALUES ($1, $2, $3, 'achievement_unlocked', $4, $5, $6)
+			INSERT INTO xp_ledger (user_id, amount, source_type, source_key, created_at)
+			VALUES ($1, $2, 'achievement_unlocked', $3, $4)
 			ON CONFLICT (user_id, source_type, source_key) DO NOTHING
-		`, xpID, userID, engagement.XPAchievement, code, code, now.UTC()); err != nil {
+		`, userID, engagement.XPAchievement, code, now.UTC()); err != nil {
 			return err
 		}
 		notificationID, err := uuid.NewV7()
@@ -289,27 +283,12 @@ func sideWon(side string, final [2]int) bool {
 }
 
 // AwardXP inserts an idempotent XP ledger gain.
-func (s *EngagementStore) AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, matchID *uuid.UUID, achievementCode *string, createdAt time.Time) (bool, error) {
-	id, err := uuid.NewV7()
-	if err != nil {
-		return false, err
-	}
-	var matchArg any
-	if matchID != nil {
-		matchArg = *matchID
-	}
-	var achievementArg any
-	if achievementCode != nil {
-		achievementArg = *achievementCode
-	}
+func (s *EngagementStore) AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error) {
 	tag, err := s.db.Exec(ctx, `
-		INSERT INTO xp_ledger (
-			id, user_id, amount, source_type, source_key, match_id,
-			achievement_code, created_at
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO xp_ledger (user_id, amount, source_type, source_key, created_at)
+		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (user_id, source_type, source_key) DO NOTHING
-	`, id, userID, amount, sourceType, sourceKey, matchArg, achievementArg, createdAt.UTC())
+	`, userID, amount, sourceType, sourceKey, createdAt.UTC())
 	if err != nil {
 		return false, err
 	}
@@ -339,10 +318,10 @@ func (s *EngagementStore) SumXPEarnedBetween(ctx context.Context, userID uuid.UU
 // ListXPGains returns recent XP ledger entries newest first.
 func (s *EngagementStore) ListXPGains(ctx context.Context, userID uuid.UUID, limit int) ([]engagement.Gain, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT amount, source_type, source_key, match_id, achievement_code, created_at
+		SELECT amount, source_type, source_key, created_at
 		FROM xp_ledger
 		WHERE user_id = $1
-		ORDER BY created_at DESC, id DESC
+		ORDER BY created_at DESC, source_type, source_key
 		LIMIT $2
 	`, userID, limit)
 	if err != nil {
@@ -352,18 +331,17 @@ func (s *EngagementStore) ListXPGains(ctx context.Context, userID uuid.UUID, lim
 	gains := make([]engagement.Gain, 0)
 	for rows.Next() {
 		var (
-			gain        engagement.Gain
-			matchID     pgtype.UUID
-			achievement pgtype.Text
-			createdAt   time.Time
+			gain      engagement.Gain
+			createdAt time.Time
 		)
-		if err := rows.Scan(&gain.Amount, &gain.SourceType, &gain.SourceKey, &matchID, &achievement, &createdAt); err != nil {
+		if err := rows.Scan(&gain.Amount, &gain.SourceType, &gain.SourceKey, &createdAt); err != nil {
 			return nil, err
 		}
-		gain.MatchID = uuidPtr(matchID)
-		if achievement.Valid {
-			value := achievement.String
+		if gain.SourceType == "achievement_unlocked" {
+			value := gain.SourceKey
 			gain.AchievementCode = &value
+		} else if matchID, parseErr := uuid.Parse(gain.SourceKey); parseErr == nil {
+			gain.MatchID = &matchID
 		}
 		gain.CreatedAt = createdAt.UTC()
 		gains = append(gains, gain)

@@ -711,11 +711,11 @@ func (s *Service) ProcessMatchValid(ctx context.Context, matchID uuid.UUID) erro
 	}
 	sourceKey := match.MatchID.String()
 	for _, participant := range match.Participants {
-		if _, err := s.store.AwardXP(ctx, participant.UserID, XPValidMatch, "valid_match", sourceKey, &match.MatchID, nil, at); err != nil {
+		if _, err := s.store.AwardXP(ctx, participant.UserID, XPValidMatch, "valid_match", sourceKey, at); err != nil {
 			return err
 		}
 		if winnerSide != "" && participant.Side == winnerSide {
-			if _, err := s.store.AwardXP(ctx, participant.UserID, XPWin, "match_win", sourceKey, &match.MatchID, nil, at); err != nil {
+			if _, err := s.store.AwardXP(ctx, participant.UserID, XPWin, "match_win", sourceKey, at); err != nil {
 				return err
 			}
 		}
@@ -754,7 +754,7 @@ func (s *Service) ProcessConfirmation(ctx context.Context, matchID, userID uuid.
 		at = match.ValidAt.UTC()
 	}
 	if _, err := s.store.AwardXP(ctx, userID, XPExplicitConfirmation, "explicit_confirmation",
-		match.MatchID.String(), &match.MatchID, nil, at); err != nil {
+		match.MatchID.String(), at); err != nil {
 		return err
 	}
 	return s.evaluateAchievements(ctx, userID, s.now().UTC())

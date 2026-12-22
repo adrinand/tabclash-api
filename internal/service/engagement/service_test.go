@@ -136,16 +136,22 @@ func (f *fakeStore) ListAccountMatches(_ context.Context, userID uuid.UUID) ([]A
 	return f.history[userID], nil
 }
 
-func (f *fakeStore) AwardXP(_ context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, matchID *uuid.UUID, achievementCode *string, createdAt time.Time) (bool, error) {
+func (f *fakeStore) AwardXP(_ context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error) {
 	key := userID.String() + ":" + sourceType + ":" + sourceKey
 	if f.xpKeys[key] != 0 {
 		return false, nil
 	}
 	f.xpKeys[key] = 1
 	f.xp[userID] += amount
+	var matchID *uuid.UUID
+	if sourceType != "achievement_unlocked" {
+		if parsed, err := uuid.Parse(sourceKey); err == nil {
+			matchID = &parsed
+		}
+	}
 	f.gains[userID] = append(f.gains[userID], Gain{
 		Amount: amount, SourceType: sourceType, SourceKey: sourceKey,
-		MatchID: matchID, AchievementCode: achievementCode, CreatedAt: createdAt,
+		MatchID: matchID, CreatedAt: createdAt,
 	})
 	return true, nil
 }

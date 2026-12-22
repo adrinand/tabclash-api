@@ -147,12 +147,22 @@ func TestConfirmResult(t *testing.T) {
 		if job == "engagement_confirmation" {
 			foundConfirmation = true
 		}
-		if job == "rating_recompute" {
+		if job == "rating_apply" {
 			foundRating = true
 		}
 	}
 	if !foundConfirmation || !foundRating {
-		t.Errorf("jobs = %v, want engagement confirmation and rating recompute", f.store.jobs)
+		t.Errorf("jobs = %v, want engagement confirmation and rating_apply", f.store.jobs)
+	}
+	// Agreed matches are immutable.
+	if _, err := f.svc.Dispute(ctx, f.member, detail.ID, DisputeInput{Reason: "late"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Dispute(agreed) error = %v, want ErrConflict", err)
+	}
+	if _, err := f.svc.Resolve(ctx, f.admin, detail.ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(agreed) error = %v, want ErrConflict", err)
+	}
+	if _, err := f.svc.Edit(ctx, f.admin, detail.ID, EditInput{State: strPtr(StateVoided)}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(agreed) error = %v, want ErrConflict", err)
 	}
 
 	friendly := f.fullMatch(t, SportFoosball, true)
@@ -161,13 +171,13 @@ func TestConfirmResult(t *testing.T) {
 		t.Fatalf("Confirm(friendly) error = %v", err)
 	}
 	for _, job := range f.store.jobs[before:] {
-		if job == "rating_recompute" {
-			t.Errorf("friendly confirmation enqueued rating recompute: %v", f.store.jobs[before:])
+		if job == "rating_apply" {
+			t.Errorf("friendly confirmation enqueued rating_apply: %v", f.store.jobs[before:])
 		}
 	}
 }
 
-func TestDisputeIsReviewFlagOnly(t *testing.T) {
+func TestDisputeMovesPendingMatchToDisputed(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	detail := f.fullMatch(t, SportFoosball, false)
@@ -175,22 +185,25 @@ func TestDisputeIsReviewFlagOnly(t *testing.T) {
 	if _, err := f.svc.Dispute(ctx, f.owner, detail.ID, DisputeInput{Reason: "not allowed"}); !errors.Is(err, service.ErrForbidden) {
 		t.Errorf("Submitter dispute error = %v, want ErrForbidden", err)
 	}
+	if _, err := f.svc.Dispute(ctx, f.out, detail.ID, DisputeInput{Reason: "not allowed"}); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Outsider dispute error = %v, want ErrNotFound", err)
+	}
 	response, err := f.svc.Dispute(ctx, f.member, detail.ID, DisputeInput{Reason: "  score was 9-7  "})
 	if err != nil {
 		t.Fatalf("Dispute() error = %v", err)
 	}
-	if response.Match.State != StatePending || response.Dispute.Status != DisputeStatusOpen || response.Dispute.Reason != "score was 9-7" {
+	if response.Match.State != StateDisputed || response.Dispute.Status != DisputeStatusOpen || response.Dispute.Reason != "score was 9-7" {
 		t.Errorf("response = %+v", response)
 	}
-	if got := f.store.matches[detail.ID].State; got != StatePending {
-		t.Errorf("match state after dispute = %q, want pending", got)
+	if got := f.store.matches[detail.ID].State; got != StateDisputed {
+		t.Errorf("match state after dispute = %q, want disputed", got)
 	}
 	if len(f.store.jobs) != 0 {
 		t.Errorf("dispute enqueued jobs = %v, want none", f.store.jobs)
 	}
 	// Same opener retry is idempotent.
 	retry, err := f.svc.Dispute(ctx, f.member, detail.ID, DisputeInput{Reason: "again"})
-	if err != nil || retry.Dispute.ID != response.Dispute.ID {
+	if err != nil || retry.Dispute.ID != response.Dispute.ID || retry.Match.State != StateDisputed {
 		t.Errorf("Dispute(retry) = %+v, %v; want same dispute", retry, err)
 	}
 	got, err := f.svc.Get(ctx, f.owner, detail.ID)
@@ -205,77 +218,121 @@ func TestDisputeIsReviewFlagOnly(t *testing.T) {
 	}
 }
 
-func TestResolveAndEditAreAdminOnly(t *testing.T) {
+func TestResolveAndEditOnlyUnsettledMatches(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	detail := f.fullMatch(t, SportFoosball, false)
-	if _, err := f.svc.Dispute(ctx, f.member, detail.ID, DisputeInput{Reason: "wrong"}); err != nil {
-		t.Fatalf("Dispute() error = %v", err)
+
+	if _, err := f.svc.Resolve(ctx, f.admin, f.fullMatch(t, SportFoosball, false).ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(pending) error = %v, want ErrConflict", err)
 	}
-	if _, err := f.svc.Resolve(ctx, f.member, detail.ID, ResolveInput{Resolution: "voided"}); !errors.Is(err, service.ErrForbidden) {
+
+	// Resolve a disputed result as valid: agreed/final with rating_apply.
+	validDetail := f.fullMatch(t, SportFoosball, false)
+	if _, err := f.svc.Dispute(ctx, f.member, validDetail.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute(valid flow) error = %v", err)
+	}
+	if _, err := f.svc.Resolve(ctx, f.member, validDetail.ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrForbidden) {
 		t.Errorf("member resolve error = %v, want ErrForbidden", err)
 	}
-	if _, err := f.svc.Resolve(ctx, f.out, detail.ID, ResolveInput{Resolution: "voided"}); !errors.Is(err, service.ErrNotFound) {
+	if _, err := f.svc.Resolve(ctx, f.out, validDetail.ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrNotFound) {
 		t.Errorf("outsider resolve error = %v, want ErrNotFound", err)
 	}
-	if _, err := f.svc.Resolve(ctx, f.admin, detail.ID, ResolveInput{Resolution: "bogus"}); !errors.Is(err, service.ErrValidation) {
+	if _, err := f.svc.Resolve(ctx, f.admin, validDetail.ID, ResolveInput{Resolution: "bogus"}); !errors.Is(err, service.ErrValidation) {
 		t.Errorf("invalid resolution error = %v, want ErrValidation", err)
 	}
-	response, err := f.svc.Resolve(ctx, f.admin, detail.ID, ResolveInput{Resolution: "voided"})
+	beforeJobs := len(f.store.jobs)
+	response, err := f.svc.Resolve(ctx, f.admin, validDetail.ID, ResolveInput{Resolution: "valid"})
+	if err != nil || response.Match.State != StateValid {
+		t.Fatalf("Resolve(valid) = %+v, %v", response, err)
+	}
+	if got := f.store.matches[validDetail.ID].State; got != StateValid {
+		t.Errorf("stored state = %q, want valid", got)
+	}
+	jobs := f.store.jobs[beforeJobs:]
+	if len(jobs) != 2 || jobs[0] != "rating_apply" || jobs[1] != "engagement_match_valid" {
+		t.Errorf("jobs after resolve valid = %v", jobs)
+	}
+	if _, err := f.svc.Resolve(ctx, f.admin, validDetail.ID, ResolveInput{Resolution: "voided"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(agreed) error = %v, want ErrConflict", err)
+	}
+	if _, err := f.svc.Edit(ctx, f.admin, validDetail.ID, EditInput{State: strPtr(StateVoided)}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(agreed) error = %v, want ErrConflict", err)
+	}
+
+	// Resolve a disputed result as voided: terminal with no rating job.
+	voidDetail := f.fullMatch(t, SportFoosball, false)
+	if _, err := f.svc.Dispute(ctx, f.member, voidDetail.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute(void flow) error = %v", err)
+	}
+	beforeJobs = len(f.store.jobs)
+	response, err = f.svc.Resolve(ctx, f.admin, voidDetail.ID, ResolveInput{Resolution: "voided"})
 	if err != nil || response.Match.State != StateVoided {
 		t.Fatalf("Resolve(voided) = %+v, %v", response, err)
 	}
-	if got := f.store.matches[detail.ID].State; got != StateVoided {
-		t.Errorf("stored state = %q, want voided", got)
+	if got := f.store.jobs[beforeJobs:]; len(got) != 0 {
+		t.Errorf("jobs after resolve voided = %v, want none", got)
 	}
-	if len(f.store.jobs) != 1 || f.store.jobs[0] != "rating_recompute" {
-		t.Errorf("jobs after void = %v, want rating_recompute", f.store.jobs)
+	if _, err := f.svc.Resolve(ctx, f.admin, voidDetail.ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(voided) error = %v, want ErrConflict", err)
 	}
-	response, err = f.svc.Resolve(ctx, f.admin, detail.ID, ResolveInput{Resolution: "reinstated"})
-	if err != nil || response.Match.State != StateValid {
-		t.Fatalf("Resolve(reinstated) = %+v, %v", response, err)
+	if _, err := f.svc.Edit(ctx, f.admin, voidDetail.ID, EditInput{Score: &ResultInput{Final: []int{10, 7}}}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(voided) error = %v, want ErrConflict", err)
 	}
 
-	if _, err := f.svc.Edit(ctx, f.member, detail.ID, EditInput{State: strPtr(StateValid)}); !errors.Is(err, service.ErrForbidden) {
+	// Admin can correct a pending score and then finalize it, but cannot touch
+	// a finalized match afterward.
+	editDetail := f.fullMatch(t, SportFoosball, false)
+	jobsBeforeEdit := len(f.store.jobs)
+	if _, err := f.svc.Edit(ctx, f.member, editDetail.ID, EditInput{State: strPtr(StateValid)}); !errors.Is(err, service.ErrForbidden) {
 		t.Errorf("member edit error = %v, want ErrForbidden", err)
 	}
-	if _, err := f.svc.Edit(ctx, f.admin, detail.ID, EditInput{}); !errors.Is(err, service.ErrValidation) {
+	if _, err := f.svc.Edit(ctx, f.admin, editDetail.ID, EditInput{}); !errors.Is(err, service.ErrValidation) {
 		t.Errorf("empty edit error = %v, want ErrValidation", err)
 	}
-	if _, err := f.svc.Edit(ctx, f.admin, detail.ID, EditInput{State: strPtr("disputed")}); !errors.Is(err, service.ErrValidation) {
+	if _, err := f.svc.Edit(ctx, f.admin, editDetail.ID, EditInput{State: strPtr("disputed")}); !errors.Is(err, service.ErrValidation) {
 		t.Errorf("invalid edit state error = %v, want ErrValidation", err)
 	}
-	edited, err := f.svc.Edit(ctx, f.admin, detail.ID, EditInput{
-		Score: &ResultInput{Final: []int{7, 10}},
-		State: strPtr(StateValid),
-	})
-	if err != nil {
-		t.Fatalf("Edit() error = %v", err)
+	edited, err := f.svc.Edit(ctx, f.admin, editDetail.ID, EditInput{Score: &ResultInput{Final: []int{7, 10}}})
+	if err != nil || edited.State != StatePending || edited.Score == nil || edited.Score.Final[0] != 7 {
+		t.Fatalf("Edit(pending score) = %+v, %v", edited, err)
 	}
-	if edited.State != StateValid || edited.Score == nil || edited.Score.Final[0] != 7 || edited.Score.Final[1] != 10 {
-		t.Errorf("edited detail = %+v", edited)
+	if got := f.store.jobs[jobsBeforeEdit:]; len(got) != 0 {
+		t.Errorf("pending score edit jobs = %v, want none", got)
 	}
-	if got := f.store.matches[detail.ID].Score; got == nil || got.Final[1] != 10 {
-		t.Errorf("stored score = %+v, want edited", got)
+	edited, err = f.svc.Edit(ctx, f.admin, editDetail.ID, EditInput{State: strPtr(StateValid)})
+	if err != nil || edited.State != StateValid || edited.Score == nil || edited.Score.Final[1] != 10 {
+		t.Fatalf("Edit(finalize valid) = %+v, %v", edited, err)
 	}
-	if len(f.store.jobs) == 0 || f.store.jobs[len(f.store.jobs)-1] != "engagement_match_valid" {
-		t.Errorf("jobs after edit = %v, want engagement job", f.store.jobs)
+	if got := f.store.jobs[jobsBeforeEdit:]; len(got) != 2 || got[0] != "rating_apply" || got[1] != "engagement_match_valid" {
+		t.Errorf("jobs after edit valid = %v", got)
+	}
+	if _, err := f.svc.Edit(ctx, f.admin, editDetail.ID, EditInput{State: strPtr(StateVoided)}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(agreed) error = %v, want ErrConflict", err)
 	}
 }
 
-func TestAdminEditCanVoidMatch(t *testing.T) {
+func TestAdminCanVoidPendingAndDisputedMatch(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
-	detail := f.fullMatch(t, SportFoosball, false)
-	edited, err := f.svc.Edit(ctx, f.owner, detail.ID, EditInput{State: strPtr(StateVoided)})
-	if err != nil {
-		t.Fatalf("Edit(void) error = %v", err)
+	pending := f.fullMatch(t, SportFoosball, false)
+	edited, err := f.svc.Edit(ctx, f.owner, pending.ID, EditInput{State: strPtr(StateVoided)})
+	if err != nil || edited.State != StateVoided {
+		t.Fatalf("Edit(pending void) = %+v, %v", edited, err)
 	}
-	if edited.State != StateVoided {
-		t.Errorf("state = %q, want voided", edited.State)
+	if len(f.store.jobs) != 0 {
+		t.Errorf("pending void jobs = %v, want none", f.store.jobs)
 	}
-	if len(f.store.jobs) != 1 || f.store.jobs[0] != "rating_recompute" {
-		t.Errorf("jobs = %v, want rating_recompute", f.store.jobs)
+
+	disputed := f.fullMatch(t, SportTableTennis, false)
+	if _, err := f.svc.Dispute(ctx, f.member, disputed.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute() error = %v", err)
+	}
+	edited, err = f.svc.Edit(ctx, f.owner, disputed.ID, EditInput{Score: &ResultInput{Final: []int{11, 5}}, State: strPtr(StateValid)})
+	if err != nil || edited.State != StateValid || edited.Score == nil || edited.Score.Final[0] != 11 {
+		t.Fatalf("Edit(disputed valid) = %+v, %v", edited, err)
+	}
+	if got := f.store.jobs; len(got) != 2 || got[0] != "rating_apply" || got[1] != "engagement_match_valid" {
+		t.Errorf("jobs after edit disputed valid = %v", got)
 	}
 }
 

@@ -15,11 +15,12 @@ import (
 
 type fakeStore struct {
 	membership map[uuid.UUID]bool
-	matches    []RatedMatch
+	pending    []RatedMatch
+	applied    map[uuid.UUID]bool
+	snapshots  map[uuid.UUID]Snapshot
 	seeds      map[uuid.UUID]int
-	snapshots  []SnapshotRow
-	saved      []Snapshot
-	savedDelta []Change
+	changes    []Change
+	rows       []SnapshotRow
 }
 
 func (f *fakeStore) GetMembership(_ context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error) {
@@ -29,30 +30,53 @@ func (f *fakeStore) GetMembership(_ context.Context, groupID, userID uuid.UUID) 
 	return policy.Membership{}, false, nil
 }
 
-func (f *fakeStore) LoadGroupRatedMatches(context.Context, uuid.UUID, string, string) ([]RatedMatch, error) {
-	return f.matches, nil
-}
-
-func (f *fakeStore) LoadGroupSeeds(context.Context, uuid.UUID, string, string) (map[uuid.UUID]int, error) {
-	return f.seeds, nil
-}
-
-func (f *fakeStore) ReplaceGroupRatings(_ context.Context, _ uuid.UUID, _, _ string, snapshots []Snapshot, changes []Change) error {
-	f.saved = snapshots
-	f.savedDelta = changes
+func (f *fakeStore) ApplyPendingRatings(_ context.Context, matchID uuid.UUID, apply ApplyFunc) error {
+	if f.applied[matchID] {
+		return nil
+	}
+	unapplied := make([]RatedMatch, 0)
+	for _, match := range f.pending {
+		if !f.applied[match.ID] {
+			unapplied = append(unapplied, match)
+		}
+	}
+	if len(unapplied) == 0 {
+		return nil
+	}
+	current := make(map[uuid.UUID]Snapshot, len(f.snapshots))
+	for id, snapshot := range f.snapshots {
+		current[id] = snapshot
+	}
+	snapshots, changes, err := apply(unapplied, current, f.seeds)
+	if err != nil {
+		return err
+	}
+	if f.snapshots == nil {
+		f.snapshots = map[uuid.UUID]Snapshot{}
+	}
+	for _, snapshot := range snapshots {
+		f.snapshots[snapshot.UserID] = snapshot
+	}
+	f.changes = append(f.changes, changes...)
+	if f.applied == nil {
+		f.applied = map[uuid.UUID]bool{}
+	}
+	for _, match := range unapplied {
+		f.applied[match.ID] = true
+	}
 	return nil
 }
 
 func (f *fakeStore) ListLeaderboardSnapshots(context.Context, uuid.UUID, string, string) ([]SnapshotRow, error) {
-	return f.snapshots, nil
+	return f.rows, nil
 }
 
-func TestRecomputeSinglesAndKFactor(t *testing.T) {
+func TestApplySinglesAndKFactor(t *testing.T) {
 	alice, bob := uuid.New(), uuid.New()
 	store := &fakeStore{seeds: map[uuid.UUID]int{alice: 1000, bob: 1000}}
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	for i := 0; i < 6; i++ {
-		store.matches = append(store.matches, RatedMatch{
+		store.pending = append(store.pending, RatedMatch{
 			ID:          uuid.New(),
 			SubmittedAt: base.Add(time.Duration(i) * time.Hour),
 			Final:       [2]int{10, 5},
@@ -63,22 +87,16 @@ func TestRecomputeSinglesAndKFactor(t *testing.T) {
 		})
 	}
 	svc := NewService(store)
-	groupID := uuid.New()
-	if err := svc.Recompute(context.Background(), groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute() error = %v", err)
+	if err := svc.Apply(context.Background(), store.pending[len(store.pending)-1].ID); err != nil {
+		t.Fatalf("Apply() error = %v", err)
 	}
-	if len(store.saved) != 2 {
-		t.Fatalf("snapshots = %+v, want 2", store.saved)
+	aliceSnapshot, bobSnapshot := store.snapshots[alice], store.snapshots[bob]
+	if aliceSnapshot.MatchesPlayed != 6 || bobSnapshot.MatchesPlayed != 6 {
+		t.Fatalf("snapshots = %+v", store.snapshots)
 	}
-	byUser := map[uuid.UUID]Snapshot{}
-	for _, snap := range store.saved {
-		byUser[snap.UserID] = snap
-	}
-	if byUser[alice].MatchesPlayed != 6 || byUser[bob].MatchesPlayed != 6 {
-		t.Fatalf("matches played = %+v", store.saved)
-	}
-	// Expected replay: first five matches use K=40, the sixth K=24, rounding
-	// after each match.
+
+	// Expected incremental Elo: first five matches use K=40, the sixth K=24,
+	// rounding after each match.
 	aliceRating, bobRating := 1000.0, 1000.0
 	var beforeSixth, afterSixth int
 	for i := 0; i < 6; i++ {
@@ -95,32 +113,42 @@ func TestRecomputeSinglesAndKFactor(t *testing.T) {
 			afterSixth = int(aliceRating)
 		}
 	}
-	expectedAlice := int(aliceRating)
-	if byUser[alice].Rating != expectedAlice {
-		t.Errorf("alice rating = %d, want %d", byUser[alice].Rating, expectedAlice)
+	if aliceSnapshot.Rating != int(aliceRating) || bobSnapshot.Rating != int(bobRating) {
+		t.Errorf("ratings = %d/%d, want %d/%d", aliceSnapshot.Rating, bobSnapshot.Rating, int(aliceRating), int(bobRating))
 	}
-	if byUser[bob].Rating != int(bobRating) {
-		t.Errorf("bob rating = %d, want %d", byUser[bob].Rating, int(bobRating))
+	if aliceSnapshot.Wins != 6 || bobSnapshot.Wins != 0 {
+		t.Errorf("wins = alice %d bob %d, want 6/0", aliceSnapshot.Wins, bobSnapshot.Wins)
 	}
-	if len(store.savedDelta) != 12 {
-		t.Errorf("rating changes = %d, want 12", len(store.savedDelta))
+	if aliceSnapshot.RecentForm != "WWWWW" || bobSnapshot.RecentForm != "LLLLL" {
+		t.Errorf("recent forms = %q/%q, want WWWWW/LLLLL", aliceSnapshot.RecentForm, bobSnapshot.RecentForm)
 	}
-	// The sixth match's change uses the established K factor.
-	last := store.savedDelta[len(store.savedDelta)-2]
+	if len(store.changes) != 12 {
+		t.Errorf("rating changes = %d, want 12", len(store.changes))
+	}
+	last := store.changes[len(store.changes)-2]
 	if last.Before != beforeSixth || last.After != afterSixth {
 		t.Errorf("last alice change = %+v, want %d -> %d", last, beforeSixth, afterSixth)
 	}
 	if !last.CreatedAt.Equal(base.Add(5 * time.Hour)) {
 		t.Errorf("change createdAt = %v, want submitted_at", last.CreatedAt)
 	}
+
+	// A replay of the same match is a no-op.
+	beforeChanges := len(store.changes)
+	if err := svc.Apply(context.Background(), store.pending[0].ID); err != nil {
+		t.Fatalf("Apply(replay) error = %v", err)
+	}
+	if len(store.changes) != beforeChanges || store.snapshots[alice] != aliceSnapshot {
+		t.Errorf("replay changed rating state: %+v", store.snapshots[alice])
+	}
 }
 
-func TestRecomputeDoublesUsesTeamAverageAndSeeds(t *testing.T) {
+func TestApplyDoublesUsesTeamAverageAndSeeds(t *testing.T) {
 	a1, a2, b1, b2 := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	store := &fakeStore{seeds: map[uuid.UUID]int{
 		a1: 1200, a2: 1000, b1: 1100, b2: 1100,
 	}}
-	store.matches = []RatedMatch{{
+	match := RatedMatch{
 		ID:          uuid.New(),
 		SubmittedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
 		Final:       [2]int{5, 10},
@@ -128,21 +156,49 @@ func TestRecomputeDoublesUsesTeamAverageAndSeeds(t *testing.T) {
 			{UserID: a1, Side: "A"}, {UserID: a2, Side: "A"},
 			{UserID: b1, Side: "B"}, {UserID: b2, Side: "B"},
 		},
-	}}
-	svc := NewService(store)
-	if err := svc.Recompute(context.Background(), uuid.New(), "foosball", "doubles"); err != nil {
-		t.Fatalf("Recompute() error = %v", err)
 	}
-	byUser := map[uuid.UUID]Snapshot{}
-	for _, snap := range store.saved {
-		byUser[snap.UserID] = snap
+	store.pending = []RatedMatch{match}
+	svc := NewService(store)
+	if err := svc.Apply(context.Background(), match.ID); err != nil {
+		t.Fatalf("Apply() error = %v", err)
 	}
 	// Team averages are 1100 vs 1100, so expected is 0.5 and B wins +20/-20.
-	if byUser[a1].Rating != 1180 || byUser[a2].Rating != 980 {
-		t.Errorf("team A after loss = %d/%d, want 1180/980", byUser[a1].Rating, byUser[a2].Rating)
+	if store.snapshots[a1].Rating != 1180 || store.snapshots[a2].Rating != 980 {
+		t.Errorf("team A after loss = %d/%d, want 1180/980", store.snapshots[a1].Rating, store.snapshots[a2].Rating)
 	}
-	if byUser[b1].Rating != 1120 || byUser[b2].Rating != 1120 {
-		t.Errorf("team B after win = %d/%d, want 1120/1120", byUser[b1].Rating, byUser[b2].Rating)
+	if store.snapshots[b1].Rating != 1120 || store.snapshots[b2].Rating != 1120 {
+		t.Errorf("team B after win = %d/%d, want 1120/1120", store.snapshots[b1].Rating, store.snapshots[b2].Rating)
+	}
+}
+
+func TestApplyUsesExistingSnapshotAndUpdatesForm(t *testing.T) {
+	alice, bob := uuid.New(), uuid.New()
+	store := &fakeStore{
+		seeds: map[uuid.UUID]int{alice: 1000, bob: 1000},
+		snapshots: map[uuid.UUID]Snapshot{
+			alice: {UserID: alice, Rating: 1050, MatchesPlayed: 5, Wins: 3, RecentForm: "WLW"},
+			bob:   {UserID: bob, Rating: 950, MatchesPlayed: 5, Wins: 1, RecentForm: "LLW"},
+		},
+	}
+	match := RatedMatch{
+		ID:          uuid.New(),
+		SubmittedAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC),
+		Final:       [2]int{10, 8},
+		Participants: []RatedParticipant{
+			{UserID: alice, Side: "A"},
+			{UserID: bob, Side: "B"},
+		},
+	}
+	store.pending = []RatedMatch{match}
+	if err := NewService(store).Apply(context.Background(), match.ID); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	aliceAfter := store.snapshots[alice]
+	if aliceAfter.MatchesPlayed != 6 || aliceAfter.Wins != 4 || aliceAfter.RecentForm != "WWLW" {
+		t.Errorf("alice snapshot = %+v, want matches 6 wins 4 form WWLW", aliceAfter)
+	}
+	if bobAfter := store.snapshots[bob]; bobAfter.MatchesPlayed != 6 || bobAfter.Wins != 1 || bobAfter.RecentForm != "LLLW" {
+		t.Errorf("bob snapshot = %+v, want matches 6 wins 1 form LLLW", bobAfter)
 	}
 }
 
@@ -163,32 +219,16 @@ func TestSeedForFormula(t *testing.T) {
 	}
 }
 
-func TestLeaderboardPrivacyAndForm(t *testing.T) {
+func TestLeaderboardReadsSnapshotsAndPrivacy(t *testing.T) {
 	groupID, actor, outsider := uuid.New(), uuid.New(), uuid.New()
 	alice, bob := uuid.New(), uuid.New()
 	avatar := "https://example.com/a.png"
 	store := &fakeStore{
 		membership: map[uuid.UUID]bool{actor: true},
-		snapshots: []SnapshotRow{
-			{UserID: alice, Name: "Alice", Avatar: &avatar, Rating: 1100, MatchesPlayed: 6},
-			{UserID: bob, Name: "Bob", Rating: 1050, MatchesPlayed: 6},
+		rows: []SnapshotRow{
+			{UserID: alice, Name: "Alice", Avatar: &avatar, Rating: 1100, MatchesPlayed: 6, Wins: 4, RecentForm: "WLWWL"},
+			{UserID: bob, Name: "Bob", Rating: 1050, MatchesPlayed: 6, Wins: 2, RecentForm: "LWLLW"},
 		},
-	}
-	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	results := []int{0, 1, 0, 0, 1, 0} // alice wins matches 1,3,4,6
-	for i, winner := range results {
-		final := [2]int{10, 5}
-		if winner == 1 {
-			final = [2]int{5, 10}
-		}
-		store.matches = append(store.matches, RatedMatch{
-			ID:          uuid.New(),
-			SubmittedAt: base.Add(time.Duration(i) * time.Minute),
-			Final:       final,
-			Participants: []RatedParticipant{
-				{UserID: alice, Side: "A"}, {UserID: bob, Side: "B"},
-			},
-		})
 	}
 	svc := NewService(store)
 	board, err := svc.Leaderboard(context.Background(), actor, groupID, "foosball", "singles")
@@ -205,11 +245,10 @@ func TestLeaderboardPrivacyAndForm(t *testing.T) {
 	if math.Abs(first.WinRate-4.0/6.0) > 1e-9 {
 		t.Errorf("win rate = %v, want 4/6", first.WinRate)
 	}
-	// Last five matches oldest to newest: L W W L W; newest first: W L W W L.
 	if first.RecentForm != "WLWWL" {
 		t.Errorf("recent form = %q, want WLWWL", first.RecentForm)
 	}
-	if board.Entries[1].Rank != 2 || board.Entries[1].RecentForm != "LWLLW" {
+	if board.Entries[1].Rank != 2 || board.Entries[1].Wins != 2 || board.Entries[1].RecentForm != "LWLLW" {
 		t.Errorf("second entry = %+v", board.Entries[1])
 	}
 
@@ -221,5 +260,8 @@ func TestLeaderboardPrivacyAndForm(t *testing.T) {
 	}
 	if _, err := svc.Leaderboard(context.Background(), uuid.Nil, groupID, "foosball", "singles"); !errors.Is(err, service.ErrUnauthenticated) {
 		t.Errorf("nil actor error = %v, want ErrUnauthenticated", err)
+	}
+	if err := svc.Apply(context.Background(), uuid.Nil); !errors.Is(err, service.ErrValidation) {
+		t.Errorf("nil match Apply error = %v, want ErrValidation", err)
 	}
 }

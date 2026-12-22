@@ -1,4 +1,4 @@
-package jobs
+package scheduling
 
 import (
 	"context"
@@ -51,15 +51,14 @@ func (f *fakeStore) FailJob(_ context.Context, jobID uuid.UUID, _ time.Time, ret
 }
 
 type fakeRating struct {
-	groupID       uuid.UUID
-	sport, format string
-	calls         int
-	err           error
+	matchID uuid.UUID
+	calls   int
+	err     error
 }
 
-func (f *fakeRating) Recompute(_ context.Context, groupID uuid.UUID, sport, format string) error {
+func (f *fakeRating) Apply(_ context.Context, matchID uuid.UUID) error {
 	f.calls++
-	f.groupID, f.sport, f.format = groupID, sport, format
+	f.matchID = matchID
 	return f.err
 }
 
@@ -123,12 +122,12 @@ type testWriter struct{}
 func (testWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 func TestRunnerDispatchesAllJobKinds(t *testing.T) {
-	matchID, userID, groupID := uuid.New(), uuid.New(), uuid.New()
+	matchID, userID := uuid.New(), uuid.New()
 	store := &fakeStore{jobs: []Job{
 		{ID: uuid.New(), Kind: "match_reminder", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
 		{ID: uuid.New(), Kind: "match_expiry", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
 		{ID: uuid.New(), Kind: "result_auto_validate", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "rating_recompute", Payload: mustJSON(t, map[string]any{"match_id": matchID, "group_id": groupID, "sport": "foosball", "format": "singles"}), Attempts: 1, MaxAttempts: 3},
+		{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
 		{ID: uuid.New(), Kind: "engagement_match_valid", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
 		{ID: uuid.New(), Kind: "engagement_confirmation", Payload: mustJSON(t, map[string]any{"match_id": matchID, "user_id": userID}), Attempts: 1, MaxAttempts: 3},
 		{ID: uuid.New(), Kind: "achievement_backfill", Payload: json.RawMessage(`{}`), Attempts: 1, MaxAttempts: 3},
@@ -152,8 +151,8 @@ func TestRunnerDispatchesAllJobKinds(t *testing.T) {
 		len(lifecycle.autoValidated) != 1 || lifecycle.autoValidated[0] != matchID {
 		t.Errorf("lifecycle calls = reminded %v expired %v auto %v", lifecycle.reminded, lifecycle.expired, lifecycle.autoValidated)
 	}
-	if rating.calls != 1 || rating.groupID != groupID || rating.sport != "foosball" || rating.format != "singles" {
-		t.Errorf("rating call = %d %v %s/%s", rating.calls, rating.groupID, rating.sport, rating.format)
+	if rating.calls != 1 || rating.matchID != matchID {
+		t.Errorf("rating call = %d %v, want match %v", rating.calls, rating.matchID, matchID)
 	}
 	if len(engagement.validCalls) != 1 || engagement.validCalls[0] != matchID ||
 		len(engagement.confirm) != 1 || engagement.confirm[0] != matchID || engagement.confirmUser[0] != userID ||
@@ -163,11 +162,11 @@ func TestRunnerDispatchesAllJobKinds(t *testing.T) {
 }
 
 func TestRunnerRetriesAndFails(t *testing.T) {
-	groupID := uuid.New()
+	matchID := uuid.New()
 	store := &fakeStore{jobs: []Job{
-		{ID: uuid.New(), Kind: "rating_recompute", Payload: mustJSON(t, map[string]any{"group_id": groupID, "sport": "foosball", "format": "singles"}), Attempts: 1, MaxAttempts: 3},
+		{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
 		{ID: uuid.New(), Kind: "unknown_kind", Payload: json.RawMessage(`{}`), Attempts: 3, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "rating_recompute", Payload: json.RawMessage(`not-json`), Attempts: 3, MaxAttempts: 3},
+		{ID: uuid.New(), Kind: "rating_apply", Payload: json.RawMessage(`not-json`), Attempts: 3, MaxAttempts: 3},
 	}}
 	rating := &fakeRating{err: errors.New("rating failed")}
 	runner := testRunner(store, rating, &fakeEngagement{}, &fakeLifecycle{})

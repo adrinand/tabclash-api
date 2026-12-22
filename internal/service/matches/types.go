@@ -21,11 +21,12 @@ const (
 	FormatSingles = "singles"
 	FormatDoubles = "doubles"
 
-	StateOpen    = "open"
-	StateExpired = "expired"
-	StatePending = "pending"
-	StateValid   = "valid"
-	StateVoided  = "voided"
+	StateOpen     = "open"
+	StateExpired  = "expired"
+	StatePending  = "pending"
+	StateDisputed = "disputed"
+	StateValid    = "valid"
+	StateVoided   = "voided"
 
 	SideA = "A"
 	SideB = "B"
@@ -37,14 +38,13 @@ const (
 	MinFoosballDuration    = 60 * time.Second
 	MinTableTennisDuration = 120 * time.Second
 
-	DefaultReminderAfter        = 6 * time.Hour
-	DefaultExpiryAfter          = 72 * time.Hour
-	DefaultAutoValidateAfter    = 24 * time.Hour
-	DisputeStatusOpen           = "open"
-	DisputeStatusResolved       = "resolved"
-	DisputeResolutionVoided     = "voided"
-	DisputeResolutionReinstated = "reinstated"
-	DisputeResolutionEdited     = "edited"
+	DefaultReminderAfter     = 6 * time.Hour
+	DefaultExpiryAfter       = 72 * time.Hour
+	DefaultAutoValidateAfter = 24 * time.Hour
+	DisputeStatusOpen        = "open"
+	DisputeStatusResolved    = "resolved"
+	DisputeResolutionValid   = "valid"
+	DisputeResolutionVoided  = "voided"
 )
 
 // Score is a match result. Final is the points for best-of-1 matches, and the
@@ -100,8 +100,8 @@ type Event struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
-// Dispute is a review flag attached to a match. It never changes match state
-// or ratings by itself.
+// Dispute records why a pending result entered the disputed state and how the
+// group owner/admin resolved it.
 type Dispute struct {
 	ID         uuid.UUID  `json:"id"`
 	MatchID    uuid.UUID  `json:"match_id"`
@@ -242,8 +242,8 @@ type DisputeResponse struct {
 	Dispute Dispute     `json:"dispute"`
 }
 
-// ResolveInput is the resolve endpoint body. Resolution is `voided` or
-// `reinstated` (also accepting `void`/`reinstate`).
+// ResolveInput is the resolve endpoint body. Resolution is `valid` or
+// `voided` (also accepting common aliases).
 type ResolveInput struct {
 	Resolution string `json:"resolution"`
 }
@@ -326,7 +326,7 @@ type DisputeTransition struct {
 	DisputeID uuid.UUID
 }
 
-// ResolveTransition is the atomic admin void/reinstate passed to the store.
+// ResolveTransition is the atomic admin dispute resolution passed to the store.
 type ResolveTransition struct {
 	MatchID    uuid.UUID
 	ActorID    uuid.UUID

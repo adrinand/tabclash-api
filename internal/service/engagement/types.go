@@ -309,7 +309,7 @@ type Store interface {
 	ListAchievementsBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]AchievementUnlock, error)
 	RecordAchievementUnlock(ctx context.Context, userID uuid.UUID, code string, now time.Time) (bool, error)
 	ListAccountMatches(ctx context.Context, userID uuid.UUID) ([]AccountMatch, error)
-	AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, matchID *uuid.UUID, achievementCode *string, createdAt time.Time) (bool, error)
+	AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error)
 	SumXP(ctx context.Context, userID uuid.UUID) (int, error)
 	SumXPEarnedBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) (int, error)
 	ListXPGains(ctx context.Context, userID uuid.UUID, limit int) ([]Gain, error)

@@ -115,20 +115,18 @@ func (s *MatchesStore) ExpireMatch(ctx context.Context, matchID uuid.UUID, now t
 
 // AutoValidateMatch moves a pending result to valid after the 24-hour default,
 // leaving confirmed_by nil so verifier credit is never fabricated, and enqueues
-// rating recomputation for rated matches plus the engagement job.
+// incremental rating application for rated matches plus the engagement job.
+// Disputed matches are not auto-validated.
 func (s *MatchesStore) AutoValidateMatch(ctx context.Context, matchID uuid.UUID, now time.Time) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var (
 			state    string
 			friendly bool
-			groupID  uuid.UUID
-			sport    string
-			format   string
 		)
 		err := db.QueryRow(ctx, `
-			SELECT state, friendly, group_id, sport, format
+			SELECT state, friendly
 			FROM matches WHERE id = $1 FOR UPDATE
-		`, matchID).Scan(&state, &friendly, &groupID, &sport, &format)
+		`, matchID).Scan(&state, &friendly)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
@@ -156,14 +154,9 @@ func (s *MatchesStore) AutoValidateMatch(ctx context.Context, matchID uuid.UUID,
 			return err
 		}
 		if !friendly {
-			if err := enqueueJob(ctx, db, "rating_recompute",
-				"rating_recompute:auto:"+matchID.String(),
-				map[string]any{
-					"match_id": matchID,
-					"group_id": groupID,
-					"sport":    sport,
-					"format":   format,
-				}, now.UTC()); err != nil {
+			if err := enqueueJob(ctx, db, "rating_apply",
+				"rating_apply:"+matchID.String(),
+				map[string]any{"match_id": matchID}, now.UTC()); err != nil {
 				return err
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/adrinand/tabclash-api/internal/service"
 	engagementsvc "github.com/adrinand/tabclash-api/internal/service/engagement"
@@ -18,7 +19,7 @@ import (
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
-func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
+func TestGroupOnlyEngagementFlow(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()
 
@@ -71,8 +72,6 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	engagementStore := store.NewEngagementStore(pool)
 	engagementService := engagementsvc.NewService(engagementStore)
 
-	// Create a rated match: the creator gets an immutable 1000 seed and reminder
-	// plus expiry jobs are queued transactionally.
 	match, err := matchesService.CreateGroupMatch(ctx, ownerID, groupID, matchessvc.CreateInput{
 		Sport: matchessvc.SportFoosball, Format: matchessvc.FormatSingles,
 	})
@@ -89,21 +88,14 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	if _, err := matchesService.Join(ctx, memberID, match.Share.Token, matchessvc.SideB); err != nil {
 		t.Fatalf("Join() error = %v", err)
 	}
-	// Backdate the lobby so the global minimum duration has elapsed.
-	execOK(t, pool, `
-		UPDATE matches SET created_at = now() - interval '2 minutes' WHERE id = $1
-	`, match.ID)
-	execOK(t, pool, `
-		UPDATE match_participants SET accepted_at = now() - interval '2 minutes' WHERE match_id = $1
-	`, match.ID)
-
+	execOK(t, pool, `UPDATE matches SET created_at = now() - interval '2 minutes' WHERE id = $1`, match.ID)
+	execOK(t, pool, `UPDATE match_participants SET accepted_at = now() - interval '2 minutes' WHERE match_id = $1`, match.ID)
 	if _, err := matchesService.SubmitResult(ctx, ownerID, match.ID, matchessvc.ResultInput{Final: []int{10, 7}}); err != nil {
 		t.Fatalf("SubmitResult() error = %v", err)
 	}
 	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'result_auto_validate'`); got != 1 {
 		t.Errorf("auto validate jobs = %d, want 1", got)
 	}
-
 	if _, err := matchesService.Confirm(ctx, memberID, match.ID); err != nil {
 		t.Fatalf("Confirm() error = %v", err)
 	}
@@ -115,35 +107,48 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	if confirmedBy != memberID || confirmedAt == nil {
 		t.Errorf("confirmed_by=%v confirmed_at=%v", confirmedBy, confirmedAt)
 	}
-	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_recompute'`); got != 1 {
+	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply'`); got != 1 {
 		t.Errorf("rating jobs = %d, want 1", got)
 	}
 	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind IN ('engagement_match_valid', 'engagement_confirmation')`); got != 2 {
 		t.Errorf("engagement jobs = %d, want 2", got)
 	}
 
-	// Replay the group rating chain: 1000 vs 1000, winner gets +20 with K=40.
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute() error = %v", err)
+	// Incremental rating application: 1000 vs 1000, winner gets +20 with K=40.
+	if err := ratingsService.Apply(ctx, match.ID); err != nil {
+		t.Fatalf("Apply() error = %v", err)
 	}
-	var ownerRating, memberRating, ownerPlayed, memberPlayed int
+	var ownerRating, memberRating, ownerPlayed, memberPlayed, ownerWins, memberWins int
+	var ownerForm, memberForm string
 	if err := pool.QueryRow(ctx, `
-		SELECT rating, matches_played FROM rating_snapshots
+		SELECT rating, matches_played, wins, recent_form FROM rating_snapshots
 		WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'
-	`, ownerID, groupID).Scan(&ownerRating, &ownerPlayed); err != nil {
+	`, ownerID, groupID).Scan(&ownerRating, &ownerPlayed, &ownerWins, &ownerForm); err != nil {
 		t.Fatalf("query owner snapshot: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `
-		SELECT rating, matches_played FROM rating_snapshots
+		SELECT rating, matches_played, wins, recent_form FROM rating_snapshots
 		WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'
-	`, memberID, groupID).Scan(&memberRating, &memberPlayed); err != nil {
+	`, memberID, groupID).Scan(&memberRating, &memberPlayed, &memberWins, &memberForm); err != nil {
 		t.Fatalf("query member snapshot: %v", err)
 	}
-	if ownerRating != 1020 || memberRating != 980 || ownerPlayed != 1 || memberPlayed != 1 {
-		t.Errorf("ratings = owner %d (%d played) member %d (%d played)", ownerRating, ownerPlayed, memberRating, memberPlayed)
+	if ownerRating != 1020 || memberRating != 980 || ownerPlayed != 1 || memberPlayed != 1 ||
+		ownerWins != 1 || memberWins != 0 || ownerForm != "W" || memberForm != "L" {
+		t.Errorf("snapshots = owner %d/%d/%d/%q member %d/%d/%d/%q",
+			ownerRating, ownerPlayed, ownerWins, ownerForm, memberRating, memberPlayed, memberWins, memberForm)
 	}
 	if got := rowCount(`SELECT count(*) FROM rating_changes WHERE group_id = $1`, groupID); got != 2 {
 		t.Errorf("rating change rows = %d, want 2", got)
+	}
+	if err := ratingsService.Apply(ctx, match.ID); err != nil {
+		t.Fatalf("Apply(replay) error = %v", err)
+	}
+	if got := rowCount(`SELECT count(*) FROM rating_changes WHERE group_id = $1`, groupID); got != 2 {
+		t.Errorf("rating changes after replay = %d, want 2", got)
+	}
+	var appliedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT rating_applied_at FROM matches WHERE id = $1`, match.ID).Scan(&appliedAt); err != nil || appliedAt == nil {
+		t.Errorf("rating_applied_at = %v, %v; want set", appliedAt, err)
 	}
 	leaderboard, err := ratingsService.Leaderboard(ctx, ownerID, groupID, "foosball", "singles")
 	if err != nil {
@@ -174,8 +179,6 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("XP(member) error = %v", err)
 	}
-	// Owner: valid 10 + win 5 + first_match 25 + first_win 25 = 65.
-	// Member: valid 10 + first_match 25 + explicit confirmation 2 = 37.
 	if ownerXP.Total != 65 || memberXP.Total != 37 {
 		t.Errorf("xp totals = owner %d member %d, want 65/37", ownerXP.Total, memberXP.Total)
 	}
@@ -190,6 +193,19 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	}
 	if got := rowCount(`SELECT count(*) FROM notifications WHERE user_id = $1 AND type = 'achievement_unlocked' AND channel = 'in_app'`, ownerID); got != 2 {
 		t.Errorf("owner achievement notifications = %d, want 2", got)
+	}
+	// Recent gains derive match_id from source_key with compact ledger rows.
+	var recentMatchID uuid.UUID
+	if err := pool.QueryRow(ctx, `
+		SELECT source_key::uuid FROM xp_ledger
+		WHERE user_id = $1 AND source_type = 'valid_match'
+		LIMIT 1
+	`, ownerID).Scan(&recentMatchID); err != nil || recentMatchID != match.ID {
+		t.Errorf("ledger valid_match source_key = %v, %v; want %v", recentMatchID, err, match.ID)
+	}
+	ownerBox, err := engagementService.XP(ctx, ownerID)
+	if err != nil || len(ownerBox.Recent) == 0 || ownerBox.Recent[0].SourceType == "" {
+		t.Errorf("recent xp gains = %+v, %v", ownerBox.Recent, err)
 	}
 
 	ownerAchievements, err := engagementService.Achievements(ctx, ownerID)
@@ -246,94 +262,16 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 		t.Fatalf("MarkNotificationRead() error = %v", err)
 	}
 
-	// A dispute is a review flag: state and ratings stay, engagement queries
-	// exclude the match while the dispute is open.
-	dispute, err := matchesService.Dispute(ctx, memberID, match.ID, matchessvc.DisputeInput{Reason: "wrong score"})
-	if err != nil {
-		t.Fatalf("Dispute() error = %v", err)
+	// Agreed results are immutable: no disputes, edits or resolutions after
+	// confirmation.
+	if _, err := matchesService.Dispute(ctx, memberID, match.ID, matchessvc.DisputeInput{Reason: "late"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Dispute(agreed) error = %v, want ErrConflict", err)
 	}
-	if dispute.Match.State != matchessvc.StateValid || dispute.Dispute.Status != matchessvc.DisputeStatusOpen {
-		t.Errorf("dispute response = %+v", dispute)
+	if _, err := matchesService.Edit(ctx, ownerID, match.ID, matchessvc.EditInput{State: strPtr(matchessvc.StateVoided)}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(agreed) error = %v, want ErrConflict", err)
 	}
-	if loaded, err := matchesService.Get(ctx, ownerID, match.ID); err != nil || loaded.State != matchessvc.StateValid || !loaded.HasOpenDispute {
-		t.Errorf("match after dispute = %+v, %v", loaded, err)
-	}
-	disputedStreak, err := engagementService.Streak(ctx, ownerID)
-	if err != nil || disputedStreak.CurrentWeekHasMatch || disputedStreak.CurrentStreak != 0 {
-		t.Errorf("streak with open dispute = %+v, %v", disputedStreak, err)
-	}
-	disputedRivalries, err := engagementService.Rivalries(ctx, ownerID, groupID, "foosball", "singles")
-	if err != nil || len(disputedRivalries.Rivals) != 0 {
-		t.Errorf("rivalries with open dispute = %+v, %v", disputedRivalries, err)
-	}
-	disputedRecap, err := engagementService.Recap(ctx, ownerID, "")
-	if err != nil || disputedRecap.HasMatches {
-		t.Errorf("recap with open dispute = %+v, %v", disputedRecap, err)
-	}
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute(disputed valid) error = %v", err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT rating FROM rating_snapshots WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'`, ownerID, groupID).Scan(&ownerRating); err != nil || ownerRating != 1020 {
-		t.Errorf("rating with open dispute = %d, %v; want 1020", ownerRating, err)
-	}
-
-	// Admin resolution to void reverses ratings only, never XP or achievements.
-	if _, err := matchesService.Resolve(ctx, ownerID, match.ID, matchessvc.ResolveInput{Resolution: "voided"}); err != nil {
-		t.Fatalf("Resolve(voided) error = %v", err)
-	}
-	if loaded, err := matchesService.Get(ctx, ownerID, match.ID); err != nil || loaded.State != matchessvc.StateVoided || loaded.HasOpenDispute {
-		t.Errorf("match after void = %+v, %v", loaded, err)
-	}
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute(voided) error = %v", err)
-	}
-	if got := rowCount(`SELECT count(*) FROM rating_snapshots WHERE group_id = $1`, groupID); got != 0 {
-		t.Errorf("snapshots after void = %d, want 0", got)
-	}
-	if got := rowCount(`SELECT count(*) FROM rating_changes WHERE group_id = $1`, groupID); got != 0 {
-		t.Errorf("rating changes after void = %d, want 0", got)
-	}
-	if afterVoidXP, err := engagementService.XP(ctx, ownerID); err != nil || afterVoidXP.Total != 65 {
-		t.Errorf("owner xp after void = %+v, %v; want unchanged 65", afterVoidXP, err)
-	}
-	if got := rowCount(`SELECT count(*) FROM user_achievements WHERE user_id = $1`, ownerID); got != 2 {
-		t.Errorf("achievements after void = %d, want permanent 2", got)
-	}
-
-	// Reinstatement restores the match and ratings.
-	if _, err := matchesService.Resolve(ctx, ownerID, match.ID, matchessvc.ResolveInput{Resolution: "reinstated"}); err != nil {
-		t.Fatalf("Resolve(reinstated) error = %v", err)
-	}
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute(reinstated) error = %v", err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT rating FROM rating_snapshots WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'`, ownerID, groupID).Scan(&ownerRating); err != nil || ownerRating != 1020 {
-		t.Errorf("rating after reinstatement = %d, %v; want 1020", ownerRating, err)
-	}
-
-	// Editing the score recomputes ratings from the new winner.
-	if _, err := matchesService.Edit(ctx, ownerID, match.ID, matchessvc.EditInput{
-		Score: &matchessvc.ResultInput{Final: []int{7, 10}},
-	}); err != nil {
-		t.Fatalf("Edit(score) error = %v", err)
-	}
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute(edited) error = %v", err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT rating FROM rating_snapshots WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'`, ownerID, groupID).Scan(&ownerRating); err != nil || ownerRating != 980 {
-		t.Errorf("owner rating after flip = %d, %v; want 980", ownerRating, err)
-	}
-	if err := pool.QueryRow(ctx, `SELECT rating FROM rating_snapshots WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'`, memberID, groupID).Scan(&memberRating); err != nil || memberRating != 1020 {
-		t.Errorf("member rating after flip = %d, %v; want 1020", memberRating, err)
-	}
-	// The edit enqueued an engagement job for the new winner: XP for the
-	// previous winner is not reversed, and the new winner earns win XP and
-	// First win based on the edited history.
-	if err := engagementService.ProcessMatchValid(ctx, match.ID); err != nil {
-		t.Fatalf("ProcessMatchValid(edited) error = %v", err)
-	}
-	if xp, err := engagementService.XP(ctx, memberID); err != nil || xp.Total != 67 {
-		t.Errorf("member xp after edited win = %+v, %v; want 67", xp, err)
+	if _, err := matchesService.Resolve(ctx, ownerID, match.ID, matchessvc.ResolveInput{Resolution: "voided"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(agreed) error = %v, want ErrConflict", err)
 	}
 
 	// Friendly matches skip rating changes but count fully for engagement.
@@ -354,12 +292,18 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	if _, err := matchesService.SubmitResult(ctx, ownerID, friendly.ID, matchessvc.ResultInput{Final: []int{11, 9}}); err != nil {
 		t.Fatalf("SubmitResult(friendly) error = %v", err)
 	}
-	ratingJobsBefore := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_recompute'`)
+	ratingJobsBefore := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply'`)
 	if _, err := matchesService.Confirm(ctx, memberID, friendly.ID); err != nil {
 		t.Fatalf("Confirm(friendly) error = %v", err)
 	}
-	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_recompute'`); got != ratingJobsBefore {
-		t.Errorf("friendly enqueued rating recompute: before %d after %d", ratingJobsBefore, got)
+	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply'`); got != ratingJobsBefore {
+		t.Errorf("friendly enqueued rating apply: before %d after %d", ratingJobsBefore, got)
+	}
+	if err := ratingsService.Apply(ctx, friendly.ID); err != nil {
+		t.Fatalf("Apply(friendly) error = %v", err)
+	}
+	if got := rowCount(`SELECT count(*) FROM rating_snapshots WHERE group_id = $1 AND sport = 'table_tennis'`, groupID); got != 0 {
+		t.Errorf("friendly produced %d rating snapshots, want 0", got)
 	}
 	if err := engagementService.ProcessMatchValid(ctx, friendly.ID); err != nil {
 		t.Fatalf("ProcessMatchValid(friendly) error = %v", err)
@@ -367,19 +311,11 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	if err := engagementService.ProcessConfirmation(ctx, friendly.ID, memberID); err != nil {
 		t.Fatalf("ProcessConfirmation(friendly) error = %v", err)
 	}
-	// Owner gains friendly valid 10 + win 5 = +15 (total 80); member gains valid
-	// 10 + explicit confirmation 2 = +12 (67 + 12 = 79).
 	if xp, err := engagementService.XP(ctx, ownerID); err != nil || xp.Total != 80 {
 		t.Errorf("owner xp after friendly = %+v, %v; want 80", xp, err)
 	}
-	if xp, err := engagementService.XP(ctx, memberID); err != nil || xp.Total != 79 {
-		t.Errorf("member xp after friendly = %+v, %v; want 79", xp, err)
-	}
-	if err := ratingsService.Recompute(ctx, groupID, "table_tennis", "singles"); err != nil {
-		t.Fatalf("Recompute(friendly) error = %v", err)
-	}
-	if got := rowCount(`SELECT count(*) FROM rating_snapshots WHERE group_id = $1 AND sport = 'table_tennis'`, groupID); got != 0 {
-		t.Errorf("friendly produced %d rating snapshots, want 0", got)
+	if xp, err := engagementService.XP(ctx, memberID); err != nil || xp.Total != 49 {
+		t.Errorf("member xp after friendly = %+v, %v; want 49", xp, err)
 	}
 	ttRivalries, err := engagementService.Rivalries(ctx, ownerID, groupID, "table_tennis", "singles")
 	if err != nil || len(ttRivalries.Rivals) != 1 || ttRivalries.Rivals[0].UserID != memberID {
@@ -387,7 +323,152 @@ func TestMVP1GroupOnlyEngagementFlow(t *testing.T) {
 	}
 }
 
-func TestMVP1GroupSeedingUsesExistingGroupRatings(t *testing.T) {
+func TestDisputeResolutionAndImmutableResults(t *testing.T) {
+	databaseURL := requireTestDatabaseURL(t)
+	ctx := context.Background()
+
+	runTern(t, databaseURL, "last")
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = ternMigrate(cleanupCtx, databaseURL, "0")
+	})
+
+	pool, err := OpenConnection(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer pool.Close()
+
+	ownerID, memberID := uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{ownerID, memberID} {
+		execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Player')`, id)
+	}
+	groupID := uuid.New()
+	rawSettings, _ := json.Marshal(groups.DefaultSettings())
+	execOK(t, pool, `INSERT INTO groups (id, created_by, name, settings) VALUES ($1, $2, 'Demo Group', $3::jsonb)`, groupID, ownerID, string(rawSettings))
+	execOK(t, pool, `INSERT INTO memberships (user_id, group_id, role) VALUES ($1, $3, 'owner'), ($2, $3, 'member')`, ownerID, memberID, groupID)
+
+	rowCount := func(query string, args ...any) int {
+		t.Helper()
+		var count int
+		if err := pool.QueryRow(ctx, query, args...).Scan(&count); err != nil {
+			t.Fatalf("count query failed: %v\nquery: %s", err, query)
+		}
+		return count
+	}
+	matchesStore := store.NewMatchesStore(pool)
+	matchesService := matchessvc.NewService(matchesStore, policy.NewPolicyService(), groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party")
+	ratingsService := ratingssvc.NewService(store.NewRatingsStore(pool))
+
+	pendingMatch := func(sport, format string) matchessvc.MatchDetail {
+		t.Helper()
+		detail, err := matchesService.CreateGroupMatch(ctx, ownerID, groupID, matchessvc.CreateInput{Sport: sport, Format: format})
+		if err != nil {
+			t.Fatalf("CreateGroupMatch() error = %v", err)
+		}
+		if _, err := matchesService.Join(ctx, memberID, detail.Share.Token, matchessvc.SideB); err != nil {
+			t.Fatalf("Join() error = %v", err)
+		}
+		execOK(t, pool, `UPDATE matches SET created_at = now() - interval '3 minutes' WHERE id = $1`, detail.ID)
+		execOK(t, pool, `UPDATE match_participants SET accepted_at = now() - interval '3 minutes' WHERE match_id = $1`, detail.ID)
+		final := []int{10, 7}
+		if sport == matchessvc.SportTableTennis {
+			final = []int{11, 7}
+		}
+		if _, err := matchesService.SubmitResult(ctx, ownerID, detail.ID, matchessvc.ResultInput{Final: final}); err != nil {
+			t.Fatalf("SubmitResult() error = %v", err)
+		}
+		return detail
+	}
+
+	// Disputed match edited by admin then resolved valid; approval applies the
+	// edited score once and makes the result terminal.
+	disputed := pendingMatch(matchessvc.SportFoosball, matchessvc.FormatSingles)
+	dispute, err := matchesService.Dispute(ctx, memberID, disputed.ID, matchessvc.DisputeInput{Reason: "score was 9-7"})
+	if err != nil {
+		t.Fatalf("Dispute() error = %v", err)
+	}
+	if dispute.Match.State != matchessvc.StateDisputed || dispute.Dispute.Status != matchessvc.DisputeStatusOpen {
+		t.Errorf("dispute = %+v", dispute)
+	}
+	if err := ratingsService.Apply(ctx, disputed.ID); err != nil {
+		t.Fatalf("Apply(disputed) error = %v", err)
+	}
+	if got := rowCount(`SELECT count(*) FROM rating_snapshots WHERE group_id = $1`, groupID); got != 0 {
+		t.Errorf("disputed snapshots = %d, want 0", got)
+	}
+	if _, err := matchesService.Edit(ctx, ownerID, disputed.ID, matchessvc.EditInput{
+		Score: &matchessvc.ResultInput{Final: []int{7, 10}},
+	}); err != nil {
+		t.Fatalf("Edit(disputed score) error = %v", err)
+	}
+	if loaded, err := matchesService.Get(ctx, ownerID, disputed.ID); err != nil || loaded.State != matchessvc.StateDisputed || loaded.Score == nil || loaded.Score.Final[1] != 10 {
+		t.Fatalf("disputed match after score edit = %+v, %v", loaded, err)
+	}
+	resolved, err := matchesService.Resolve(ctx, ownerID, disputed.ID, matchessvc.ResolveInput{Resolution: "valid"})
+	if err != nil || resolved.Match.State != matchessvc.StateValid {
+		t.Fatalf("Resolve(valid) = %+v, %v", resolved, err)
+	}
+	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply' AND payload->>'match_id' = $1`, disputed.ID.String()); got != 1 {
+		t.Errorf("rating_apply jobs after resolve = %d, want 1", got)
+	}
+	if err := ratingsService.Apply(ctx, disputed.ID); err != nil {
+		t.Fatalf("Apply(resolved) error = %v", err)
+	}
+	var ownerRating, memberRating int
+	if err := pool.QueryRow(ctx, `SELECT rating FROM rating_snapshots WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'`, ownerID, groupID).Scan(&ownerRating); err != nil {
+		t.Fatalf("query owner rating: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT rating FROM rating_snapshots WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'`, memberID, groupID).Scan(&memberRating); err != nil {
+		t.Fatalf("query member rating: %v", err)
+	}
+	if ownerRating != 980 || memberRating != 1020 {
+		t.Errorf("ratings after admin edit/valid = %d/%d, want 980/1020", ownerRating, memberRating)
+	}
+	if _, err := matchesService.Resolve(ctx, ownerID, disputed.ID, matchessvc.ResolveInput{Resolution: "voided"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(agreed) error = %v, want ErrConflict", err)
+	}
+	if _, err := matchesService.Edit(ctx, ownerID, disputed.ID, matchessvc.EditInput{State: strPtr(matchessvc.StateVoided)}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(agreed) error = %v, want ErrConflict", err)
+	}
+	if _, err := matchesService.Dispute(ctx, memberID, disputed.ID, matchessvc.DisputeInput{Reason: "late"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Dispute(agreed) error = %v, want ErrConflict", err)
+	}
+
+	// Resolving a disputed match as voided is terminal and never rated.
+	voided := pendingMatch(matchessvc.SportTableTennis, matchessvc.FormatSingles)
+	if _, err := matchesService.Dispute(ctx, memberID, voided.ID, matchessvc.DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute(void) error = %v", err)
+	}
+	response, err := matchesService.Resolve(ctx, ownerID, voided.ID, matchessvc.ResolveInput{Resolution: "voided"})
+	if err != nil || response.Match.State != matchessvc.StateVoided {
+		t.Fatalf("Resolve(voided) = %+v, %v", response, err)
+	}
+	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply' AND payload->>'match_id' = $1`, voided.ID.String()); got != 0 {
+		t.Errorf("voided match rating jobs = %d, want 0", got)
+	}
+	if err := ratingsService.Apply(ctx, voided.ID); err != nil {
+		t.Fatalf("Apply(voided) error = %v", err)
+	}
+	if got := rowCount(`SELECT count(*) FROM rating_snapshots WHERE group_id = $1 AND sport = 'table_tennis'`, groupID); got != 0 {
+		t.Errorf("voided snapshots = %d, want 0", got)
+	}
+	if _, err := matchesService.Resolve(ctx, ownerID, voided.ID, matchessvc.ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(voided) error = %v, want ErrConflict", err)
+	}
+
+	// Admin edit can finalize a pending result directly; it becomes terminal.
+	edited := pendingMatch(matchessvc.SportFoosball, matchessvc.FormatSingles)
+	if _, err := matchesService.Edit(ctx, ownerID, edited.ID, matchessvc.EditInput{State: strPtr(matchessvc.StateValid)}); err != nil {
+		t.Fatalf("Edit(pending valid) error = %v", err)
+	}
+	if _, err := matchesService.Edit(ctx, ownerID, edited.ID, matchessvc.EditInput{State: strPtr(matchessvc.StateVoided)}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Edit(agreed) error = %v, want ErrConflict", err)
+	}
+}
+
+func TestGroupSeedingUsesExistingGroupRatings(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()
 
@@ -473,7 +554,7 @@ func TestMVP1GroupSeedingUsesExistingGroupRatings(t *testing.T) {
 	}
 }
 
-func TestMVP1LifecycleAndJobsStore(t *testing.T) {
+func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()
 
@@ -495,10 +576,7 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 		execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Player')`, id)
 	}
 	groupID := uuid.New()
-	rawSettings, err := json.Marshal(groups.DefaultSettings())
-	if err != nil {
-		t.Fatalf("marshal settings: %v", err)
-	}
+	rawSettings, _ := json.Marshal(groups.DefaultSettings())
 	execOK(t, pool, `INSERT INTO groups (id, created_by, name, settings) VALUES ($1, $2, 'Demo Group', $3::jsonb)`, groupID, ownerID, string(rawSettings))
 	execOK(t, pool, `INSERT INTO memberships (user_id, group_id, role) VALUES ($1, $3, 'owner'), ($2, $3, 'member')`, ownerID, memberID, groupID)
 
@@ -513,11 +591,9 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 
 	matchesStore := store.NewMatchesStore(pool)
 	jobsStore := store.NewJobsStore(pool)
-	// Start from an empty queue so due-time assertions are deterministic.
 	execOK(t, pool, `DELETE FROM jobs`)
 	now := time.Now().UTC().Truncate(time.Second)
 
-	// Open match with reminder and expiry jobs scheduled.
 	openID := uuid.New()
 	openMatch := matchessvc.Match{
 		ID: openID, GroupID: groupID, CreatedBy: ownerID,
@@ -574,8 +650,6 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 		t.Fatalf("CompleteJob(expiry) error = %v", err)
 	}
 
-	// Auto-validation moves pending to valid without confirmed_by and queues a
-	// rating recompute plus engagement job.
 	autoID := uuid.New()
 	autoMatch := matchessvc.Match{
 		ID: autoID, GroupID: groupID, CreatedBy: ownerID,
@@ -617,7 +691,7 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 	if err != nil || loaded.State != matchessvc.StateValid || loaded.ConfirmedBy != nil || loaded.ValidAt == nil {
 		t.Errorf("auto-validated match = %+v, %v", loaded, err)
 	}
-	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_recompute' AND payload->>'match_id' = $1`, autoID.String()); got != 1 {
+	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply' AND payload->>'match_id' = $1`, autoID.String()); got != 1 {
 		t.Errorf("auto rating jobs = %d, want 1", got)
 	}
 	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'engagement_match_valid' AND payload->>'match_id' = $1`, autoID.String()); got != 1 {
@@ -625,6 +699,40 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 	}
 	if got := rowCount(`SELECT count(*) FROM match_events WHERE match_id = $1 AND type = 'auto_validated'`, autoID); got != 1 {
 		t.Errorf("auto_validated events = %d, want 1", got)
+	}
+
+	// Disputed pending results do not auto-validate; a stale auto-validation
+	// attempt is a no-op.
+	disputedID := uuid.New()
+	disputedMatch := autoMatch
+	disputedMatch.ID = disputedID
+	disputedMatch.ShareToken = "lifecycle-disputed-token"
+	disputedCreated := createdEvent
+	disputedCreated.ID = uuid.New()
+	if err := matchesStore.CreateMatch(ctx, disputedMatch, matchessvc.Participant{UserID: ownerID, Side: matchessvc.SideA, AcceptedAt: &now}, disputedCreated); err != nil {
+		t.Fatalf("CreateMatch(disputed) error = %v", err)
+	}
+	if err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
+		MatchID: disputedID, UserID: memberID, Side: matchessvc.SideB, AcceptedAt: now, EventID: uuid.New(),
+	}); err != nil {
+		t.Fatalf("JoinMatch(disputed) error = %v", err)
+	}
+	if err := matchesStore.MarkResultPending(ctx, matchessvc.ResultTransition{
+		MatchID: disputedID, UserID: ownerID, Score: matchessvc.Score{Final: []int{10, 7}},
+		SubmittedAt: submittedAt, EventID: uuid.New(), AutoValidateAt: now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("MarkResultPending(disputed) error = %v", err)
+	}
+	if _, err := matchesStore.CreateDispute(ctx, matchessvc.DisputeTransition{
+		MatchID: disputedID, UserID: memberID, Reason: "wrong", CreatedAt: autoAt, EventID: uuid.New(), DisputeID: uuid.New(),
+	}); err != nil {
+		t.Fatalf("CreateDispute() error = %v", err)
+	}
+	if err := matchesStore.AutoValidateMatch(ctx, disputedID, autoAt); err != nil {
+		t.Fatalf("AutoValidateMatch(disputed) error = %v", err)
+	}
+	if loaded, err := matchesStore.GetMatch(ctx, disputedID); err != nil || loaded.State != matchessvc.StateDisputed {
+		t.Errorf("disputed auto-validate result = %+v, %v; want disputed", loaded, err)
 	}
 
 	// The auto-validation jobs are claimable and completable in due order.
@@ -642,8 +750,8 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 			t.Fatalf("CompleteJob(auto) error = %v", err)
 		}
 	}
-	if !claimedKinds["rating_recompute"] || !claimedKinds["engagement_match_valid"] {
-		t.Errorf("claimed auto jobs = %v, want rating_recompute and engagement_match_valid", claimedKinds)
+	if !claimedKinds["rating_apply"] || !claimedKinds["engagement_match_valid"] {
+		t.Errorf("claimed auto jobs = %v, want rating_apply and engagement_match_valid", claimedKinds)
 	}
 
 	// Stale running jobs are requeued and retried with incremented attempts.
@@ -665,7 +773,7 @@ func TestMVP1LifecycleAndJobsStore(t *testing.T) {
 	}
 }
 
-func TestMVP1LeaderboardQueryAndMembership(t *testing.T) {
+func TestLeaderboardQueryAndMembership(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()
 
@@ -685,15 +793,12 @@ func TestMVP1LeaderboardQueryAndMembership(t *testing.T) {
 	alice, bob := uuid.New(), uuid.New()
 	execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Alice'), ($2, 'Bob')`, alice, bob)
 	groupID := uuid.New()
-	rawSettings, err := json.Marshal(groups.DefaultSettings())
-	if err != nil {
-		t.Fatalf("marshal settings: %v", err)
-	}
+	rawSettings, _ := json.Marshal(groups.DefaultSettings())
 	execOK(t, pool, `INSERT INTO groups (id, created_by, name, settings) VALUES ($1, $2, 'Demo Group', $3::jsonb)`, groupID, alice, string(rawSettings))
 	execOK(t, pool, `INSERT INTO memberships (user_id, group_id, role) VALUES ($1, $3, 'owner'), ($2, $3, 'member')`, alice, bob, groupID)
 
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	insertMatch := func(index int, final [2]int, friendly bool) uuid.UUID {
+	insertMatch := func(index int, final [2]int, friendly bool, state string) uuid.UUID {
 		id := uuid.New()
 		at := base.Add(time.Duration(index) * time.Hour)
 		score, _ := json.Marshal(matchessvc.Score{Final: []int{final[0], final[1]}})
@@ -701,8 +806,8 @@ func TestMVP1LeaderboardQueryAndMembership(t *testing.T) {
 			INSERT INTO matches (
 				id, group_id, created_by, submitted_by, sport, format, state, best_of,
 				score, submitted_at, valid_at, friendly, share_token, created_at
-			) VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1, $4::jsonb, $5, $5, $6, $7, $5)
-		`, id, groupID, alice, string(score), at, friendly, "leaderboard-share-"+id.String())
+			) VALUES ($1, $2, $3, $3, 'foosball', 'singles', $4, 1, $5::jsonb, $6, $6, $7, $8, $6)
+		`, id, groupID, alice, state, string(score), at, friendly, "leaderboard-share-"+id.String())
 		execOK(t, pool, `
 			INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
 			VALUES ($1, $2, 'A', true), ($1, $3, 'B', true)
@@ -713,16 +818,18 @@ func TestMVP1LeaderboardQueryAndMembership(t *testing.T) {
 	// affect ratings, leaderboard count, or form.
 	ratedID := uuid.Nil
 	for i := 0; i < 5; i++ {
-		id := insertMatch(i, [2]int{10, 5}, false)
+		id := insertMatch(i, [2]int{10, 5}, false, matchessvc.StateValid)
 		if i == 0 {
 			ratedID = id
 		}
 	}
-	friendlyID := insertMatch(5, [2]int{5, 10}, true)
+	insertMatch(5, [2]int{5, 10}, true, matchessvc.StateValid)
+	// A disputed unapplied result is also ignored by rating application.
+	disputedID := insertMatch(6, [2]int{10, 5}, false, matchessvc.StateDisputed)
 
 	ratingsService := ratingssvc.NewService(store.NewRatingsStore(pool))
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute() error = %v", err)
+	if err := ratingsService.Apply(ctx, ratedID); err != nil {
+		t.Fatalf("Apply() error = %v", err)
 	}
 	board, err := ratingsService.Leaderboard(ctx, alice, groupID, "foosball", "singles")
 	if err != nil {
@@ -743,6 +850,16 @@ func TestMVP1LeaderboardQueryAndMembership(t *testing.T) {
 		board.Entries[1].Rating >= 1000 {
 		t.Errorf("bob entry = %+v", board.Entries[1])
 	}
+	// Friendly and disputed results were excluded.
+	if got := rowCount(t, pool, `SELECT count(*) FROM rating_changes WHERE group_id = $1`, groupID); got != 10 {
+		t.Errorf("rating changes = %d, want 10 (5 matches x 2 players)", got)
+	}
+	if err := ratingsService.Apply(ctx, disputedID); err != nil {
+		t.Fatalf("Apply(disputed) error = %v", err)
+	}
+	if got := rowCount(t, pool, `SELECT count(*) FROM rating_changes WHERE group_id = $1`, groupID); got != 10 {
+		t.Errorf("rating changes after disputed apply = %d, want 10", got)
+	}
 
 	// Removed members disappear from the leaderboard and lose group access.
 	execOK(t, pool, `DELETE FROM memberships WHERE user_id = $1 AND group_id = $2`, bob, groupID)
@@ -758,25 +875,15 @@ func TestMVP1LeaderboardQueryAndMembership(t *testing.T) {
 	if err != nil || len(board.Entries) != 2 {
 		t.Errorf("leaderboard after rejoin = %+v, %v", board, err)
 	}
-
-	// An open dispute on a valid rated match does not remove it from ratings.
-	execOK(t, pool, `
-		INSERT INTO match_disputes (id, match_id, opened_by, reason)
-		VALUES ($1, $2, $3, 'review flag')
-	`, uuid.New(), ratedID, bob)
-	if err := ratingsService.Recompute(ctx, groupID, "foosball", "singles"); err != nil {
-		t.Fatalf("Recompute() error = %v", err)
-	}
-	if got := board.Entries[0].MatchesPlayed; got != 5 {
-		t.Errorf("alice matches = %d, want 5", got)
-	}
-	var friendlySnapshotCount int
-	if err := pool.QueryRow(ctx, `
-		SELECT count(*) FROM rating_changes WHERE match_id = $1
-	`, friendlyID).Scan(&friendlySnapshotCount); err != nil {
-		t.Fatalf("query friendly rating changes: %v", err)
-	}
-	if friendlySnapshotCount != 0 {
-		t.Errorf("friendly rating changes = %d, want 0", friendlySnapshotCount)
-	}
 }
+
+func rowCount(t *testing.T, pool *pgxpool.Pool, query string, args ...any) int {
+	t.Helper()
+	var count int
+	if err := pool.QueryRow(context.Background(), query, args...).Scan(&count); err != nil {
+		t.Fatalf("count query failed: %v\nquery: %s", err, query)
+	}
+	return count
+}
+
+func strPtr(value string) *string { return &value }
