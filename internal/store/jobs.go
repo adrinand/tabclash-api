@@ -40,3 +40,11 @@ func enqueueJob(ctx context.Context, db DBTX, kind, dedupeKey string, payload an
 	`, jobID, kind, key, string(raw), runAt.UTC())
 	return err
 }
+
+// nullableUUID converts a nullable UUID field into an any suitable for SQL.
+func nullableUUID(value *uuid.UUID) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
