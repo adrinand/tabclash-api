@@ -46,6 +46,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.PublicAppURL != DefaultPublicAppURL {
 		t.Errorf("PublicAppURL = %q, want %q", cfg.PublicAppURL, DefaultPublicAppURL)
 	}
+	if cfg.JobPollInterval != DefaultJobPollInterval || cfg.JobLockTimeout != DefaultJobLockTimeout ||
+		cfg.JobMaxAttempts != DefaultJobMaxAttempts || cfg.JobRetryBackoff != DefaultJobRetryBackoff ||
+		cfg.MatchReminderAfter != DefaultMatchReminderAfter || cfg.MatchExpiryAfter != DefaultMatchExpiryAfter ||
+		cfg.ResultAutoValidateAfter != DefaultResultAutoValidateAfter {
+		t.Errorf("job/timing defaults = %+v", cfg)
+	}
 	if cfg.Addr() != ":8080" {
 		t.Errorf("Addr() = %q, want :8080", cfg.Addr())
 	}
@@ -65,15 +71,22 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
-		"DATABASE_URL":             "postgres://localhost/tabclash",
-		"PORT":                     "9090",
-		"ENV":                      "prod",
-		"LOG_LEVEL":                "debug",
-		"REQUEST_TIMEOUT":          "5s",
-		"SHUTDOWN_TIMEOUT":         "20s",
-		"SESSION_TTL":              "48h",
-		"SESSION_REFRESH_INTERVAL": "30m",
-		"PUBLIC_APP_URL":           "https://app.tabclash.party/",
+		"DATABASE_URL":               "postgres://localhost/tabclash",
+		"PORT":                       "9090",
+		"ENV":                        "prod",
+		"LOG_LEVEL":                  "debug",
+		"REQUEST_TIMEOUT":            "5s",
+		"SHUTDOWN_TIMEOUT":           "20s",
+		"SESSION_TTL":                "48h",
+		"SESSION_REFRESH_INTERVAL":   "30m",
+		"PUBLIC_APP_URL":             "https://app.tabclash.party/",
+		"JOB_POLL_INTERVAL":          "2s",
+		"JOB_LOCK_TIMEOUT":           "2m",
+		"JOB_MAX_ATTEMPTS":           "5",
+		"JOB_RETRY_BACKOFF":          "15s",
+		"MATCH_REMINDER_AFTER":       "3h",
+		"MATCH_EXPIRY_AFTER":         "48h",
+		"RESULT_AUTO_VALIDATE_AFTER": "12h",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -106,6 +119,12 @@ func TestLoadOverrides(t *testing.T) {
 	if cfg.Addr() != ":9090" {
 		t.Errorf("Addr() = %q, want :9090", cfg.Addr())
 	}
+	if cfg.JobPollInterval != 2*time.Second || cfg.JobLockTimeout != 2*time.Minute ||
+		cfg.JobMaxAttempts != 5 || cfg.JobRetryBackoff != 15*time.Second ||
+		cfg.MatchReminderAfter != 3*time.Hour || cfg.MatchExpiryAfter != 48*time.Hour ||
+		cfg.ResultAutoValidateAfter != 12*time.Hour {
+		t.Errorf("job/timing overrides = %+v", cfg)
+	}
 }
 
 func TestLoadRejectsInvalidValues(t *testing.T) {
@@ -117,6 +136,9 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"SHUTDOWN_TIMEOUT":         "-1s",
 		"SESSION_TTL":              "nope",
 		"SESSION_REFRESH_INTERVAL": "0s",
+		"JOB_POLL_INTERVAL":        "nope",
+		"JOB_MAX_ATTEMPTS":         "0",
+		"MATCH_REMINDER_AFTER":     "-1h",
 	}))
 	if err == nil {
 		t.Fatal("Load() error = nil, want invalid configuration error")
@@ -132,6 +154,9 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"SHUTDOWN_TIMEOUT must be positive",
 		"SESSION_TTL must be a duration",
 		"SESSION_REFRESH_INTERVAL must be positive",
+		"JOB_POLL_INTERVAL must be a duration",
+		"JOB_MAX_ATTEMPTS must be a positive integer",
+		"MATCH_REMINDER_AFTER must be positive",
 	} {
 		if !strings.Contains(message, fragment) {
 			t.Errorf("error %q does not contain %q", message, fragment)

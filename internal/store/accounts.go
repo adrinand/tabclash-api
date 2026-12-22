@@ -48,7 +48,7 @@ func (s *AccountsStore) GetSessionUser(ctx context.Context, id []byte, now time.
 	err := s.db.QueryRow(ctx, `
 		SELECT
 			s.id, s.user_id, s.created_at, s.expires_at, s.last_seen_at,
-			u.id, u.name, u.email, u.avatar, u.leaderboard_opt_in, u.general_board_status, u.is_platform_admin
+			u.id, u.name, u.email, u.avatar, u.timezone
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.id = $1 AND s.expires_at > $2 AND u.deleted_at IS NULL
@@ -62,9 +62,7 @@ func (s *AccountsStore) GetSessionUser(ctx context.Context, id []byte, now time.
 		&resolved.User.Name,
 		&email,
 		&avatar,
-		&resolved.User.LeaderboardOptIn,
-		&resolved.User.GeneralBoardStatus,
-		&resolved.User.IsPlatformAdmin,
+		&resolved.User.Timezone,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -122,9 +120,7 @@ func scanUser(row pgx.Row) (auth.User, error) {
 		&user.Name,
 		&email,
 		&avatar,
-		&user.LeaderboardOptIn,
-		&user.GeneralBoardStatus,
-		&user.IsPlatformAdmin,
+		&user.Timezone,
 	)
 	if err != nil {
 		return auth.User{}, err
@@ -140,10 +136,10 @@ func scanUser(row pgx.Row) (auth.User, error) {
 	return user, nil
 }
 
-// GetAccount loads the user and linked identities, without placement progress.
+// GetAccount loads the user and linked identities.
 func (s *AccountsStore) GetAccount(ctx context.Context, userID uuid.UUID) (auth.User, []auth.Identity, error) {
 	user, err := scanUser(s.db.QueryRow(ctx, `
-		SELECT id, name, email, avatar, leaderboard_opt_in, general_board_status, is_platform_admin
+		SELECT id, name, email, avatar, timezone
 		FROM users
 		WHERE id = $1 AND deleted_at IS NULL
 	`, userID))
@@ -176,14 +172,13 @@ func (s *AccountsStore) GetAccount(ctx context.Context, userID uuid.UUID) (auth.
 	return user, identities, nil
 }
 
-// UpdateLeaderboardOptIn persists only the user's opt-in flag. It never
-// touches rating rows or triggers a rating recompute.
-func (s *AccountsStore) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) error {
+// UpdateTimezone persists the user's IANA timezone for local weekly boundaries.
+func (s *AccountsStore) UpdateTimezone(ctx context.Context, userID uuid.UUID, timezone string) error {
 	tag, err := s.db.Exec(ctx, `
 		UPDATE users
-		SET leaderboard_opt_in = $2
+		SET timezone = $2
 		WHERE id = $1 AND deleted_at IS NULL
-	`, userID, optIn)
+	`, userID, timezone)
 	if err != nil {
 		return err
 	}
@@ -196,7 +191,7 @@ func (s *AccountsStore) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.
 // FindUserByIdentity returns the user linked to provider+subject.
 func (s *AccountsStore) FindUserByIdentity(ctx context.Context, provider, subject string) (auth.User, bool, error) {
 	user, err := scanUser(s.db.QueryRow(ctx, `
-		SELECT u.id, u.name, u.email, u.avatar, u.leaderboard_opt_in, u.general_board_status, u.is_platform_admin
+		SELECT u.id, u.name, u.email, u.avatar, u.timezone
 		FROM identities i
 		JOIN users u ON u.id = i.user_id
 		WHERE i.provider = $1 AND i.subject = $2 AND u.deleted_at IS NULL
@@ -213,7 +208,7 @@ func (s *AccountsStore) FindUserByIdentity(ctx context.Context, provider, subjec
 // FindUserByEmail returns the non-deleted user with email.
 func (s *AccountsStore) FindUserByEmail(ctx context.Context, email string) (auth.User, bool, error) {
 	user, err := scanUser(s.db.QueryRow(ctx, `
-		SELECT id, name, email, avatar, leaderboard_opt_in, general_board_status, is_platform_admin
+		SELECT id, name, email, avatar, timezone
 		FROM users
 		WHERE lower(email) = lower($1) AND deleted_at IS NULL
 	`, email))

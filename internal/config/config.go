@@ -12,14 +12,21 @@ import (
 )
 
 const (
-	DefaultPort                   = 8080
-	DefaultEnv                    = "dev"
-	DefaultLogLevel               = "info"
-	DefaultRequestTimeout         = 10 * time.Second
-	DefaultShutdownTimeout        = 10 * time.Second
-	DefaultSessionTTL             = 720 * time.Hour
-	DefaultSessionRefreshInterval = time.Hour
-	DefaultPublicAppURL           = "https://tabclash.party"
+	DefaultPort                    = 8080
+	DefaultEnv                     = "dev"
+	DefaultLogLevel                = "info"
+	DefaultRequestTimeout          = 10 * time.Second
+	DefaultShutdownTimeout         = 10 * time.Second
+	DefaultSessionTTL              = 720 * time.Hour
+	DefaultSessionRefreshInterval  = time.Hour
+	DefaultPublicAppURL            = "https://tabclash.party"
+	DefaultJobPollInterval         = 5 * time.Second
+	DefaultJobLockTimeout          = 5 * time.Minute
+	DefaultJobMaxAttempts          = 10
+	DefaultJobRetryBackoff         = 30 * time.Second
+	DefaultMatchReminderAfter      = 6 * time.Hour
+	DefaultMatchExpiryAfter        = 72 * time.Hour
+	DefaultResultAutoValidateAfter = 24 * time.Hour
 )
 
 // OIDCConfig holds one OIDC identity provider's settings.
@@ -37,17 +44,24 @@ func (c OIDCConfig) Enabled() bool {
 
 // Config holds the API configuration loaded from environment variables.
 type Config struct {
-	DatabaseURL            string
-	Port                   int
-	Env                    string
-	LogLevel               slog.Level
-	RequestTimeout         time.Duration
-	ShutdownTimeout        time.Duration
-	SessionTTL             time.Duration
-	SessionRefreshInterval time.Duration
-	PublicAppURL           string
-	GoogleOIDC             OIDCConfig
-	SlackOIDC              OIDCConfig
+	DatabaseURL             string
+	Port                    int
+	Env                     string
+	LogLevel                slog.Level
+	RequestTimeout          time.Duration
+	ShutdownTimeout         time.Duration
+	SessionTTL              time.Duration
+	SessionRefreshInterval  time.Duration
+	PublicAppURL            string
+	GoogleOIDC              OIDCConfig
+	SlackOIDC               OIDCConfig
+	JobPollInterval         time.Duration
+	JobLockTimeout          time.Duration
+	JobMaxAttempts          int
+	JobRetryBackoff         time.Duration
+	MatchReminderAfter      time.Duration
+	MatchExpiryAfter        time.Duration
+	ResultAutoValidateAfter time.Duration
 }
 
 // LoadFromEnv loads configuration from the process environment.
@@ -61,15 +75,22 @@ type lookupFunc = func(string) string
 // and reports every invalid value at once.
 func Load(getenv lookupFunc) (Config, error) {
 	cfg := Config{
-		DatabaseURL:            strings.TrimSpace(getenv("DATABASE_URL")),
-		Port:                   DefaultPort,
-		Env:                    DefaultEnv,
-		LogLevel:               slog.LevelInfo,
-		RequestTimeout:         DefaultRequestTimeout,
-		ShutdownTimeout:        DefaultShutdownTimeout,
-		SessionTTL:             DefaultSessionTTL,
-		SessionRefreshInterval: DefaultSessionRefreshInterval,
-		PublicAppURL:           DefaultPublicAppURL,
+		DatabaseURL:             strings.TrimSpace(getenv("DATABASE_URL")),
+		Port:                    DefaultPort,
+		Env:                     DefaultEnv,
+		LogLevel:                slog.LevelInfo,
+		RequestTimeout:          DefaultRequestTimeout,
+		ShutdownTimeout:         DefaultShutdownTimeout,
+		SessionTTL:              DefaultSessionTTL,
+		SessionRefreshInterval:  DefaultSessionRefreshInterval,
+		PublicAppURL:            DefaultPublicAppURL,
+		JobPollInterval:         DefaultJobPollInterval,
+		JobLockTimeout:          DefaultJobLockTimeout,
+		JobMaxAttempts:          DefaultJobMaxAttempts,
+		JobRetryBackoff:         DefaultJobRetryBackoff,
+		MatchReminderAfter:      DefaultMatchReminderAfter,
+		MatchExpiryAfter:        DefaultMatchExpiryAfter,
+		ResultAutoValidateAfter: DefaultResultAutoValidateAfter,
 	}
 
 	var problems []string
@@ -134,6 +155,22 @@ func Load(getenv lookupFunc) (Config, error) {
 	cfg.ShutdownTimeout = parseDuration("SHUTDOWN_TIMEOUT", DefaultShutdownTimeout)
 	cfg.SessionTTL = parseDuration("SESSION_TTL", DefaultSessionTTL)
 	cfg.SessionRefreshInterval = parseDuration("SESSION_REFRESH_INTERVAL", DefaultSessionRefreshInterval)
+	cfg.JobPollInterval = parseDuration("JOB_POLL_INTERVAL", DefaultJobPollInterval)
+	cfg.JobLockTimeout = parseDuration("JOB_LOCK_TIMEOUT", DefaultJobLockTimeout)
+	cfg.JobRetryBackoff = parseDuration("JOB_RETRY_BACKOFF", DefaultJobRetryBackoff)
+	cfg.MatchReminderAfter = parseDuration("MATCH_REMINDER_AFTER", DefaultMatchReminderAfter)
+	cfg.MatchExpiryAfter = parseDuration("MATCH_EXPIRY_AFTER", DefaultMatchExpiryAfter)
+	cfg.ResultAutoValidateAfter = parseDuration("RESULT_AUTO_VALIDATE_AFTER", DefaultResultAutoValidateAfter)
+
+	if raw := strings.TrimSpace(getenv("JOB_MAX_ATTEMPTS")); raw != "" {
+		attempts, err := strconv.Atoi(raw)
+		switch {
+		case err != nil || attempts < 1:
+			problems = append(problems, fmt.Sprintf("JOB_MAX_ATTEMPTS must be a positive integer, got %q", raw))
+		default:
+			cfg.JobMaxAttempts = attempts
+		}
+	}
 
 	if cfg.SessionRefreshInterval >= cfg.SessionTTL {
 		problems = append(problems, "SESSION_REFRESH_INTERVAL must be less than SESSION_TTL")

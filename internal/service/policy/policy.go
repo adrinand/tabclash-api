@@ -12,10 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// CountedResultDisputeWindow is how long opposing players may dispute a match
-// after it became valid.
-const CountedResultDisputeWindow = 7 * 24 * time.Hour
-
 // DenyReason identifies why a Decision denied access.
 type DenyReason uint8
 
@@ -57,8 +53,7 @@ func NewPolicyService() *PolicyService { return &PolicyService{} }
 
 // Actor is the authenticated user performing an action.
 type Actor struct {
-	UserID          uuid.UUID
-	IsPlatformAdmin bool
+	UserID uuid.UUID
 }
 
 func (a Actor) authenticated() bool { return a.UserID != uuid.Nil }
@@ -112,21 +107,11 @@ func (s Side) valid() bool { return s == SideA || s == SideB }
 type MatchState string
 
 const (
-	MatchStateOpen     MatchState = "open"
-	MatchStateExpired  MatchState = "expired"
-	MatchStatePending  MatchState = "pending"
-	MatchStateValid    MatchState = "valid"
-	MatchStateDisputed MatchState = "disputed"
-	MatchStateVoided   MatchState = "voided"
-)
-
-// GeneralBoardStatus is a player's general leaderboard visibility state.
-type GeneralBoardStatus string
-
-const (
-	GeneralBoardEligible GeneralBoardStatus = "eligible"
-	GeneralBoardHidden   GeneralBoardStatus = "hidden"
-	GeneralBoardBanned   GeneralBoardStatus = "banned"
+	MatchStateOpen    MatchState = "open"
+	MatchStateExpired MatchState = "expired"
+	MatchStatePending MatchState = "pending"
+	MatchStateValid   MatchState = "valid"
+	MatchStateVoided  MatchState = "voided"
 )
 
 // Participant is a player in a match.
@@ -138,7 +123,7 @@ type Participant struct {
 // Match is the authorization-relevant view of a match.
 type Match struct {
 	ID           uuid.UUID
-	GroupID      *uuid.UUID // nil for a general match with no owning group
+	GroupID      uuid.UUID
 	SubmittedBy  *uuid.UUID
 	State        MatchState
 	Participants []Participant
@@ -307,15 +292,6 @@ func (p *PolicyService) CanCreateMatch(actorID, groupID uuid.UUID, membership *M
 	}
 }
 
-// CanCreateGeneralMatch allows any authenticated user to create a general
-// match with no owning group.
-func (p *PolicyService) CanCreateGeneralMatch(actor Actor) Decision {
-	if !actor.authenticated() {
-		return Deny(DenyUnauthenticated)
-	}
-	return Allow()
-}
-
 // CanViewMatch allows a participant or a member of the match's group to view it.
 func (p *PolicyService) CanViewMatch(actorID uuid.UUID, match Match, membership *Membership) Decision {
 	if actorID == uuid.Nil {
@@ -324,7 +300,7 @@ func (p *PolicyService) CanViewMatch(actorID uuid.UUID, match Match, membership 
 	if IsParticipant(match, actorID) {
 		return Allow()
 	}
-	if match.GroupID != nil && membership != nil && membership.belongsTo(actorID, *match.GroupID) {
+	if membership != nil && membership.belongsTo(actorID, match.GroupID) {
 		return Allow()
 	}
 	return Deny(DenyNotFound)
@@ -335,17 +311,13 @@ func (p *PolicyService) CanShareMatch(actorID uuid.UUID, match Match, membership
 	return p.CanViewMatch(actorID, match, membership)
 }
 
-// CanJoinSharedMatch allows any authenticated user to claim an open slot on a
-// general match. A group match accepts only current members of its group;
-// non-members are forbidden. Slot availability and state are separate checks.
+// CanJoinSharedMatch allows a current member of the match's group to claim an
+// open slot. Slot availability and state are separate checks.
 func (p *PolicyService) CanJoinSharedMatch(actor Actor, match Match, membership *Membership) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
 	}
-	if match.GroupID == nil {
-		return Allow()
-	}
-	if membership != nil && membership.belongsTo(actor.UserID, *match.GroupID) {
+	if membership != nil && membership.belongsTo(actor.UserID, match.GroupID) {
 		return Allow()
 	}
 	return Deny(DenyForbidden)
@@ -378,22 +350,14 @@ func (p *PolicyService) CanConfirmResult(actorID uuid.UUID, match Match) Decisio
 	return Allow()
 }
 
-// CanDisputeResult allows an opposing player to dispute a pending result or a
-// valid result within the 7-day counted-result window.
-func (p *PolicyService) CanDisputeResult(actorID uuid.UUID, match Match, now time.Time) Decision {
+// CanDisputeResult allows an opposing player to open a dispute flag on a
+// pending or valid result. A dispute never changes the match state or ratings.
+func (p *PolicyService) CanDisputeResult(actorID uuid.UUID, match Match) Decision {
 	if decision := p.CanConfirmResult(actorID, match); !decision.Allowed() {
 		return decision
 	}
-	if now.IsZero() {
-		return Deny(DenyForbidden)
-	}
 	switch match.State {
-	case MatchStatePending:
-		return Allow()
-	case MatchStateValid:
-		if match.ValidAt == nil || now.After(match.ValidAt.Add(CountedResultDisputeWindow)) {
-			return Deny(DenyForbidden)
-		}
+	case MatchStatePending, MatchStateValid:
 		return Allow()
 	default:
 		return Deny(DenyForbidden)
@@ -401,15 +365,12 @@ func (p *PolicyService) CanDisputeResult(actorID uuid.UUID, match Match, now tim
 }
 
 // CanResolveGroupMatch allows an admin or owner of the match's owning group to
-// resolve, void, reinstate, or edit a group match.
+// resolve, void, reinstate, or edit the group match.
 func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membership *Membership) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
 	}
-	if match.GroupID == nil {
-		return Deny(DenyNotFound)
-	}
-	if membership == nil || !membership.belongsTo(actor.UserID, *match.GroupID) {
+	if match.GroupID == uuid.Nil || membership == nil || !membership.belongsTo(actor.UserID, match.GroupID) {
 		return Deny(DenyNotFound)
 	}
 	if !membership.Role.canManageGroup() {
@@ -418,63 +379,15 @@ func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membershi
 	return Allow()
 }
 
-// CanResolveGeneralMatch allows a platform owner to resolve a general match.
-// Non-platform-owners get 404, like other platform-only actions.
-func (p *PolicyService) CanResolveGeneralMatch(actor Actor, match Match) Decision {
-	if !actor.authenticated() {
-		return Deny(DenyUnauthenticated)
-	}
-	if match.GroupID != nil {
-		return Deny(DenyNotFound)
-	}
-	if !actor.IsPlatformAdmin {
-		return Deny(DenyNotFound)
-	}
-	return Allow()
-}
-
-// CanResolveMatch allows a group admin/owner to resolve a group match, or a
-// platform owner to resolve a general match.
+// CanResolveMatch allows a group admin/owner to resolve or edit a group match.
 func (p *PolicyService) CanResolveMatch(actor Actor, match Match, membership *Membership) Decision {
-	if match.GroupID != nil {
-		return p.CanResolveGroupMatch(actor, match, membership)
-	}
-	return p.CanResolveGeneralMatch(actor, match)
+	return p.CanResolveGroupMatch(actor, match, membership)
 }
 
-// CanEditMatch allows an admin/owner (group match) or platform owner
-// (general match) to edit scores and state. Participants never change.
+// CanEditMatch allows a group admin/owner to edit scores and state. Participants
+// never change.
 func (p *PolicyService) CanEditMatch(actor Actor, match Match, membership *Membership) Decision {
-	return p.CanResolveMatch(actor, match, membership)
-}
-
-// CanPerformPlatformAction allows platform owners and returns 404 to everyone
-// else so platform routes do not reveal their existence.
-func (p *PolicyService) CanPerformPlatformAction(actor Actor) Decision {
-	if !actor.authenticated() {
-		return Deny(DenyUnauthenticated)
-	}
-	if !actor.IsPlatformAdmin {
-		return Deny(DenyNotFound)
-	}
-	return Allow()
-}
-
-// CanExcludeMatchFromGeneral allows a platform owner to exclude a match from
-// general ratings.
-func (p *PolicyService) CanExcludeMatchFromGeneral(actor Actor) Decision {
-	return p.CanPerformPlatformAction(actor)
-}
-
-// CanSetGeneralBoardStatus allows a platform owner to hide or ban a player from
-// the general board.
-func (p *PolicyService) CanSetGeneralBoardStatus(actor Actor) Decision {
-	return p.CanPerformPlatformAction(actor)
-}
-
-// CanReviewFraudFlags allows a platform owner to review fraud flags.
-func (p *PolicyService) CanReviewFraudFlags(actor Actor) Decision {
-	return p.CanPerformPlatformAction(actor)
+	return p.CanResolveGroupMatch(actor, match, membership)
 }
 
 // CanManageGroup allows an admin or owner to manage settings, invites, and the
@@ -603,36 +516,6 @@ func (p *PolicyService) CanViewProfileGroupStats(actorID, targetID uuid.UUID, me
 		return Allow()
 	}
 	return Deny(DenyNotFound)
-}
-
-// CanSeeGeneralRating allows the player or a co-player to see the general rating
-// number once placement is complete, provided the target is not hidden or
-// banned from the general board. Outsiders get 404; hidden/banned or incomplete
-// placement returns 403.
-func (p *PolicyService) CanSeeGeneralRating(actorID, targetID uuid.UUID, placementComplete bool, status GeneralBoardStatus, memberships []Membership, matches []Match) Decision {
-	if actorID == uuid.Nil {
-		return Deny(DenyUnauthenticated)
-	}
-	if targetID == uuid.Nil {
-		return Deny(DenyNotFound)
-	}
-	relationship := RelationshipBetween(actorID, targetID, memberships, matches)
-	if !relationship.Self && !relationship.CoPlayer {
-		return Deny(DenyNotFound)
-	}
-	if status != GeneralBoardEligible {
-		return Deny(DenyForbidden)
-	}
-	if !placementComplete {
-		return Deny(DenyForbidden)
-	}
-	return Allow()
-}
-
-// CanAppearOnGeneralLeaderboard reports whether a player satisfies the opt-in,
-// placement, and general-board visibility gates.
-func (p *PolicyService) CanAppearOnGeneralLeaderboard(optIn, placementComplete bool, status GeneralBoardStatus) bool {
-	return optIn && placementComplete && status == GeneralBoardEligible
 }
 
 // CanDeleteOwnAccount allows a user to delete only their own account. Fresh

@@ -21,6 +21,9 @@ var (
 	ErrConflict = errors.New("conflict")
 	// ErrUnavailable means a dependency or feature is unavailable.
 	ErrUnavailable = errors.New("service unavailable")
+	// ErrMatchTooShort means a result was submitted before the minimum match
+	// duration since the latest lobby join elapsed.
+	ErrMatchTooShort = errors.New("match too short")
 )
 
 // PolicyError maps a policy denial to the shared service error that transport

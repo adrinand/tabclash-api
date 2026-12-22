@@ -87,7 +87,7 @@ func TestMatchesStoreLifecycle(t *testing.T) {
 	groupMatchID := uuid.New()
 	groupMatch := matches.Match{
 		ID:         groupMatchID,
-		GroupID:    &groupID,
+		GroupID:    groupID,
 		CreatedBy:  ownerID,
 		Sport:      matches.SportFoosball,
 		Format:     matches.FormatDoubles,
@@ -116,7 +116,7 @@ func TestMatchesStoreLifecycle(t *testing.T) {
 
 	loaded, err := matchesStore.GetMatch(ctx, groupMatchID)
 	if err != nil || loaded.ShareToken != "group-share-token" || loaded.BestOf != 3 || loaded.State != matches.StateOpen ||
-		!loaded.CreatedAt.Equal(now) || loaded.GroupID == nil || *loaded.GroupID != groupID {
+		!loaded.CreatedAt.Equal(now) || loaded.GroupID != groupID {
 		t.Fatalf("GetMatch() = %+v, %v", loaded, err)
 	}
 	byToken, err := matchesStore.GetMatchByShareToken(ctx, "group-share-token")
@@ -252,57 +252,13 @@ func TestMatchesStoreLifecycle(t *testing.T) {
 		t.Errorf("JoinMatch(pending match) error = %v, want ErrConflict", err)
 	}
 
-	// General match: no owning group; participant snapshot is false.
-	generalMatchID := uuid.New()
-	generalToken := "general-share-token"
-	generalMatch := matches.Match{
-		ID:         generalMatchID,
-		CreatedBy:  outsiderID,
-		Sport:      matches.SportTableTennis,
-		Format:     matches.FormatSingles,
-		State:      matches.StateOpen,
-		BestOf:     1,
-		CreatedAt:  now.Add(3 * time.Minute),
-		ShareToken: generalToken,
-	}
-	generalCreator := matches.Participant{UserID: outsiderID, Side: matches.SideA, AcceptedAt: &now}
-	generalEvent := matches.Event{
-		ID:        uuid.New(),
-		Type:      "created",
-		ActorID:   &outsiderID,
-		Data:      json.RawMessage(`{}`),
-		CreatedAt: now.Add(3 * time.Minute),
-	}
-	if err := matchesStore.CreateMatch(ctx, generalMatch, generalCreator, generalEvent); err != nil {
-		t.Fatalf("CreateMatch(general) error = %v", err)
-	}
-	participants, err = matchesStore.ListParticipants(ctx, []uuid.UUID{generalMatchID})
-	if err != nil || len(participants[generalMatchID]) != 1 || participants[generalMatchID][0].GroupMemberAtPlay {
-		t.Fatalf("general participant snapshot = %+v, %v", participants, err)
-	}
-	if err := matchesStore.JoinMatch(ctx, matches.JoinInput{
-		MatchID: generalMatchID, UserID: ownerID, Side: matches.SideB,
-		AcceptedAt: now.Add(4 * time.Minute), EventID: uuid.New(),
-	}); err != nil {
-		t.Fatalf("JoinMatch(owner general) error = %v", err)
-	}
-	participants, err = matchesStore.ListParticipants(ctx, []uuid.UUID{generalMatchID})
-	if err != nil || len(participants[generalMatchID]) != 2 {
-		t.Fatalf("general participants after join = %+v, %v", participants, err)
-	}
-	for _, participant := range participants[generalMatchID] {
-		if participant.GroupMemberAtPlay {
-			t.Errorf("general participant %v has group_member_at_play = true", participant.UserID)
-		}
-	}
-
-	// Group list filters, keyset cursor, and exclusion of general matches.
+	// Group list filters and keyset cursor.
 	page, err := matchesStore.ListGroupMatches(ctx, groupID, matches.ListQuery{Limit: 1})
 	if err != nil || len(page) != 1 || page[0].ID != groupMatchID {
 		t.Fatalf("ListGroupMatches(limit 1) = %+v, %v", page, err)
 	}
 	page, err = matchesStore.ListGroupMatches(ctx, groupID, matches.ListQuery{Limit: 10})
-	if err != nil || len(page) != 1 || page[0].GroupID == nil || *page[0].GroupID != groupID {
+	if err != nil || len(page) != 1 || page[0].GroupID != groupID {
 		t.Fatalf("ListGroupMatches() = %+v, %v", page, err)
 	}
 	page, err = matchesStore.ListGroupMatches(ctx, groupID, matches.ListQuery{Limit: 10, Sport: matches.SportTableTennis})
@@ -323,21 +279,21 @@ func TestMatchesStoreLifecycle(t *testing.T) {
 		t.Fatalf("ListGroupMatches(cursor past match) = %+v, %v, want empty", page, err)
 	}
 
-	// /me matches includes group and general matches for the caller.
+	// /me matches includes group matches for the caller.
 	myMatches, err := matchesStore.ListUserMatches(ctx, ownerID, matches.ListQuery{Limit: 10})
-	if err != nil || len(myMatches) != 2 || myMatches[0].ID != generalMatchID || myMatches[1].ID != groupMatchID {
+	if err != nil || len(myMatches) != 1 || myMatches[0].ID != groupMatchID {
 		t.Fatalf("ListUserMatches(owner) = %+v, %v", myMatches, err)
 	}
 	myMatches, err = matchesStore.ListUserMatches(ctx, outsiderID, matches.ListQuery{Limit: 10})
-	if err != nil || len(myMatches) != 2 || myMatches[0].ID != generalMatchID || myMatches[1].ID != groupMatchID {
+	if err != nil || len(myMatches) != 1 || myMatches[0].ID != groupMatchID {
 		t.Fatalf("ListUserMatches(outsider) = %+v, %v", myMatches, err)
 	}
-	myMatches, err = matchesStore.ListUserMatches(ctx, ownerID, matches.ListQuery{Limit: 1})
-	if err != nil || len(myMatches) != 1 || myMatches[0].ID != generalMatchID {
-		t.Fatalf("ListUserMatches(limit 1) = %+v, %v", myMatches, err)
+	myMatches, err = matchesStore.ListUserMatches(ctx, memberID, matches.ListQuery{Limit: 1})
+	if err != nil || len(myMatches) != 1 || myMatches[0].ID != groupMatchID {
+		t.Fatalf("ListUserMatches(member) = %+v, %v", myMatches, err)
 	}
-	generalTime := now.Add(3 * time.Minute)
-	myMatches, err = matchesStore.ListUserMatches(ctx, ownerID, matches.ListQuery{Limit: 10, CursorTime: &generalTime, CursorID: &generalMatchID})
+	futureTime := now.Add(3 * time.Minute)
+	myMatches, err = matchesStore.ListUserMatches(ctx, ownerID, matches.ListQuery{Limit: 10, CursorTime: &futureTime, CursorID: &groupMatchID})
 	if err != nil || len(myMatches) != 1 || myMatches[0].ID != groupMatchID {
 		t.Fatalf("ListUserMatches(cursor) = %+v, %v", myMatches, err)
 	}

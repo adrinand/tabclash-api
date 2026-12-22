@@ -4,13 +4,15 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"io"
+	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
@@ -26,14 +28,8 @@ type AccountsStore interface {
 	DeleteSession(ctx context.Context, id []byte) error
 	DeleteSessionsForUser(ctx context.Context, userID uuid.UUID) error
 	GetAccount(ctx context.Context, userID uuid.UUID) (User, []Identity, error)
-	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) error
+	UpdateTimezone(ctx context.Context, userID uuid.UUID, timezone string) error
 	DeleteAccount(ctx context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error
-}
-
-// PlacementService is the placement progress behavior consumed by account
-// views.
-type PlacementService interface {
-	Progress(ctx context.Context, userID uuid.UUID) ([]placement.PlacementProgress, error)
 }
 
 // PolicyService is the authorization behavior consumed by auth services.
@@ -50,7 +46,6 @@ type SessionService interface {
 // Service manages sessions and account operations.
 type Service struct {
 	accounts        AccountsStore
-	placement       PlacementService
 	policy          PolicyService
 	sessionTTL      time.Duration
 	refreshInterval time.Duration
@@ -60,10 +55,9 @@ type Service struct {
 
 // NewService constructs a Service with its dependencies, session lifetime, and
 // sliding-refresh interval.
-func NewService(accounts AccountsStore, placement PlacementService, policyService PolicyService, sessionTTL, refreshInterval time.Duration) *Service {
+func NewService(accounts AccountsStore, policyService PolicyService, sessionTTL, refreshInterval time.Duration) *Service {
 	return &Service{
 		accounts:        accounts,
-		placement:       placement,
 		policy:          policyService,
 		sessionTTL:      sessionTTL,
 		refreshInterval: refreshInterval,
@@ -136,33 +130,38 @@ func (s *Service) LogoutAll(ctx context.Context, userID uuid.UUID) error {
 	return s.accounts.DeleteSessionsForUser(ctx, userID)
 }
 
-// Me loads the current user, linked identities, and placement progress.
+// Me loads the current user, linked identities, and display timezone.
 func (s *Service) Me(ctx context.Context, userID uuid.UUID) (Me, error) {
 	user, identities, err := s.accounts.GetAccount(ctx, userID)
 	if err != nil {
 		return Me{}, err
 	}
-	placement, err := s.placement.Progress(ctx, userID)
-	if err != nil {
-		return Me{}, err
-	}
 	return Me{
-		ID:                 user.ID,
-		Name:               user.Name,
-		Email:              user.Email,
-		Avatar:             user.Avatar,
-		Identities:         identities,
-		LeaderboardOptIn:   user.LeaderboardOptIn,
-		GeneralBoardStatus: user.GeneralBoardStatus,
-		IsPlatformAdmin:    user.IsPlatformAdmin,
-		Placement:          placement,
+		ID:         user.ID,
+		Name:       user.Name,
+		Email:      user.Email,
+		Avatar:     user.Avatar,
+		Identities: identities,
+		Timezone:   user.Timezone,
 	}, nil
 }
 
-// UpdateLeaderboardOptIn persists the opt-in flag without touching ratings
-// and returns the updated account view.
-func (s *Service) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (Me, error) {
-	if err := s.accounts.UpdateLeaderboardOptIn(ctx, userID, optIn); err != nil {
+// UpdateTimezone validates an IANA timezone name and persists it for weekly
+// streak and recap boundaries. An empty timezone falls back to UTC.
+func (s *Service) UpdateTimezone(ctx context.Context, userID uuid.UUID, timezone string) (Me, error) {
+	timezone = strings.TrimSpace(timezone)
+	if timezone == "" {
+		timezone = "UTC"
+	}
+	if len(timezone) > 100 || timezone == "Local" {
+		return Me{}, fmt.Errorf("%w: invalid timezone", service.ErrValidation)
+	}
+	location, err := time.LoadLocation(timezone)
+	if err != nil || location == nil {
+		return Me{}, fmt.Errorf("%w: invalid timezone", service.ErrValidation)
+	}
+	timezone = location.String()
+	if err := s.accounts.UpdateTimezone(ctx, userID, timezone); err != nil {
 		return Me{}, err
 	}
 	return s.Me(ctx, userID)

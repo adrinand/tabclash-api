@@ -17,7 +17,6 @@ import (
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service"
 	"github.com/adrinand/tabclash-api/internal/service/auth"
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
 
 type fakeAccounts struct {
@@ -30,11 +29,11 @@ type fakeAccounts struct {
 	logoutErr        error
 	logoutAllUserIDs []uuid.UUID
 	logoutAllErr     error
-	optInCalls       []struct {
-		userID uuid.UUID
-		optIn  bool
+	timezoneCalls    []struct {
+		userID   uuid.UUID
+		timezone string
 	}
-	optInErr    error
+	timezoneErr error
 	deleteCalls []struct {
 		userID           uuid.UUID
 		sessionCreatedAt time.Time
@@ -67,16 +66,16 @@ func (f *fakeAccounts) Me(_ context.Context, _ uuid.UUID) (auth.Me, error) {
 	return f.me, nil
 }
 
-func (f *fakeAccounts) UpdateLeaderboardOptIn(_ context.Context, userID uuid.UUID, optIn bool) (auth.Me, error) {
-	f.optInCalls = append(f.optInCalls, struct {
-		userID uuid.UUID
-		optIn  bool
-	}{userID: userID, optIn: optIn})
-	if f.optInErr != nil {
-		return auth.Me{}, f.optInErr
+func (f *fakeAccounts) UpdateTimezone(_ context.Context, userID uuid.UUID, timezone string) (auth.Me, error) {
+	f.timezoneCalls = append(f.timezoneCalls, struct {
+		userID   uuid.UUID
+		timezone string
+	}{userID: userID, timezone: timezone})
+	if f.timezoneErr != nil {
+		return auth.Me{}, f.timezoneErr
 	}
 	me := f.me
-	me.LeaderboardOptIn = optIn
+	me.Timezone = timezone
 	return me, nil
 }
 
@@ -132,17 +131,12 @@ func sampleAuthState() (uuid.UUID, []byte, auth.AuthState) {
 
 func sampleMe() auth.Me {
 	return auth.Me{
-		ID:                 uuid.MustParse("01900000-0000-7000-8000-000000000001"),
-		Name:               "Ana",
-		Email:              stringPtr("ana@example.com"),
-		Avatar:             nil,
-		Identities:         []auth.Identity{{Provider: "google"}, {Provider: "slack"}},
-		LeaderboardOptIn:   false,
-		GeneralBoardStatus: "eligible",
-		IsPlatformAdmin:    false,
-		Placement: []placement.PlacementProgress{
-			{Sport: "foosball", Format: "singles", Matches: 2, Opponents: 1, MatchesRequired: 10, OpponentsRequired: 5},
-		},
+		ID:         uuid.MustParse("01900000-0000-7000-8000-000000000001"),
+		Name:       "Ana",
+		Email:      stringPtr("ana@example.com"),
+		Avatar:     nil,
+		Identities: []auth.Identity{{Provider: "google"}, {Provider: "slack"}},
+		Timezone:   "UTC",
 	}
 }
 
@@ -156,7 +150,7 @@ func TestProtectedRoutesRequireValidSession(t *testing.T) {
 	}{
 		{name: "get me", method: http.MethodGet, path: "/api/me"},
 		{name: "delete me", method: http.MethodDelete, path: "/api/me"},
-		{name: "put opt-in", method: http.MethodPut, path: "/api/me/leaderboard-optin"},
+		{name: "put timezone", method: http.MethodPut, path: "/api/me/timezone"},
 		{name: "logout", method: http.MethodPost, path: "/api/auth/logout"},
 		{name: "logout all", method: http.MethodPost, path: "/api/auth/logout-all"},
 	}
@@ -227,8 +221,8 @@ func TestGetMeReturnsCurrentUser(t *testing.T) {
 	if len(got.Identities) != 2 || got.Identities[0].Provider != "google" || got.Identities[1].Provider != "slack" {
 		t.Errorf("Identities = %+v", got.Identities)
 	}
-	if len(got.Placement) != 1 || got.Placement[0].MatchesRequired != 10 || got.Placement[0].OpponentsRequired != 5 {
-		t.Errorf("Placement = %+v", got.Placement)
+	if got.Timezone != "UTC" {
+		t.Errorf("Timezone = %q, want UTC", got.Timezone)
 	}
 }
 
@@ -260,27 +254,26 @@ func TestSlidingSessionRefreshUpdatesCookie(t *testing.T) {
 	}
 }
 
-func TestPutLeaderboardOptIn(t *testing.T) {
+func TestPutTimezone(t *testing.T) {
 	userID, _, state := sampleAuthState()
 	fake := &fakeAccounts{state: state, me: sampleMe()}
 	srv, _ := newAccountTestServer(t, fake)
 
 	tests := []struct {
-		name       string
-		body       string
-		wantStatus int
-		wantCode   string
-		wantOptIn  bool
+		name         string
+		body         string
+		wantStatus   int
+		wantCode     string
+		wantTimezone string
 	}{
-		{name: "enable", body: `{"leaderboard_opt_in":true}`, wantStatus: http.StatusOK, wantOptIn: true},
-		{name: "disable", body: `{"leaderboard_opt_in":false}`, wantStatus: http.StatusOK, wantOptIn: false},
+		{name: "set timezone", body: `{"timezone":"Europe/Madrid"}`, wantStatus: http.StatusOK, wantTimezone: "Europe/Madrid"},
 		{name: "missing field", body: `{}`, wantStatus: http.StatusBadRequest, wantCode: httpx.CodeValidationError},
-		{name: "unknown field", body: `{"leaderboard_opt_in":true,"extra":1}`, wantStatus: http.StatusBadRequest, wantCode: httpx.CodeValidationError},
+		{name: "unknown field", body: `{"timezone":"UTC","extra":1}`, wantStatus: http.StatusBadRequest, wantCode: httpx.CodeValidationError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fake.optInCalls = nil
-			req := authenticatedRequest(http.MethodPut, "/api/me/leaderboard-optin", "raw-token", bytes.NewBufferString(tt.body))
+			fake.timezoneCalls = nil
+			req := authenticatedRequest(http.MethodPut, "/api/me/timezone", "raw-token", bytes.NewBufferString(tt.body))
 			req.Header.Set("Content-Type", "application/json")
 			recorder := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(recorder, req)
@@ -296,20 +289,20 @@ func TestPutLeaderboardOptIn(t *testing.T) {
 				if envelope.Error.Code != tt.wantCode {
 					t.Errorf("code = %q, want %q", envelope.Error.Code, tt.wantCode)
 				}
-				if len(fake.optInCalls) != 0 {
-					t.Errorf("UpdateLeaderboardOptIn called %d times on invalid body", len(fake.optInCalls))
+				if len(fake.timezoneCalls) != 0 {
+					t.Errorf("UpdateTimezone called %d times on invalid body", len(fake.timezoneCalls))
 				}
 				return
 			}
-			if len(fake.optInCalls) != 1 || fake.optInCalls[0].userID != userID || fake.optInCalls[0].optIn != tt.wantOptIn {
-				t.Errorf("opt-in calls = %+v", fake.optInCalls)
+			if len(fake.timezoneCalls) != 1 || fake.timezoneCalls[0].userID != userID || fake.timezoneCalls[0].timezone != tt.wantTimezone {
+				t.Errorf("timezone calls = %+v", fake.timezoneCalls)
 			}
 			var me auth.Me
 			if err := json.Unmarshal(recorder.Body.Bytes(), &me); err != nil {
 				t.Fatalf("response is not JSON: %v", err)
 			}
-			if me.LeaderboardOptIn != tt.wantOptIn {
-				t.Errorf("response leaderboard_opt_in = %v, want %v", me.LeaderboardOptIn, tt.wantOptIn)
+			if me.Timezone != tt.wantTimezone {
+				t.Errorf("response timezone = %q, want %q", me.Timezone, tt.wantTimezone)
 			}
 		})
 	}
@@ -462,10 +455,10 @@ func TestAccountInternalErrorsReturn500(t *testing.T) {
 		}
 	})
 
-	t.Run("opt-in deleted user", func(t *testing.T) {
-		fake := &fakeAccounts{state: state, optInErr: service.ErrUnauthenticated}
+	t.Run("timezone deleted user", func(t *testing.T) {
+		fake := &fakeAccounts{state: state, timezoneErr: service.ErrUnauthenticated}
 		srv, _ := newAccountTestServer(t, fake)
-		req := authenticatedRequest(http.MethodPut, "/api/me/leaderboard-optin", "raw-token", bytes.NewBufferString(`{"leaderboard_opt_in":true}`))
+		req := authenticatedRequest(http.MethodPut, "/api/me/timezone", "raw-token", bytes.NewBufferString(`{"timezone":"Europe/Madrid"}`))
 		req.Header.Set("Content-Type", "application/json")
 		recorder := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(recorder, req)

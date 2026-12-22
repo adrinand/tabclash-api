@@ -2,54 +2,45 @@ package store
 
 import (
 	"context"
+	"math"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
 
-// RatingsStore reads rating-derived data such as placement counts.
-type RatingsStore struct {
-	db DBTX
-}
-
-// NewRatingsStore constructs a RatingsStore over pool.
-func NewRatingsStore(pool *pgxpool.Pool) *RatingsStore {
-	return &RatingsStore{db: pool}
-}
-
-// PlacementCounts returns valid, non-excluded match and distinct opposing
-// player counts grouped by sport and format.
-func (s *RatingsStore) PlacementCounts(ctx context.Context, userID uuid.UUID) ([]placement.PlacementCount, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT
-			m.sport,
-			m.format,
-			COUNT(DISTINCT m.id)::int AS matches,
-			COUNT(DISTINCT opponent.user_id)::int AS opponents
-		FROM matches m
-		JOIN match_participants me ON me.match_id = m.id AND me.user_id = $1
-		LEFT JOIN match_participants opponent
-			ON opponent.match_id = m.id AND opponent.side <> me.side
-		WHERE m.state = 'valid' AND NOT m.general_excluded
-		GROUP BY m.sport, m.format
-	`, userID)
-	if err != nil {
-		return nil, err
+// captureRatingSeed captures the immutable group rating seed for a player's
+// first rated participation in a group, sport and format. Existing seeds are
+// left untouched.
+func captureRatingSeed(ctx context.Context, db DBTX, userID, groupID uuid.UUID, sport, format string) error {
+	var exists bool
+	if err := db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM group_rating_seeds
+			WHERE user_id = $1 AND group_id = $2 AND sport = $3 AND format = $4
+		)
+	`, userID, groupID, sport, format).Scan(&exists); err != nil {
+		return err
 	}
-	defer rows.Close()
+	if exists {
+		return nil
+	}
 
-	counts := make([]placement.PlacementCount, 0)
-	for rows.Next() {
-		var count placement.PlacementCount
-		if err := rows.Scan(&count.Sport, &count.Format, &count.Matches, &count.Opponents); err != nil {
-			return nil, err
-		}
-		counts = append(counts, count)
+	var reference float64
+	if err := db.QueryRow(ctx, `
+		SELECT COALESCE(
+			SUM(s.rating::float8 * s.matches_played) / NULLIF(SUM(s.matches_played), 0),
+			1000
+		)
+		FROM rating_snapshots s
+		WHERE s.user_id = $1 AND s.sport = $2 AND s.format = $3
+			AND s.matches_played > 0
+	`, userID, sport, format).Scan(&reference); err != nil {
+		return err
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return counts, nil
+	seed := int(math.Round(1000 + 0.75*(reference-1000)))
+	_, err := db.Exec(ctx, `
+		INSERT INTO group_rating_seeds (user_id, group_id, sport, format, seed)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (user_id, group_id, sport, format) DO NOTHING
+	`, userID, groupID, sport, format, seed)
+	return err
 }

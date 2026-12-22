@@ -1,12 +1,12 @@
 -- Idempotent local development seed data. Do not run against shared or production databases.
 -- Four users, one group with owner/admin/member, and one invite link.
 
-INSERT INTO users (id, name, email, leaderboard_opt_in, general_board_status)
+INSERT INTO users (id, name, email, timezone)
 VALUES
-    ('01900000-0000-7000-8000-000000000001', 'Ana Owner', 'ana.owner@example.com', true, 'eligible'),
-    ('01900000-0000-7000-8000-000000000002', 'Ben Admin', 'ben.admin@example.com', true, 'eligible'),
-    ('01900000-0000-7000-8000-000000000003', 'Cara Member', 'cara.member@example.com', false, 'eligible'),
-    ('01900000-0000-7000-8000-000000000004', 'Dani Player', 'dani.player@example.com', false, 'eligible')
+    ('01900000-0000-7000-8000-000000000001', 'Ana Owner', 'ana.owner@example.com', 'Europe/Madrid'),
+    ('01900000-0000-7000-8000-000000000002', 'Ben Admin', 'ben.admin@example.com', 'Europe/Madrid'),
+    ('01900000-0000-7000-8000-000000000003', 'Cara Member', 'cara.member@example.com', 'Europe/Madrid'),
+    ('01900000-0000-7000-8000-000000000004', 'Dani Player', 'dani.player@example.com', 'Europe/Madrid')
 ON CONFLICT DO NOTHING;
 
 INSERT INTO groups (id, created_by, name, description)

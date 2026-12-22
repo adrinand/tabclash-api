@@ -24,7 +24,6 @@ import (
 
 type fakeMatchService struct {
 	createGroup    func(ctx context.Context, actorID, groupID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
-	createGeneral  func(ctx context.Context, actorID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
 	listGroup      func(ctx context.Context, actorID, groupID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
 	listMy         func(ctx context.Context, actorID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
 	get            func(ctx context.Context, actorID, matchID uuid.UUID) (matches.MatchDetail, error)
@@ -32,6 +31,10 @@ type fakeMatchService struct {
 	preview        func(ctx context.Context, token string) (matches.Preview, error)
 	join           func(ctx context.Context, actorID uuid.UUID, token, side string) (matches.MatchDetail, error)
 	submitResult   func(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResultInput) (matches.ResultResponse, error)
+	confirm        func(ctx context.Context, actorID, matchID uuid.UUID) (matches.ResultResponse, error)
+	dispute        func(ctx context.Context, actorID, matchID uuid.UUID, input matches.DisputeInput) (matches.DisputeResponse, error)
+	resolve        func(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResolveInput) (matches.ResultResponse, error)
+	edit           func(ctx context.Context, actorID, matchID uuid.UUID, input matches.EditInput) (matches.MatchDetail, error)
 	subscribeMatch func(ctx context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error)
 	subscribeShare func(ctx context.Context, token string) (<-chan matches.Update, func(), error)
 }
@@ -41,13 +44,6 @@ func (f *fakeMatchService) CreateGroupMatch(ctx context.Context, actorID, groupI
 		return matches.MatchDetail{}, nil
 	}
 	return f.createGroup(ctx, actorID, groupID, input)
-}
-
-func (f *fakeMatchService) CreateGeneralMatch(ctx context.Context, actorID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error) {
-	if f.createGeneral == nil {
-		return matches.MatchDetail{}, nil
-	}
-	return f.createGeneral(ctx, actorID, input)
 }
 
 func (f *fakeMatchService) ListGroupMatches(ctx context.Context, actorID, groupID uuid.UUID, params matches.ListParams) (matches.MatchPage, error) {
@@ -99,6 +95,34 @@ func (f *fakeMatchService) SubmitResult(ctx context.Context, actorID, matchID uu
 	return f.submitResult(ctx, actorID, matchID, input)
 }
 
+func (f *fakeMatchService) Confirm(ctx context.Context, actorID, matchID uuid.UUID) (matches.ResultResponse, error) {
+	if f.confirm == nil {
+		return matches.ResultResponse{}, nil
+	}
+	return f.confirm(ctx, actorID, matchID)
+}
+
+func (f *fakeMatchService) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input matches.DisputeInput) (matches.DisputeResponse, error) {
+	if f.dispute == nil {
+		return matches.DisputeResponse{}, nil
+	}
+	return f.dispute(ctx, actorID, matchID, input)
+}
+
+func (f *fakeMatchService) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResolveInput) (matches.ResultResponse, error) {
+	if f.resolve == nil {
+		return matches.ResultResponse{}, nil
+	}
+	return f.resolve(ctx, actorID, matchID, input)
+}
+
+func (f *fakeMatchService) Edit(ctx context.Context, actorID, matchID uuid.UUID, input matches.EditInput) (matches.MatchDetail, error) {
+	if f.edit == nil {
+		return matches.MatchDetail{}, nil
+	}
+	return f.edit(ctx, actorID, matchID, input)
+}
+
 func (f *fakeMatchService) SubscribeMatch(ctx context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error) {
 	if f.subscribeMatch == nil {
 		ch := make(chan matches.Update)
@@ -148,7 +172,6 @@ func TestMatchRoutesRequireAuth(t *testing.T) {
 		path   string
 	}{
 		{name: "create group match", method: http.MethodPost, path: "/api/groups/" + groupID + "/matches"},
-		{name: "create general match", method: http.MethodPost, path: "/api/matches"},
 		{name: "list group matches", method: http.MethodGet, path: "/api/groups/" + groupID + "/matches"},
 		{name: "list my matches", method: http.MethodGet, path: "/api/me/matches"},
 		{name: "get match", method: http.MethodGet, path: "/api/matches/" + matchID},
@@ -156,6 +179,10 @@ func TestMatchRoutesRequireAuth(t *testing.T) {
 		{name: "share match", method: http.MethodPost, path: "/api/matches/" + matchID + "/share"},
 		{name: "join match", method: http.MethodPost, path: "/api/matches/share/token-1/join"},
 		{name: "submit result", method: http.MethodPost, path: "/api/matches/" + matchID + "/result"},
+		{name: "confirm result", method: http.MethodPost, path: "/api/matches/" + matchID + "/confirm"},
+		{name: "dispute result", method: http.MethodPost, path: "/api/matches/" + matchID + "/dispute"},
+		{name: "resolve match", method: http.MethodPost, path: "/api/matches/" + matchID + "/resolve"},
+		{name: "edit match", method: http.MethodPatch, path: "/api/matches/" + matchID},
 	}
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
@@ -177,7 +204,7 @@ func TestCreateMatchHandlers(t *testing.T) {
 	detail := matches.MatchDetail{
 		Match: matches.Match{
 			ID:         uuid.MustParse("01900000-0000-7000-8000-000000000201"),
-			GroupID:    uuidPtrFromString(groupID),
+			GroupID:    uuid.MustParse(groupID),
 			CreatedBy:  uuid.MustParse("01900000-0000-7000-8000-000000000001"),
 			Sport:      matches.SportFoosball,
 			Format:     matches.FormatSingles,
@@ -218,43 +245,19 @@ func TestCreateMatchHandlers(t *testing.T) {
 		}
 	})
 
-	t.Run("general create allows omitted best_of", func(t *testing.T) {
-		fake := &fakeMatchService{}
-		var gotActor uuid.UUID
-		var gotInput matches.CreateInput
-		fake.createGeneral = func(_ context.Context, actorID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error) {
-			gotActor, gotInput = actorID, input
-			return detail, nil
-		}
-		srv, state := newMatchesTestServer(t, fake)
-		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches", "raw-token",
-			`{"sport":"table_tennis","format":"doubles"}`))
-		if recorder.Code != http.StatusCreated {
-			t.Fatalf("status = %d, want 201; body=%s", recorder.Code, recorder.Body.String())
-		}
-		if gotActor != state.User.ID || gotInput.Sport != matches.SportTableTennis || gotInput.Format != matches.FormatDoubles || gotInput.BestOf != nil {
-			t.Errorf("call = actor %v input %+v", gotActor, gotInput)
-		}
-	})
-
 	t.Run("invalid bodies rejected before service", func(t *testing.T) {
 		for _, tc := range []struct {
 			path string
 			body string
 		}{
-			{path: "/api/matches", body: `{"sport":"foosball","format":"singles","bogus":true}`},
-			{path: "/api/matches", body: `{"sport":"foosball","format":"singles","best_of":"any"}`},
-			{path: "/api/matches", body: `{"sport":"foosball"`},
+			{path: "/api/groups/" + groupID + "/matches", body: `{"sport":"foosball","format":"singles","bogus":true}`},
+			{path: "/api/groups/" + groupID + "/matches", body: `{"sport":"foosball","format":"singles","best_of":"any"}`},
+			{path: "/api/groups/" + groupID + "/matches", body: `{"sport":"foosball"`},
 			{path: "/api/groups/" + groupID + "/matches", body: `{"sport":"foosball","format":"singles","players":[]}`},
 		} {
 			fake := &fakeMatchService{}
 			fake.createGroup = func(context.Context, uuid.UUID, uuid.UUID, matches.CreateInput) (matches.MatchDetail, error) {
 				t.Error("group service called for invalid body")
-				return matches.MatchDetail{}, nil
-			}
-			fake.createGeneral = func(context.Context, uuid.UUID, matches.CreateInput) (matches.MatchDetail, error) {
-				t.Error("general service called for invalid body")
 				return matches.MatchDetail{}, nil
 			}
 			srv, _ := newMatchesTestServer(t, fake)
@@ -283,12 +286,12 @@ func TestCreateMatchHandlers(t *testing.T) {
 
 	t.Run("service validation error is 400", func(t *testing.T) {
 		fake := &fakeMatchService{}
-		fake.createGeneral = func(context.Context, uuid.UUID, matches.CreateInput) (matches.MatchDetail, error) {
+		fake.createGroup = func(context.Context, uuid.UUID, uuid.UUID, matches.CreateInput) (matches.MatchDetail, error) {
 			return matches.MatchDetail{}, service.ErrValidation
 		}
 		srv, _ := newMatchesTestServer(t, fake)
 		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches", "raw-token",
+		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/groups/"+groupID+"/matches", "raw-token",
 			`{"sport":"chess","format":"singles"}`))
 		if recorder.Code != http.StatusBadRequest {
 			t.Errorf("status = %d, want 400", recorder.Code)
@@ -907,9 +910,4 @@ func TestMatchStreamHandlers(t *testing.T) {
 			t.Errorf("closed match stream code = %q, want conflict", envelope.Error.Code)
 		}
 	})
-}
-
-func uuidPtrFromString(raw string) *uuid.UUID {
-	parsed := uuid.MustParse(raw)
-	return &parsed
 }

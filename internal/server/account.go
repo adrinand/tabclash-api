@@ -8,8 +8,8 @@ import (
 	"github.com/adrinand/tabclash-api/internal/service"
 )
 
-type leaderboardOptInRequest struct {
-	LeaderboardOptIn *bool `json:"leaderboard_opt_in"`
+type updateTimezoneRequest struct {
+	Timezone *string `json:"timezone"`
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -45,19 +45,18 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, me)
 }
 
-func (s *Server) handleLeaderboardOptIn(w http.ResponseWriter, r *http.Request) {
-	var request leaderboardOptInRequest
+func (s *Server) handleUpdateTimezone(w http.ResponseWriter, r *http.Request) {
+	var request updateTimezoneRequest
 	if apiErr := httpx.DecodeJSON(w, r, &request); apiErr != nil {
 		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
 		return
 	}
-	if request.LeaderboardOptIn == nil {
-		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationError, "leaderboard_opt_in is required")
+	if request.Timezone == nil {
+		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationError, "timezone is required")
 		return
 	}
-
 	state := authStateFromContext(r.Context())
-	me, err := s.auth.UpdateLeaderboardOptIn(r.Context(), state.User.ID, *request.LeaderboardOptIn)
+	me, err := s.auth.UpdateTimezone(r.Context(), state.User.ID, *request.Timezone)
 	if err != nil {
 		if errors.Is(err, service.ErrUnauthenticated) {
 			clearSessionCookie(w)

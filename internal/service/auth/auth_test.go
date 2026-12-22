@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
@@ -34,7 +33,7 @@ type fakeAccountsStore struct {
 	user            User
 	identities      []Identity
 	accountErr      error
-	updatedOptIn    bool
+	updatedTimezone string
 	updateCalls     int
 	updateErr       error
 	deleteAccount   struct {
@@ -90,16 +89,18 @@ func (f *fakeAccountsStore) GetAccount(_ context.Context, _ uuid.UUID) (User, []
 		return User{}, nil, f.accountErr
 	}
 	user := f.user
-	user.LeaderboardOptIn = f.updatedOptIn
+	if f.updatedTimezone != "" {
+		user.Timezone = f.updatedTimezone
+	}
 	return user, f.identities, nil
 }
 
-func (f *fakeAccountsStore) UpdateLeaderboardOptIn(_ context.Context, _ uuid.UUID, optIn bool) error {
+func (f *fakeAccountsStore) UpdateTimezone(_ context.Context, _ uuid.UUID, timezone string) error {
 	f.updateCalls++
 	if f.updateErr != nil {
 		return f.updateErr
 	}
-	f.updatedOptIn = optIn
+	f.updatedTimezone = timezone
 	return nil
 }
 
@@ -114,28 +115,15 @@ func (f *fakeAccountsStore) DeleteAccount(_ context.Context, userID uuid.UUID, d
 	return nil
 }
 
-type fakePlacementService struct {
-	progress []placement.PlacementProgress
-	err      error
-	userID   uuid.UUID
-	calls    int
-}
-
-func (f *fakePlacementService) Progress(_ context.Context, userID uuid.UUID) ([]placement.PlacementProgress, error) {
-	f.calls++
-	f.userID = userID
-	return f.progress, f.err
-}
-
-func newTestService(accounts AccountsStore, placement PlacementService) *Service {
-	svc := NewService(accounts, placement, policy.NewPolicyService(), 720*time.Hour, time.Hour)
+func newTestService(accounts AccountsStore) *Service {
+	svc := NewService(accounts, policy.NewPolicyService(), 720*time.Hour, time.Hour)
 	svc.now = func() time.Time { return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) }
 	return svc
 }
 
 func TestCreateSessionStoresTokenHash(t *testing.T) {
 	accounts := &fakeAccountsStore{}
-	svc := newTestService(accounts, &fakePlacementService{})
+	svc := newTestService(accounts)
 	svc.random = bytes.NewReader(bytes.Repeat([]byte{7}, SessionTokenBytes))
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	now := svc.now()
@@ -167,7 +155,7 @@ func TestCreateSessionStoresTokenHash(t *testing.T) {
 
 func TestAuthenticateRejectsMalformedTokens(t *testing.T) {
 	accounts := &fakeAccountsStore{sessionErr: errors.New("store should not be called")}
-	svc := newTestService(accounts, &fakePlacementService{})
+	svc := newTestService(accounts)
 
 	tokens := []string{
 		"",
@@ -205,7 +193,7 @@ func TestAuthenticateSlidesSessionAtMostOncePerRefreshInterval(t *testing.T) {
 				Session: Session{ID: HashToken(rawToken), UserID: userID, ExpiresAt: now.Add(24 * time.Hour), LastSeenAt: tt.lastSeenAt},
 				User:    User{ID: userID, Name: "Ana"},
 			}}
-			svc := newTestService(accounts, &fakePlacementService{})
+			svc := newTestService(accounts)
 			svc.now = func() time.Time { return now }
 
 			state, err := svc.Authenticate(context.Background(), rawToken)
@@ -236,7 +224,7 @@ func TestAuthenticateSlidesSessionAtMostOncePerRefreshInterval(t *testing.T) {
 }
 
 func TestAuthenticateRejectsExpiredOrRevokedSession(t *testing.T) {
-	svc := newTestService(&fakeAccountsStore{sessionErr: service.ErrUnauthenticated}, &fakePlacementService{})
+	svc := newTestService(&fakeAccountsStore{sessionErr: service.ErrUnauthenticated})
 	rawToken := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{4}, SessionTokenBytes))
 	if _, err := svc.Authenticate(context.Background(), rawToken); !errors.Is(err, service.ErrUnauthenticated) {
 		t.Fatalf("Authenticate() error = %v, want ErrUnauthenticated", err)
@@ -245,7 +233,7 @@ func TestAuthenticateRejectsExpiredOrRevokedSession(t *testing.T) {
 
 func TestLogoutAndLogoutAll(t *testing.T) {
 	accounts := &fakeAccountsStore{}
-	svc := newTestService(accounts, &fakePlacementService{})
+	svc := newTestService(accounts)
 	sessionID := []byte{1, 2, 3}
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 
@@ -263,63 +251,48 @@ func TestLogoutAndLogoutAll(t *testing.T) {
 	}
 }
 
-func TestMeAndLeaderboardOptIn(t *testing.T) {
+func TestMeAndUpdateTimezone(t *testing.T) {
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
 	email := "ana@example.com"
-	progressRows := []placement.PlacementProgress{
-		{Sport: "foosball", Format: "singles", Matches: 3, Opponents: 2, MatchesRequired: 10, OpponentsRequired: 5},
-		{Sport: "foosball", Format: "doubles", Matches: 0, Opponents: 0, MatchesRequired: 10, OpponentsRequired: 5},
-		{Sport: "table_tennis", Format: "singles", Matches: 0, Opponents: 0, MatchesRequired: 10, OpponentsRequired: 5},
-		{Sport: "table_tennis", Format: "doubles", Matches: 0, Opponents: 0, MatchesRequired: 10, OpponentsRequired: 5},
-	}
 	accounts := &fakeAccountsStore{
-		user:       User{ID: userID, Name: "Ana", Email: &email, GeneralBoardStatus: "eligible"},
+		user:       User{ID: userID, Name: "Ana", Email: &email, Timezone: "UTC"},
 		identities: []Identity{{Provider: "google"}},
 	}
-	progress := &fakePlacementService{progress: progressRows}
-	svc := newTestService(accounts, progress)
+	svc := newTestService(accounts)
 
 	me, err := svc.Me(context.Background(), userID)
 	if err != nil {
 		t.Fatalf("Me() error = %v", err)
 	}
-	if me.ID != userID || me.Name != "Ana" || len(me.Identities) != 1 {
+	if me.ID != userID || me.Name != "Ana" || len(me.Identities) != 1 || me.Timezone != "UTC" {
 		t.Errorf("Me() = %+v", me)
 	}
-	if progress.calls != 1 || progress.userID != userID {
-		t.Errorf("Progress calls = %d user = %v, want 1 for %v", progress.calls, progress.userID, userID)
+
+	updated, err := svc.UpdateTimezone(context.Background(), userID, "Europe/Madrid")
+	if err != nil {
+		t.Fatalf("UpdateTimezone() error = %v", err)
 	}
-	if len(me.Placement) != len(progressRows) {
-		t.Fatalf("Placement entries = %d, want %d", len(me.Placement), len(progressRows))
+	if accounts.updateCalls != 1 || accounts.updatedTimezone != "Europe/Madrid" || updated.Timezone != "Europe/Madrid" {
+		t.Errorf("timezone update = calls %d updated %q me %+v", accounts.updateCalls, accounts.updatedTimezone, updated)
 	}
-	for i := range progressRows {
-		if me.Placement[i] != progressRows[i] {
-			t.Errorf("Placement[%d] = %+v, want %+v", i, me.Placement[i], progressRows[i])
+
+	fallback, err := svc.UpdateTimezone(context.Background(), userID, "  ")
+	if err != nil {
+		t.Fatalf("UpdateTimezone(empty) error = %v", err)
+	}
+	if fallback.Timezone != "UTC" {
+		t.Errorf("empty timezone fallback = %q, want UTC", fallback.Timezone)
+	}
+
+	for _, invalid := range []string{"Not/A_Zone", "Local"} {
+		if _, err := svc.UpdateTimezone(context.Background(), userID, invalid); !errors.Is(err, service.ErrValidation) {
+			t.Errorf("UpdateTimezone(%q) error = %v, want ErrValidation", invalid, err)
 		}
 	}
 
-	updated, err := svc.UpdateLeaderboardOptIn(context.Background(), userID, true)
-	if err != nil {
-		t.Fatalf("UpdateLeaderboardOptIn() error = %v", err)
-	}
-	if accounts.updateCalls != 1 || !accounts.updatedOptIn || !updated.LeaderboardOptIn {
-		t.Errorf("opt-in update = calls %d updated %v me %+v", accounts.updateCalls, accounts.updatedOptIn, updated)
-	}
-	if progress.calls != 2 || progress.userID != userID {
-		t.Errorf("Progress calls after opt-in update = %d user = %v, want 2 for %v", progress.calls, progress.userID, userID)
-	}
-	if len(updated.Placement) != len(progressRows) {
-		t.Errorf("updated Placement = %+v, want %d entries", updated.Placement, len(progressRows))
-	}
-
 	accounts.updateErr = errors.New("db unavailable")
-	if _, err := svc.UpdateLeaderboardOptIn(context.Background(), userID, false); err == nil {
-		t.Error("UpdateLeaderboardOptIn() error = nil, want error")
-	}
-
-	progress.err = errors.New("placement unavailable")
-	if _, err := svc.Me(context.Background(), userID); err == nil {
-		t.Error("Me() placement error = nil, want error")
+	if _, err := svc.UpdateTimezone(context.Background(), userID, "UTC"); err == nil {
+		t.Error("UpdateTimezone() error = nil, want error")
 	}
 }
 
@@ -372,7 +345,7 @@ func TestDeleteAccountRequiresFreshSession(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			accounts := &fakeAccountsStore{}
-			svc := newTestService(accounts, &fakePlacementService{})
+			svc := newTestService(accounts)
 
 			err := svc.DeleteAccount(context.Background(), tt.userID, tt.sessionCreatedAt)
 			if !errors.Is(err, tt.wantErr) {
@@ -399,7 +372,7 @@ func TestDeleteAccountRequiresFreshSession(t *testing.T) {
 
 func TestDeleteAccountPropagatesStoreError(t *testing.T) {
 	accounts := &fakeAccountsStore{deleteAccountErr: errors.New("db unavailable")}
-	svc := newTestService(accounts, &fakePlacementService{})
+	svc := newTestService(accounts)
 	now := svc.now()
 
 	err := svc.DeleteAccount(context.Background(), uuid.New(), now)

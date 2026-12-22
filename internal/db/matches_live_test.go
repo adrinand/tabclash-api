@@ -93,6 +93,16 @@ func TestMatchesLiveUpdatesIntegration(t *testing.T) {
 	}
 	defer unsubscribeNewPublic()
 
+	// Submission is blocked until the global minimum lobby duration elapsed.
+	if _, err := svc.SubmitResult(ctx, ownerID, match.ID, matches.ResultInput{Final: []int{10, 7}}); !errors.Is(err, service.ErrMatchTooShort) {
+		t.Fatalf("SubmitResult(too soon) error = %v, want ErrMatchTooShort", err)
+	}
+	execOK(t, pool, `
+		UPDATE matches SET created_at = now() - interval '5 minutes' WHERE id = $1
+	`, match.ID)
+	execOK(t, pool, `
+		UPDATE match_participants SET accepted_at = now() - interval '5 minutes' WHERE match_id = $1
+	`, match.ID)
 	if _, err := svc.SubmitResult(ctx, ownerID, match.ID, matches.ResultInput{Final: []int{10, 7}}); err != nil {
 		t.Fatalf("SubmitResult() error = %v", err)
 	}

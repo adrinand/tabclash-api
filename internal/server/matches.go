@@ -27,9 +27,10 @@ const (
 )
 
 type createMatchRequest struct {
-	Sport  string `json:"sport"`
-	Format string `json:"format"`
-	BestOf *int   `json:"best_of"`
+	Sport    string `json:"sport"`
+	Format   string `json:"format"`
+	BestOf   *int   `json:"best_of"`
+	Friendly bool   `json:"friendly"`
 }
 
 type shareMatchRequest struct {
@@ -57,28 +58,10 @@ func (s *Server) handleCreateGroupMatch(w http.ResponseWriter, r *http.Request) 
 	}
 	state := authStateFromContext(r.Context())
 	detail, err := s.matches.CreateGroupMatch(r.Context(), state.User.ID, groupID, matches.CreateInput{
-		Sport:  request.Sport,
-		Format: request.Format,
-		BestOf: request.BestOf,
-	})
-	if err != nil {
-		s.writeServiceError(w, r, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusCreated, detail)
-}
-
-func (s *Server) handleCreateGeneralMatch(w http.ResponseWriter, r *http.Request) {
-	var request createMatchRequest
-	if apiErr := httpx.DecodeJSON(w, r, &request); apiErr != nil {
-		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
-		return
-	}
-	state := authStateFromContext(r.Context())
-	detail, err := s.matches.CreateGeneralMatch(r.Context(), state.User.ID, matches.CreateInput{
-		Sport:  request.Sport,
-		Format: request.Format,
-		BestOf: request.BestOf,
+		Sport:    request.Sport,
+		Format:   request.Format,
+		BestOf:   request.BestOf,
+		Friendly: request.Friendly,
 	})
 	if err != nil {
 		s.writeServiceError(w, r, err)
@@ -274,13 +257,10 @@ func (s *Server) handleSubmitResult(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
 		return
 	}
-	input := matches.ResultInput{Final: request.Final}
-	if gamesRaw := bytes.TrimSpace(request.Games); len(gamesRaw) > 0 {
-		input.GamesPresent = true
-		if err := json.Unmarshal(gamesRaw, &input.Games); err != nil {
-			httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationError, "games must be an array of score pairs")
-			return
-		}
+	input, apiErr := parseResultInput(editScoreRequest(request))
+	if apiErr != nil {
+		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
+		return
 	}
 	state := authStateFromContext(r.Context())
 	response, err := s.matches.SubmitResult(r.Context(), state.User.ID, matchID, input)
@@ -289,6 +269,121 @@ func (s *Server) handleSubmitResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, response)
+}
+
+type disputeRequest struct {
+	Reason string `json:"reason"`
+}
+
+type resolveMatchRequest struct {
+	Resolution string `json:"resolution"`
+}
+
+type editScoreRequest struct {
+	Final []int           `json:"final"`
+	Games json.RawMessage `json:"games"`
+}
+
+type editMatchRequest struct {
+	Score *editScoreRequest `json:"score"`
+	State *string           `json:"state"`
+}
+
+func parseResultInput(request editScoreRequest) (matches.ResultInput, *httpx.HTTPError) {
+	input := matches.ResultInput{Final: request.Final}
+	if gamesRaw := bytes.TrimSpace(request.Games); len(gamesRaw) > 0 && string(gamesRaw) != "null" {
+		input.GamesPresent = true
+		if err := json.Unmarshal(gamesRaw, &input.Games); err != nil {
+			return matches.ResultInput{}, &httpx.HTTPError{
+				Status:  http.StatusBadRequest,
+				Code:    httpx.CodeValidationError,
+				Message: "games must be an array of score pairs",
+			}
+		}
+	}
+	return input, nil
+}
+
+func (s *Server) handleConfirmResult(w http.ResponseWriter, r *http.Request) {
+	matchID, ok := matchIDFromRequest(w, r)
+	if !ok {
+		return
+	}
+	state := authStateFromContext(r.Context())
+	response, err := s.matches.Confirm(r.Context(), state.User.ID, matchID)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleDisputeResult(w http.ResponseWriter, r *http.Request) {
+	matchID, ok := matchIDFromRequest(w, r)
+	if !ok {
+		return
+	}
+	var request disputeRequest
+	if r.ContentLength != 0 {
+		if apiErr := httpx.DecodeJSON(w, r, &request); apiErr != nil {
+			httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
+			return
+		}
+	}
+	state := authStateFromContext(r.Context())
+	response, err := s.matches.Dispute(r.Context(), state.User.ID, matchID, matches.DisputeInput{Reason: request.Reason})
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleResolveMatch(w http.ResponseWriter, r *http.Request) {
+	matchID, ok := matchIDFromRequest(w, r)
+	if !ok {
+		return
+	}
+	var request resolveMatchRequest
+	if apiErr := httpx.DecodeJSON(w, r, &request); apiErr != nil {
+		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
+		return
+	}
+	state := authStateFromContext(r.Context())
+	response, err := s.matches.Resolve(r.Context(), state.User.ID, matchID, matches.ResolveInput{Resolution: request.Resolution})
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) handleEditMatch(w http.ResponseWriter, r *http.Request) {
+	matchID, ok := matchIDFromRequest(w, r)
+	if !ok {
+		return
+	}
+	var request editMatchRequest
+	if apiErr := httpx.DecodeJSON(w, r, &request); apiErr != nil {
+		httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
+		return
+	}
+	input := matches.EditInput{State: request.State}
+	if request.Score != nil {
+		score, apiErr := parseResultInput(*request.Score)
+		if apiErr != nil {
+			httpx.WriteError(w, apiErr.Status, apiErr.Code, apiErr.Message)
+			return
+		}
+		input.Score = &score
+	}
+	state := authStateFromContext(r.Context())
+	detail, err := s.matches.Edit(r.Context(), state.User.ID, matchID, input)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, detail)
 }
 
 func parseListParams(w http.ResponseWriter, r *http.Request, withFilters bool) (matches.ListParams, bool) {

@@ -4,8 +4,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 )
 
 const (
@@ -19,13 +17,11 @@ const (
 
 // User is the authenticated account identity needed by service handling.
 type User struct {
-	ID                 uuid.UUID
-	Name               string
-	Email              *string
-	Avatar             *string
-	LeaderboardOptIn   bool
-	GeneralBoardStatus string
-	IsPlatformAdmin    bool
+	ID       uuid.UUID
+	Name     string
+	Email    *string
+	Avatar   *string
+	Timezone string
 }
 
 // Identity is a linked sign-in provider (never exposes provider subjects).
@@ -35,15 +31,12 @@ type Identity struct {
 
 // Me is the API representation of the current user.
 type Me struct {
-	ID                 uuid.UUID                     `json:"id"`
-	Name               string                        `json:"name"`
-	Email              *string                       `json:"email"`
-	Avatar             *string                       `json:"avatar"`
-	Identities         []Identity                    `json:"identities"`
-	LeaderboardOptIn   bool                          `json:"leaderboard_opt_in"`
-	GeneralBoardStatus string                        `json:"general_board_status"`
-	IsPlatformAdmin    bool                          `json:"is_platform_admin"`
-	Placement          []placement.PlacementProgress `json:"placement"`
+	ID         uuid.UUID  `json:"id"`
+	Name       string     `json:"name"`
+	Email      *string    `json:"email"`
+	Avatar     *string    `json:"avatar"`
+	Identities []Identity `json:"identities"`
+	Timezone   string     `json:"timezone"`
 }
 
 // Session is a server-side session row. ID is the SHA-256 hash of the raw

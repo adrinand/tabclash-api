@@ -21,9 +21,14 @@ import (
 const matchColumns = `
 	m.id, m.group_id, m.created_by, m.submitted_by, m.sport, m.format,
 	m.state, m.best_of, m.score::text, m.share_token, m.created_at,
-	m.submitted_at, m.valid_at, m.general_excluded`
+	m.submitted_at, m.valid_at, m.friendly, m.confirmed_by, m.confirmed_at,
+	EXISTS (
+		SELECT 1 FROM match_disputes d
+		WHERE d.match_id = m.id AND d.status = 'open'
+	) AS has_open_dispute`
 
-// MatchesStore persists matches, participants, and match events.
+// MatchesStore persists matches, participants, match events, disputes, and
+// transactional job enqueues.
 type MatchesStore struct {
 	db DBTX
 	tx *TxRunner
@@ -65,37 +70,29 @@ func (s *MatchesStore) GetMembership(ctx context.Context, groupID, userID uuid.U
 }
 
 // CreateMatch inserts the match, its creator on Team A, and the created event
-// atomically. For a group match the creator's live membership is verified in
-// the same transaction and snapshotted on the participant.
+// atomically, captures the creator's immutable rating seed for rated matches,
+// and schedules open-match reminder/expiry jobs.
 func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, creator matches.Participant, event matches.Event) error {
-	var groupID any
-	if match.GroupID != nil {
-		groupID = *match.GroupID
-	}
 	data := string(event.Data)
 	if data == "" {
 		data = "{}"
 	}
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
-		groupMemberAtPlay := false
-		if match.GroupID != nil {
-			_, ok, err := queryMembership(ctx, db, *match.GroupID, creator.UserID)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return service.ErrForbidden
-			}
-			groupMemberAtPlay = true
+		_, ok, err := queryMembership(ctx, db, match.GroupID, creator.UserID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return service.ErrForbidden
 		}
 		if _, err := db.Exec(ctx, `
 			INSERT INTO matches (
 				id, group_id, created_by, sport, format, state, best_of,
-				share_token, created_at
+				friendly, share_token, created_at
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		`, match.ID, groupID, match.CreatedBy, match.Sport, match.Format, match.State,
-			match.BestOf, match.ShareToken, match.CreatedAt); err != nil {
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		`, match.ID, match.GroupID, match.CreatedBy, match.Sport, match.Format, match.State,
+			match.BestOf, match.Friendly, match.ShareToken, match.CreatedAt); err != nil {
 			return err
 		}
 		acceptedAt := nullableTime(creator.AcceptedAt)
@@ -103,19 +100,37 @@ func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, cre
 			INSERT INTO match_participants (
 				match_id, user_id, side, accepted_at, group_member_at_play
 			)
-			VALUES ($1, $2, $3, $4, $5)
-		`, match.ID, creator.UserID, creator.Side, acceptedAt, groupMemberAtPlay); err != nil {
+			VALUES ($1, $2, $3, $4, true)
+		`, match.ID, creator.UserID, creator.Side, acceptedAt); err != nil {
 			return err
 		}
 		var actorID any
 		if event.ActorID != nil {
 			actorID = *event.ActorID
 		}
-		_, err := db.Exec(ctx, `
+		if _, err := db.Exec(ctx, `
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
 			VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-		`, event.ID, match.ID, actorID, event.Type, data, event.CreatedAt)
-		return err
+		`, event.ID, match.ID, actorID, event.Type, data, event.CreatedAt); err != nil {
+			return err
+		}
+		if !match.Friendly {
+			if err := captureRatingSeed(ctx, db, creator.UserID, match.GroupID, match.Sport, match.Format); err != nil {
+				return err
+			}
+		}
+		payload := map[string]any{"match_id": match.ID}
+		if !match.ReminderAt.IsZero() {
+			if err := enqueueJob(ctx, db, "match_reminder", "match_reminder:"+match.ID.String(), payload, match.ReminderAt); err != nil {
+				return err
+			}
+		}
+		if !match.ExpiryAt.IsZero() {
+			if err := enqueueJob(ctx, db, "match_expiry", "match_expiry:"+match.ID.String(), payload, match.ExpiryAt); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil && isUniqueViolation(err) {
 		return service.ErrConflict
@@ -241,6 +256,33 @@ func (s *MatchesStore) ListEvents(ctx context.Context, matchID uuid.UUID) ([]mat
 	return events, nil
 }
 
+// ListDisputes returns a match's dispute flags newest first.
+func (s *MatchesStore) ListDisputes(ctx context.Context, matchID uuid.UUID) ([]matches.Dispute, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT id, match_id, opened_by, reason, status, resolution,
+			resolved_by, resolved_at, created_at
+		FROM match_disputes
+		WHERE match_id = $1
+		ORDER BY created_at DESC, id DESC
+	`, matchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	disputes := make([]matches.Dispute, 0)
+	for rows.Next() {
+		dispute, err := scanDispute(rows)
+		if err != nil {
+			return nil, err
+		}
+		disputes = append(disputes, dispute)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return disputes, nil
+}
+
 // ListGroupMatches lists a group's matches ordered newest first.
 func (s *MatchesStore) ListGroupMatches(ctx context.Context, groupID uuid.UUID, query matches.ListQuery) ([]matches.Match, error) {
 	return s.listMatches(ctx, "", groupID, &groupID, query)
@@ -305,8 +347,7 @@ func (s *MatchesStore) listMatches(ctx context.Context, join string, firstArg uu
 }
 
 // RotateShareToken replaces a match's share token in place under a row lock
-// and returns the token it replaced so the caller can invalidate exactly that
-// token even under concurrent rotations.
+// and returns the token it replaced.
 func (s *MatchesStore) RotateShareToken(ctx context.Context, matchID uuid.UUID, token string) (string, error) {
 	var oldToken string
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
@@ -336,16 +377,17 @@ func (s *MatchesStore) RotateShareToken(ctx context.Context, matchID uuid.UUID, 
 }
 
 // JoinMatch claims an open slot atomically. An existing participant is a no-op;
-// a full side or non-open match is a conflict. For a group match, current live
-// membership is rechecked inside the transaction and snapshotted on the
-// participant.
+// a full side or non-open match is a conflict. Current live membership is
+// rechecked inside the transaction and the rating seed is captured for a rated
+// match.
 func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
-		var state, format string
-		var groupID pgtype.UUID
+		var state, format, sport string
+		var friendly bool
+		var groupID uuid.UUID
 		err := db.QueryRow(ctx, `
-			SELECT state, format, group_id FROM matches WHERE id = $1 FOR UPDATE
-		`, input.MatchID).Scan(&state, &format, &groupID)
+			SELECT state, format, sport, friendly, group_id FROM matches WHERE id = $1 FOR UPDATE
+		`, input.MatchID).Scan(&state, &format, &sport, &friendly, &groupID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
@@ -366,16 +408,12 @@ func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) e
 		if state != matches.StateOpen {
 			return service.ErrConflict
 		}
-		groupMemberAtPlay := false
-		if groupID.Valid {
-			_, ok, err := queryMembership(ctx, db, uuid.UUID(groupID.Bytes), input.UserID)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return service.ErrForbidden
-			}
-			groupMemberAtPlay = true
+		_, ok, err := queryMembership(ctx, db, groupID, input.UserID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return service.ErrForbidden
 		}
 		capacity := 1
 		if format == matches.FormatDoubles {
@@ -394,28 +432,39 @@ func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) e
 			INSERT INTO match_participants (
 				match_id, user_id, side, accepted_at, group_member_at_play
 			)
-			VALUES ($1, $2, $3, $4, $5)
-		`, input.MatchID, input.UserID, input.Side, input.AcceptedAt, groupMemberAtPlay); err != nil {
+			VALUES ($1, $2, $3, $4, true)
+		`, input.MatchID, input.UserID, input.Side, input.AcceptedAt); err != nil {
 			return err
 		}
 		eventData, err := json.Marshal(map[string]string{"side": input.Side})
 		if err != nil {
 			return err
 		}
-		_, err = db.Exec(ctx, `
+		if _, err := db.Exec(ctx, `
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
 			VALUES ($1, $2, $3, 'joined', $4::jsonb, $5)
-		`, input.EventID, input.MatchID, input.UserID, string(eventData), input.AcceptedAt)
-		return err
+		`, input.EventID, input.MatchID, input.UserID, string(eventData), input.AcceptedAt); err != nil {
+			return err
+		}
+		if !friendly {
+			if err := captureRatingSeed(ctx, db, input.UserID, groupID, sport, format); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
-// MarkResultPending moves an open match to pending with the submitted score and
-// records the submitted event atomically.
+// MarkResultPending moves an open match to pending with the submitted score,
+// records the submitted event, and enqueues 24-hour auto-validation.
 func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.ResultTransition) error {
 	scoreJSON, err := json.Marshal(input.Score)
 	if err != nil {
 		return err
+	}
+	autoValidateAt := input.AutoValidateAt
+	if autoValidateAt.IsZero() {
+		autoValidateAt = input.SubmittedAt.Add(matches.DefaultAutoValidateAfter)
 	}
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		tag, err := db.Exec(ctx, `
@@ -429,11 +478,352 @@ func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.Resu
 		if tag.RowsAffected() == 0 {
 			return service.ErrConflict
 		}
-		_, err = db.Exec(ctx, `
+		if _, err := db.Exec(ctx, `
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
 			VALUES ($1, $2, $3, 'submitted', '{}'::jsonb, $4)
-		`, input.EventID, input.MatchID, input.UserID, input.SubmittedAt)
-		return err
+		`, input.EventID, input.MatchID, input.UserID, input.SubmittedAt); err != nil {
+			return err
+		}
+		payload := map[string]any{"match_id": input.MatchID}
+		return enqueueJob(ctx, db, "result_auto_validate",
+			"result_auto_validate:"+input.MatchID.String(), payload, autoValidateAt)
+	})
+}
+
+// ConfirmResult moves a pending match to valid, records explicit confirmer
+// metadata, and enqueues rating recomputation plus engagement jobs in the same
+// transaction.
+func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmTransition) error {
+	return s.tx.WithTx(ctx, func(db DBTX) error {
+		var (
+			state    string
+			friendly bool
+			groupID  uuid.UUID
+			sport    string
+			format   string
+		)
+		err := db.QueryRow(ctx, `
+			SELECT state, friendly, group_id, sport, format
+			FROM matches WHERE id = $1 FOR UPDATE
+		`, input.MatchID).Scan(&state, &friendly, &groupID, &sport, &format)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrNotFound
+			}
+			return err
+		}
+		if state != matches.StatePending {
+			return service.ErrConflict
+		}
+		if _, err := db.Exec(ctx, `
+			UPDATE matches
+			SET state = 'valid', valid_at = $2, confirmed_by = $3, confirmed_at = $2
+			WHERE id = $1 AND state = 'pending'
+		`, input.MatchID, input.ConfirmedAt, input.UserID); err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
+			VALUES ($1, $2, $3, 'confirmed', '{}'::jsonb, $4)
+		`, input.EventID, input.MatchID, input.UserID, input.ConfirmedAt); err != nil {
+			return err
+		}
+		if !friendly && !input.Friendly {
+			if err := enqueueJob(ctx, db, "rating_recompute",
+				"rating_recompute:"+input.MatchID.String()+":"+input.EventID.String(),
+				map[string]any{"match_id": input.MatchID, "group_id": groupID, "sport": sport, "format": format},
+				input.ConfirmedAt); err != nil {
+				return err
+			}
+		}
+		if err := enqueueJob(ctx, db, "engagement_match_valid",
+			"engagement_match_valid:"+input.MatchID.String(),
+			map[string]any{"match_id": input.MatchID}, input.ConfirmedAt); err != nil {
+			return err
+		}
+		return enqueueJob(ctx, db, "engagement_confirmation",
+			"engagement_confirmation:"+input.MatchID.String()+":"+input.UserID.String(),
+			map[string]any{"match_id": input.MatchID, "user_id": input.UserID}, input.ConfirmedAt)
+	})
+}
+
+// CreateDispute inserts an open review flag and a disputed event without
+// changing match state. Repeated identical flags by the same opener are
+// idempotent.
+func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeTransition) (matches.Dispute, error) {
+	var result matches.Dispute
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
+		var state string
+		err := db.QueryRow(ctx, `SELECT state FROM matches WHERE id = $1 FOR UPDATE`, input.MatchID).Scan(&state)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrNotFound
+			}
+			return err
+		}
+		if state != matches.StatePending && state != matches.StateValid {
+			return service.ErrConflict
+		}
+		existing, err := scanDispute(db.QueryRow(ctx, `
+			SELECT id, match_id, opened_by, reason, status, resolution,
+				resolved_by, resolved_at, created_at
+			FROM match_disputes
+			WHERE match_id = $1 AND status = 'open'
+		`, input.MatchID))
+		if err == nil {
+			if existing.OpenedBy == input.UserID {
+				result = existing
+				return nil
+			}
+			return service.ErrConflict
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO match_disputes (id, match_id, opened_by, reason, status, created_at)
+			VALUES ($1, $2, $3, $4, 'open', $5)
+		`, input.DisputeID, input.MatchID, input.UserID, input.Reason, input.CreatedAt); err != nil {
+			if isUniqueViolation(err) {
+				return service.ErrConflict
+			}
+			return err
+		}
+		eventData, err := json.Marshal(map[string]any{"dispute_id": input.DisputeID, "reason": input.Reason})
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
+			VALUES ($1, $2, $3, 'disputed', $4::jsonb, $5)
+		`, input.EventID, input.MatchID, input.UserID, string(eventData), input.CreatedAt); err != nil {
+			return err
+		}
+		result = matches.Dispute{
+			ID:        input.DisputeID,
+			MatchID:   input.MatchID,
+			OpenedBy:  input.UserID,
+			Reason:    input.Reason,
+			Status:    matches.DisputeStatusOpen,
+			CreatedAt: input.CreatedAt,
+		}
+		return nil
+	})
+	if err != nil {
+		return matches.Dispute{}, err
+	}
+	return result, nil
+}
+
+// ResolveMatch voids or reinstates a match, closes any open dispute, records a
+// match event and audit event, and enqueues recomputation/engagement jobs.
+func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTransition) error {
+	return s.tx.WithTx(ctx, func(db DBTX) error {
+		var (
+			state    string
+			friendly bool
+			groupID  uuid.UUID
+			sport    string
+			format   string
+		)
+		err := db.QueryRow(ctx, `
+			SELECT state, friendly, group_id, sport, format
+			FROM matches WHERE id = $1 FOR UPDATE
+		`, input.MatchID).Scan(&state, &friendly, &groupID, &sport, &format)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrNotFound
+			}
+			return err
+		}
+		if state == matches.StateOpen || state == matches.StateExpired {
+			return service.ErrConflict
+		}
+		targetState := matches.StateVoided
+		eventType := "voided"
+		auditType := "match_voided"
+		if input.Resolution == matches.DisputeResolutionReinstated {
+			targetState = matches.StateValid
+			eventType = "reinstated"
+			auditType = "match_reinstated"
+		}
+		var openDisputes int
+		if err := db.QueryRow(ctx, `
+			SELECT count(*) FROM match_disputes WHERE match_id = $1 AND status = 'open'
+		`, input.MatchID).Scan(&openDisputes); err != nil {
+			return err
+		}
+		if state == targetState && openDisputes == 0 {
+			return nil
+		}
+		if targetState == matches.StateVoided {
+			_, err = db.Exec(ctx, `UPDATE matches SET state = 'voided' WHERE id = $1`, input.MatchID)
+		} else {
+			_, err = db.Exec(ctx, `
+				UPDATE matches SET state = 'valid', valid_at = COALESCE(valid_at, $2)
+				WHERE id = $1
+			`, input.MatchID, input.Now)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			UPDATE match_disputes
+			SET status = 'resolved', resolution = $2, resolved_by = $3, resolved_at = $4
+			WHERE match_id = $1 AND status = 'open'
+		`, input.MatchID, input.Resolution, input.ActorID, input.Now); err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
+			VALUES ($1, $2, $3, $4, '{}'::jsonb, $5)
+		`, input.EventID, input.MatchID, input.ActorID, eventType, input.Now); err != nil {
+			return err
+		}
+		auditData, err := json.Marshal(map[string]any{
+			"match_id":   input.MatchID,
+			"resolution": input.Resolution,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO audit_events (id, user_id, type, data, created_at)
+			VALUES ($1, $2, $3, $4::jsonb, $5)
+		`, input.AuditID, input.ActorID, auditType, string(auditData), input.Now); err != nil {
+			return err
+		}
+		if !friendly && !input.Friendly {
+			if err := enqueueJob(ctx, db, "rating_recompute",
+				"rating_recompute:"+input.MatchID.String()+":"+input.EventID.String(),
+				map[string]any{"match_id": input.MatchID, "group_id": groupID, "sport": sport, "format": format},
+				input.Now); err != nil {
+				return err
+			}
+		}
+		if targetState == matches.StateValid {
+			if err := enqueueJob(ctx, db, "engagement_match_valid",
+				"engagement_match_valid:"+input.MatchID.String(),
+				map[string]any{"match_id": input.MatchID}, input.Now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// EditMatch lets a group admin edit a result score and/or state, closes any
+// open dispute as edited, records event/audit rows, and enqueues recompute.
+func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransition) error {
+	return s.tx.WithTx(ctx, func(db DBTX) error {
+		var (
+			state       string
+			friendly    bool
+			groupID     uuid.UUID
+			sport       string
+			format      string
+			scoreText   pgtype.Text
+			submittedAt pgtype.Timestamptz
+			validAt     pgtype.Timestamptz
+		)
+		err := db.QueryRow(ctx, `
+			SELECT state, friendly, group_id, sport, format, score::text, submitted_at, valid_at
+			FROM matches WHERE id = $1 FOR UPDATE
+		`, input.MatchID).Scan(&state, &friendly, &groupID, &sport, &format, &scoreText, &submittedAt, &validAt)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrNotFound
+			}
+			return err
+		}
+		if state == matches.StateOpen || state == matches.StateExpired {
+			return service.ErrConflict
+		}
+		newState := state
+		if input.State != nil {
+			newState = *input.State
+		}
+		if newState == matches.StatePending || newState == matches.StateValid {
+			if input.Score == nil && !scoreText.Valid {
+				return service.ErrConflict
+			}
+		}
+		effectiveScore := ""
+		if input.Score != nil {
+			raw, err := json.Marshal(input.Score)
+			if err != nil {
+				return err
+			}
+			effectiveScore = string(raw)
+		} else if scoreText.Valid {
+			effectiveScore = scoreText.String
+		}
+		newValidAt := validAt
+		if newState == matches.StateValid && !newValidAt.Valid {
+			newValidAt = pgtype.Timestamptz{Time: input.Now, Valid: true}
+		}
+		var scoreArg any
+		if effectiveScore != "" {
+			scoreArg = effectiveScore
+		}
+		_, err = db.Exec(ctx, `
+			UPDATE matches
+			SET score = $2::jsonb, state = $3, valid_at = $4,
+				submitted_at = COALESCE(submitted_at, $5)
+			WHERE id = $1
+		`, input.MatchID, scoreArg, newState, newValidAt, input.Now)
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			UPDATE match_disputes
+			SET status = 'resolved', resolution = 'edited', resolved_by = $2, resolved_at = $3
+			WHERE match_id = $1 AND status = 'open'
+		`, input.MatchID, input.ActorID, input.Now); err != nil {
+			return err
+		}
+		eventData, err := json.Marshal(map[string]any{
+			"state": newState,
+			"score": json.RawMessage(effectiveScore),
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
+			VALUES ($1, $2, $3, 'edited', $4::jsonb, $5)
+		`, input.EventID, input.MatchID, input.ActorID, string(eventData), input.Now); err != nil {
+			return err
+		}
+		auditData, err := json.Marshal(map[string]any{
+			"match_id": input.MatchID,
+			"state":    newState,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO audit_events (id, user_id, type, data, created_at)
+			VALUES ($1, $2, 'match_edited', $3::jsonb, $4)
+		`, input.AuditID, input.ActorID, string(auditData), input.Now); err != nil {
+			return err
+		}
+		if !friendly && !input.Friendly {
+			if err := enqueueJob(ctx, db, "rating_recompute",
+				"rating_recompute:"+input.MatchID.String()+":"+input.EventID.String(),
+				map[string]any{"match_id": input.MatchID, "group_id": groupID, "sport": sport, "format": format},
+				input.Now); err != nil {
+				return err
+			}
+		}
+		if newState == matches.StateValid {
+			if err := enqueueJob(ctx, db, "engagement_match_valid",
+				"engagement_match_valid:"+input.MatchID.String(),
+				map[string]any{"match_id": input.MatchID}, input.Now); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 
@@ -444,26 +834,28 @@ type rowScanner interface {
 func scanMatch(row rowScanner) (matches.Match, error) {
 	var (
 		match       matches.Match
-		groupID     pgtype.UUID
 		submittedBy pgtype.UUID
 		scoreText   pgtype.Text
 		createdAt   time.Time
 		submittedAt pgtype.Timestamptz
 		validAt     pgtype.Timestamptz
+		confirmedBy pgtype.UUID
+		confirmedAt pgtype.Timestamptz
 	)
 	err := row.Scan(
-		&match.ID, &groupID, &match.CreatedBy, &submittedBy, &match.Sport, &match.Format,
+		&match.ID, &match.GroupID, &match.CreatedBy, &submittedBy, &match.Sport, &match.Format,
 		&match.State, &match.BestOf, &scoreText, &match.ShareToken, &createdAt,
-		&submittedAt, &validAt, &match.GeneralExcluded,
+		&submittedAt, &validAt, &match.Friendly, &confirmedBy, &confirmedAt, &match.HasOpenDispute,
 	)
 	if err != nil {
 		return matches.Match{}, err
 	}
-	match.GroupID = uuidPtr(groupID)
 	match.SubmittedBy = uuidPtr(submittedBy)
 	match.CreatedAt = createdAt.UTC()
 	match.SubmittedAt = timePtr(submittedAt)
 	match.ValidAt = timePtr(validAt)
+	match.ConfirmedBy = uuidPtr(confirmedBy)
+	match.ConfirmedAt = timePtr(confirmedAt)
 	if scoreText.Valid {
 		var score matches.Score
 		if err := json.Unmarshal([]byte(scoreText.String), &score); err != nil {
@@ -472,6 +864,30 @@ func scanMatch(row rowScanner) (matches.Match, error) {
 		match.Score = &score
 	}
 	return match, nil
+}
+
+func scanDispute(row rowScanner) (matches.Dispute, error) {
+	var (
+		dispute    matches.Dispute
+		resolution pgtype.Text
+		resolvedBy pgtype.UUID
+		resolvedAt pgtype.Timestamptz
+	)
+	err := row.Scan(
+		&dispute.ID, &dispute.MatchID, &dispute.OpenedBy, &dispute.Reason,
+		&dispute.Status, &resolution, &resolvedBy, &resolvedAt, &dispute.CreatedAt,
+	)
+	if err != nil {
+		return matches.Dispute{}, err
+	}
+	if resolution.Valid {
+		value := resolution.String
+		dispute.Resolution = &value
+	}
+	dispute.ResolvedBy = uuidPtr(resolvedBy)
+	dispute.ResolvedAt = timePtr(resolvedAt)
+	dispute.CreatedAt = dispute.CreatedAt.UTC()
+	return dispute, nil
 }
 
 func uuidPtr(id pgtype.UUID) *uuid.UUID {
