@@ -57,23 +57,21 @@ type GroupService interface {
 	Join(ctx context.Context, userID uuid.UUID, token string) (groups.Group, error)
 }
 
-// MatchService is the match, share-link, join, and result behavior consumed by
-// HTTP handlers.
+// MatchService is the match, join, and result behavior consumed by HTTP
+// handlers.
 type MatchService interface {
 	CreateGroupMatch(ctx context.Context, actorID, groupID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
 	ListGroupMatches(ctx context.Context, actorID, groupID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
 	ListMyMatches(ctx context.Context, actorID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
 	Get(ctx context.Context, actorID, matchID uuid.UUID) (matches.MatchDetail, error)
-	Share(ctx context.Context, actorID, matchID uuid.UUID, regenerate bool) (matches.ShareResponse, error)
-	Preview(ctx context.Context, token string) (matches.Preview, error)
-	Join(ctx context.Context, actorID uuid.UUID, token, side string) (matches.MatchDetail, error)
+	Join(ctx context.Context, actorID, matchID uuid.UUID, side string) (matches.MatchDetail, error)
 	SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResultInput) (matches.ResultResponse, error)
 	Confirm(ctx context.Context, actorID, matchID uuid.UUID) (matches.ResultResponse, error)
 	Dispute(ctx context.Context, actorID, matchID uuid.UUID, input matches.DisputeInput) (matches.DisputeResponse, error)
 	Resolve(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResolveInput) (matches.ResultResponse, error)
 	Edit(ctx context.Context, actorID, matchID uuid.UUID, input matches.EditInput) (matches.MatchDetail, error)
-	SubscribeMatch(ctx context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error)
-	SubscribeShare(ctx context.Context, token string) (<-chan matches.Update, func(), error)
+	SubscribeMatch(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) (matches.MatchStream, error)
+	RevalidateMatchStream(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) error
 }
 
 // RatingsService is the group leaderboard behavior consumed by HTTP handlers.
@@ -176,10 +174,7 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/me/matches", s.timed(s.requireAuthMiddleware(s.handleListMyMatches))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/matches/{id}", s.timed(s.requireAuthMiddleware(s.handleGetMatch))).Methods(http.MethodGet)
 	s.router.HandleFunc(matchStreamRoute, s.requireAuthMiddleware(s.handleMatchStream)).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/matches/{id}/share", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleShareMatch)))).Methods(http.MethodPost)
-	s.router.HandleFunc("/api/matches/share/{token}", s.timed(s.handlePreviewMatch)).Methods(http.MethodGet)
-	s.router.HandleFunc(shareStreamRoute, s.handleShareStream).Methods(http.MethodGet)
-	s.router.HandleFunc("/api/matches/share/{token}/join", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleJoinMatch)))).Methods(http.MethodPost)
+	s.router.HandleFunc("/api/matches/{id}/join", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleJoinMatch)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/matches/{id}/result", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleSubmitResult)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/matches/{id}/confirm", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleConfirmResult)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/matches/{id}/dispute", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDisputeResult)))).Methods(http.MethodPost)

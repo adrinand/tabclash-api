@@ -180,6 +180,42 @@ func TestSchemaMigrations(t *testing.T) {
 		t.Errorf("found %d is_guest columns, want 0", isGuestColumns)
 	}
 
+	var shareTokenColumns int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'matches' AND column_name = 'share_token'
+	`).Scan(&shareTokenColumns); err != nil {
+		t.Fatalf("query share_token columns: %v", err)
+	}
+	if shareTokenColumns != 0 {
+		t.Errorf("found %d share_token columns, want 0", shareTokenColumns)
+	}
+
+	var shareTokenConstraints int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_constraint
+		WHERE conrelid = 'public.matches'::regclass
+		  AND conname IN ('matches_share_token_key', 'matches_share_token_nonempty_check')
+	`).Scan(&shareTokenConstraints); err != nil {
+		t.Fatalf("query share_token constraints: %v", err)
+	}
+	if shareTokenConstraints != 0 {
+		t.Errorf("found %d share_token constraints, want 0", shareTokenConstraints)
+	}
+
+	var revisionCheckConstraints int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_constraint
+		WHERE conrelid = 'public.matches'::regclass
+		  AND contype = 'c'
+		  AND conname = 'matches_revision_positive_check'
+	`).Scan(&revisionCheckConstraints); err != nil {
+		t.Fatalf("query revision check constraint: %v", err)
+	}
+	if revisionCheckConstraints != 1 {
+		t.Errorf("matches_revision_positive_check constraints = %d, want 1", revisionCheckConstraints)
+	}
+
 	var sessionIDType string
 	if err := pool.QueryRow(ctx, `
 		SELECT data_type FROM information_schema.columns
@@ -331,7 +367,7 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "matches", column: "confirmed_by", dataType: "uuid", nullable: "YES"},
 		{table: "matches", column: "confirmed_at", dataType: "timestamp with time zone", nullable: "YES"},
 		{table: "matches", column: "rating_applied_at", dataType: "timestamp with time zone", nullable: "YES"},
-		{table: "matches", column: "share_token", dataType: "text", nullable: "NO"},
+		{table: "matches", column: "revision", dataType: "bigint", nullable: "NO", defaultPart: "1"},
 		{table: "match_participants", column: "group_member_at_play", dataType: "boolean", nullable: "NO"},
 		{table: "matches", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 		{table: "matches", column: "submitted_at", dataType: "timestamp with time zone", nullable: "YES"},
@@ -413,7 +449,6 @@ func assertSchemaIndexes(t *testing.T, pool *pgxpool.Pool) {
 		"matches_state_created_at_idx",
 		"matches_state_submitted_at_idx",
 		"matches_state_valid_at_idx",
-		"matches_share_token_key",
 		"matches_rating_unapplied_idx",
 		"match_participants_user_id_idx",
 		"match_events_match_id_created_at_idx",
@@ -479,32 +514,34 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 
 	matchID := uuid.NewString()
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token)
-		VALUES ($1, $2, $3, 'foosball', 'singles', 1, 'schema-share-1')
+		INSERT INTO matches (id, group_id, created_by, sport, format, best_of)
+		VALUES ($1, $2, $3, 'foosball', 'singles', 1)
 	`, matchID, groupID, user1)
 	var matchState string
 	var friendly, hasCreatedAt bool
+	var revision int64
 	if err := pool.QueryRow(ctx, `
-		SELECT state, friendly, created_at IS NOT NULL FROM matches WHERE id = $1
-	`, matchID).Scan(&matchState, &friendly, &hasCreatedAt); err != nil {
+		SELECT state, friendly, created_at IS NOT NULL, revision FROM matches WHERE id = $1
+	`, matchID).Scan(&matchState, &friendly, &hasCreatedAt, &revision); err != nil {
 		t.Fatalf("query match defaults: %v", err)
 	}
-	if matchState != "open" || friendly || !hasCreatedAt {
-		t.Errorf("match defaults = state %q friendly %v has_created_at %v", matchState, friendly, hasCreatedAt)
+	if matchState != "open" || friendly || !hasCreatedAt || revision != 1 {
+		t.Errorf("match defaults = state %q friendly %v has_created_at %v revision %d", matchState, friendly, hasCreatedAt, revision)
 	}
 
-	// Matches are group-only: a missing group is rejected.
-	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, 'foosball', 'singles', 1, 'schema-share-general')`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, NULL, $2, 'foosball', 'singles', 1, 'schema-share-general')`, uuid.NewString(), user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 1, '')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 1, 'schema-share-1')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'pingpong', 'singles', 1, 'schema-share-2')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'triples', 1, 'schema-share-3')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 'cancelled', 1, 'schema-share-4')`, uuid.NewString(), groupID, user1)
-	execOK(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 'disputed', 1, 'schema-share-disputed')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 0, 'schema-share-5')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 2, 'schema-share-6')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', -1, 'schema-share-7')`, uuid.NewString(), groupID, user1)
+	// Matches are group-only and revisions are positive.
+	execFails(t, pool, `INSERT INTO matches (id, created_by, sport, format, best_of) VALUES ($1, $2, 'foosball', 'singles', 1)`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of) VALUES ($1, NULL, $2, 'foosball', 'singles', 1)`, uuid.NewString(), user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, revision) VALUES ($1, $2, $3, 'foosball', 'singles', 1, 0)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, revision) VALUES ($1, $2, $3, 'foosball', 'singles', 1, -1)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `UPDATE matches SET revision = 0 WHERE id = $1`, matchID)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of) VALUES ($1, $2, $3, 'pingpong', 'singles', 1)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of) VALUES ($1, $2, $3, 'foosball', 'triples', 1)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of) VALUES ($1, $2, $3, 'foosball', 'singles', 'cancelled', 1)`, uuid.NewString(), groupID, user1)
+	execOK(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of) VALUES ($1, $2, $3, 'foosball', 'singles', 'disputed', 1)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of) VALUES ($1, $2, $3, 'foosball', 'singles', 0)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of) VALUES ($1, $2, $3, 'foosball', 'singles', 2)`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of) VALUES ($1, $2, $3, 'foosball', 'singles', -1)`, uuid.NewString(), groupID, user1)
 
 	execOK(t, pool, `UPDATE matches SET score = $2::jsonb WHERE id = $1`, matchID, `{"final":[10,7]}`)
 	execOK(t, pool, `UPDATE matches SET score = $2::jsonb WHERE id = $1`, matchID, `{"final":[10,7],"games":[[11,9],[11,13],[11,7]]}`)
@@ -515,8 +552,8 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 
 	// Friendly is a per-match boolean flag.
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token, friendly)
-		VALUES ($1, $2, $3, 'table_tennis', 'doubles', 3, 'schema-share-friendly', true)
+		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, friendly)
+		VALUES ($1, $2, $3, 'table_tennis', 'doubles', 3, true)
 	`, uuid.NewString(), groupID, user1)
 
 	execOK(t, pool, `
@@ -884,8 +921,8 @@ func assertGroupHardPurgeCascades(t *testing.T, pool *pgxpool.Pool) {
 	execOK(t, pool, `INSERT INTO groups (id, created_by, name) VALUES ($1, $2, 'Cascade Group')`, groupID, user1)
 	matchID := uuid.NewString()
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token)
-		VALUES ($1, $2, $3, 'foosball', 'singles', 1, 'schema-share-cascade')
+		INSERT INTO matches (id, group_id, created_by, sport, format, best_of)
+		VALUES ($1, $2, $3, 'foosball', 'singles', 1)
 	`, matchID, groupID, user1)
 	execOK(t, pool, `
 		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)

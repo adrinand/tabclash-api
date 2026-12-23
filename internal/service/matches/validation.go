@@ -1,7 +1,6 @@
 package matches
 
 import (
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -13,19 +12,9 @@ import (
 	"github.com/adrinand/tabclash-api/internal/service/groups"
 )
 
-const shareTokenBytes = 32
-
 type cursorPayload struct {
 	CreatedAt time.Time `json:"created_at"`
 	ID        uuid.UUID `json:"id"`
-}
-
-func newShareToken() (string, error) {
-	buf := make([]byte, shareTokenBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func encodeCursor(match Match) string {

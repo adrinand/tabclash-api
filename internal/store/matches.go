@@ -20,7 +20,7 @@ import (
 
 const matchColumns = `
 	m.id, m.group_id, m.created_by, m.submitted_by, m.sport, m.format,
-	m.state, m.best_of, m.score::text, m.share_token, m.created_at,
+	m.state, m.best_of, m.score::text, m.revision, m.created_at,
 	m.submitted_at, m.valid_at, m.friendly, m.confirmed_by, m.confirmed_at,
 	EXISTS (
 		SELECT 1 FROM match_disputes d
@@ -87,11 +87,11 @@ func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, cre
 		if _, err := db.Exec(ctx, `
 			INSERT INTO matches (
 				id, group_id, created_by, sport, format, state, best_of,
-				friendly, share_token, created_at
+				friendly, created_at
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		`, match.ID, match.GroupID, match.CreatedBy, match.Sport, match.Format, match.State,
-			match.BestOf, match.Friendly, match.ShareToken, match.CreatedAt); err != nil {
+			match.BestOf, match.Friendly, match.CreatedAt); err != nil {
 			return err
 		}
 		acceptedAt := nullableTime(creator.AcceptedAt)
@@ -144,22 +144,6 @@ func (s *MatchesStore) GetMatch(ctx context.Context, matchID uuid.UUID) (matches
 		FROM matches m
 		WHERE m.id = $1
 	`, matchID))
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return matches.Match{}, service.ErrNotFound
-		}
-		return matches.Match{}, err
-	}
-	return match, nil
-}
-
-// GetMatchByShareToken loads a match by its current share token.
-func (s *MatchesStore) GetMatchByShareToken(ctx context.Context, shareToken string) (matches.Match, error) {
-	match, err := scanMatch(s.db.QueryRow(ctx, `
-		SELECT `+matchColumns+`
-		FROM matches m
-		WHERE m.share_token = $1
-	`, shareToken))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return matches.Match{}, service.ErrNotFound
@@ -287,9 +271,14 @@ func (s *MatchesStore) ListGroupMatches(ctx context.Context, groupID uuid.UUID, 
 	return s.listMatches(ctx, "", groupID, &groupID, query)
 }
 
-// ListUserMatches lists every match a user participated in, newest first.
+// ListUserMatches lists matches the user participated in within groups they
+// currently belong to, newest first.
 func (s *MatchesStore) ListUserMatches(ctx context.Context, userID uuid.UUID, query matches.ListQuery) ([]matches.Match, error) {
-	return s.listMatches(ctx, " JOIN match_participants mp ON mp.match_id = m.id AND mp.user_id = $1", userID, nil, query)
+	return s.listMatches(ctx, `
+		JOIN match_participants mp ON mp.match_id = m.id AND mp.user_id = $1
+		JOIN memberships cm ON cm.group_id = m.group_id AND cm.user_id = $1
+		JOIN groups g ON g.id = m.group_id AND g.deleted_at IS NULL
+	`, userID, nil, query)
 }
 
 func (s *MatchesStore) listMatches(ctx context.Context, join string, firstArg uuid.UUID, groupID *uuid.UUID, query matches.ListQuery) ([]matches.Match, error) {
@@ -345,46 +334,19 @@ func (s *MatchesStore) listMatches(ctx context.Context, join string, firstArg uu
 	return result, nil
 }
 
-// RotateShareToken replaces a match's share token in place under a row lock
-// and returns the token it replaced.
-func (s *MatchesStore) RotateShareToken(ctx context.Context, matchID uuid.UUID, token string) (string, error) {
-	var oldToken string
+// JoinMatch atomically claims an open slot, rechecking live membership and
+// capturing the rating seed for a rated match.
+func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) (matches.MutationResult, error) {
+	var result matches.MutationResult
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
-		err := db.QueryRow(ctx, `
-			SELECT share_token FROM matches WHERE id = $1 FOR UPDATE
-		`, matchID).Scan(&oldToken)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return service.ErrNotFound
-			}
-			return err
-		}
-		if _, err := db.Exec(ctx, `
-			UPDATE matches SET share_token = $2 WHERE id = $1
-		`, matchID, token); err != nil {
-			if isUniqueViolation(err) {
-				return service.ErrConflict
-			}
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	return oldToken, nil
-}
-
-// JoinMatch atomically claims an open slot, rechecking membership and capturing
-// the rating seed for a rated match.
-func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) error {
-	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var state, format, sport string
 		var friendly bool
 		var groupID uuid.UUID
+		var revision int64
 		err := db.QueryRow(ctx, `
-			SELECT state, format, sport, friendly, group_id FROM matches WHERE id = $1 FOR UPDATE
-		`, input.MatchID).Scan(&state, &format, &sport, &friendly, &groupID)
+			SELECT state, format, sport, friendly, group_id, revision
+			FROM matches WHERE id = $1 FOR UPDATE
+		`, input.MatchID).Scan(&state, &format, &sport, &friendly, &groupID, &revision)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
@@ -397,6 +359,14 @@ func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) e
 			SELECT side FROM match_participants WHERE match_id = $1 AND user_id = $2
 		`, input.MatchID, input.UserID).Scan(&existingSide)
 		if err == nil {
+			_, ok, err := queryMembership(ctx, db, groupID, input.UserID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return service.ErrNotFound
+			}
+			result = matches.MutationResult{Changed: false, Revision: revision, State: state}
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -410,7 +380,7 @@ func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) e
 			return err
 		}
 		if !ok {
-			return service.ErrForbidden
+			return service.ErrNotFound
 		}
 		capacity := 1
 		if format == matches.FormatDoubles {
@@ -443,37 +413,51 @@ func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) e
 		`, input.EventID, input.MatchID, input.UserID, string(eventData), input.AcceptedAt); err != nil {
 			return err
 		}
+		if err := db.QueryRow(ctx, `
+			UPDATE matches SET revision = revision + 1 WHERE id = $1 RETURNING revision
+		`, input.MatchID).Scan(&revision); err != nil {
+			return err
+		}
 		if !friendly {
 			if err := captureRatingSeed(ctx, db, input.UserID, groupID, sport, format); err != nil {
 				return err
 			}
 		}
+		result = matches.MutationResult{Changed: true, Revision: revision, State: state}
 		return nil
 	})
+	if err != nil {
+		return matches.MutationResult{}, err
+	}
+	return result, nil
 }
 
 // MarkResultPending moves an open match to pending with the submitted score,
 // records the submitted event, and enqueues 24-hour auto-validation.
-func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.ResultTransition) error {
+func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.ResultTransition) (matches.MutationResult, error) {
 	scoreJSON, err := json.Marshal(input.Score)
 	if err != nil {
-		return err
+		return matches.MutationResult{}, err
 	}
 	autoValidateAt := input.AutoValidateAt
 	if autoValidateAt.IsZero() {
 		autoValidateAt = input.SubmittedAt.Add(matches.DefaultAutoValidateAfter)
 	}
-	return s.tx.WithTx(ctx, func(db DBTX) error {
-		tag, err := db.Exec(ctx, `
+	var result matches.MutationResult
+	err = s.tx.WithTx(ctx, func(db DBTX) error {
+		var revision int64
+		err := db.QueryRow(ctx, `
 			UPDATE matches
-			SET state = 'pending', score = $2::jsonb, submitted_by = $3, submitted_at = $4
+			SET state = 'pending', score = $2::jsonb, submitted_by = $3,
+				submitted_at = $4, revision = revision + 1
 			WHERE id = $1 AND state = 'open'
-		`, input.MatchID, string(scoreJSON), input.UserID, input.SubmittedAt)
+			RETURNING revision
+		`, input.MatchID, string(scoreJSON), input.UserID, input.SubmittedAt).Scan(&revision)
 		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrConflict
+			}
 			return err
-		}
-		if tag.RowsAffected() == 0 {
-			return service.ErrConflict
 		}
 		if _, err := db.Exec(ctx, `
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
@@ -482,15 +466,24 @@ func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.Resu
 			return err
 		}
 		payload := map[string]any{"match_id": input.MatchID}
-		return enqueueJob(ctx, db, "result_auto_validate",
-			"result_auto_validate:"+input.MatchID.String(), payload, autoValidateAt)
+		if err := enqueueJob(ctx, db, "result_auto_validate",
+			"result_auto_validate:"+input.MatchID.String(), payload, autoValidateAt); err != nil {
+			return err
+		}
+		result = matches.MutationResult{Changed: true, Revision: revision, State: matches.StatePending}
+		return nil
 	})
+	if err != nil {
+		return matches.MutationResult{}, err
+	}
+	return result, nil
 }
 
 // ConfirmResult moves a pending match to valid and enqueues rating-apply and
 // engagement jobs atomically.
-func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmTransition) error {
-	return s.tx.WithTx(ctx, func(db DBTX) error {
+func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmTransition) (matches.MutationResult, error) {
+	var result matches.MutationResult
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		var state string
 		var friendly bool
 		err := db.QueryRow(ctx, `
@@ -506,11 +499,14 @@ func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmT
 		if state != matches.StatePending {
 			return service.ErrConflict
 		}
-		if _, err := db.Exec(ctx, `
+		var revision int64
+		if err := db.QueryRow(ctx, `
 			UPDATE matches
-			SET state = 'valid', valid_at = $2, confirmed_by = $3, confirmed_at = $2
+			SET state = 'valid', valid_at = $2, confirmed_by = $3,
+				confirmed_at = $2, revision = revision + 1
 			WHERE id = $1 AND state = 'pending'
-		`, input.MatchID, input.ConfirmedAt, input.UserID); err != nil {
+			RETURNING revision
+		`, input.MatchID, input.ConfirmedAt, input.UserID).Scan(&revision); err != nil {
 			return err
 		}
 		if _, err := db.Exec(ctx, `
@@ -531,27 +527,34 @@ func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmT
 			map[string]any{"match_id": input.MatchID}, input.ConfirmedAt); err != nil {
 			return err
 		}
-		return enqueueJob(ctx, db, "engagement_confirmation",
+		if err := enqueueJob(ctx, db, "engagement_confirmation",
 			"engagement_confirmation:"+input.MatchID.String()+":"+input.UserID.String(),
-			map[string]any{"match_id": input.MatchID, "user_id": input.UserID}, input.ConfirmedAt)
+			map[string]any{"match_id": input.MatchID, "user_id": input.UserID}, input.ConfirmedAt); err != nil {
+			return err
+		}
+		result = matches.MutationResult{Changed: true, Revision: revision, State: matches.StateValid}
+		return nil
 	})
+	if err != nil {
+		return matches.MutationResult{}, err
+	}
+	return result, nil
 }
 
 // CreateDispute moves a pending match into the disputed state and inserts its
 // open dispute record and disputed event in the same transaction.
-func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeTransition) (matches.Dispute, error) {
+func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeTransition) (matches.Dispute, matches.MutationResult, error) {
 	var result matches.Dispute
+	var mutation matches.MutationResult
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		var state string
-		err := db.QueryRow(ctx, `SELECT state FROM matches WHERE id = $1 FOR UPDATE`, input.MatchID).Scan(&state)
+		var revision int64
+		err := db.QueryRow(ctx, `SELECT state, revision FROM matches WHERE id = $1 FOR UPDATE`, input.MatchID).Scan(&state, &revision)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
 			}
 			return err
-		}
-		if state != matches.StatePending {
-			return service.ErrConflict
 		}
 		existing, err := scanDispute(db.QueryRow(ctx, `
 			SELECT id, match_id, opened_by, reason, status, resolution,
@@ -562,12 +565,16 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 		if err == nil {
 			if existing.OpenedBy == input.UserID {
 				result = existing
+				mutation = matches.MutationResult{Changed: false, Revision: revision, State: matches.StateDisputed}
 				return nil
 			}
 			return service.ErrConflict
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if state != matches.StatePending {
+			return service.ErrConflict
 		}
 		if _, err := db.Exec(ctx, `
 			INSERT INTO match_disputes (id, match_id, opened_by, reason, status, created_at)
@@ -578,9 +585,14 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 			}
 			return err
 		}
-		if _, err := db.Exec(ctx, `
-			UPDATE matches SET state = 'disputed' WHERE id = $1 AND state = 'pending'
-		`, input.MatchID); err != nil {
+		if err := db.QueryRow(ctx, `
+			UPDATE matches SET state = 'disputed', revision = revision + 1
+			WHERE id = $1 AND state = 'pending'
+			RETURNING revision
+		`, input.MatchID).Scan(&revision); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return service.ErrConflict
+			}
 			return err
 		}
 		eventData, err := json.Marshal(map[string]any{"dispute_id": input.DisputeID, "reason": input.Reason})
@@ -601,18 +613,20 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 			Status:    matches.DisputeStatusOpen,
 			CreatedAt: input.CreatedAt,
 		}
+		mutation = matches.MutationResult{Changed: true, Revision: revision, State: matches.StateDisputed}
 		return nil
 	})
 	if err != nil {
-		return matches.Dispute{}, err
+		return matches.Dispute{}, matches.MutationResult{}, err
 	}
-	return result, nil
+	return result, mutation, nil
 }
 
 // ResolveMatch agrees or voids a disputed match, closes its dispute, audits it,
 // and enqueues jobs when the result becomes valid.
-func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTransition) error {
-	return s.tx.WithTx(ctx, func(db DBTX) error {
+func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTransition) (matches.MutationResult, error) {
+	var result matches.MutationResult
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		var state string
 		var friendly bool
 		err := db.QueryRow(ctx, `
@@ -631,13 +645,20 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 		if input.Resolution == matches.DisputeResolutionValid {
 			targetState = matches.StateValid
 		}
+		var revision int64
 		if targetState == matches.StateVoided {
-			_, err = db.Exec(ctx, `UPDATE matches SET state = 'voided' WHERE id = $1`, input.MatchID)
-		} else {
-			_, err = db.Exec(ctx, `
-				UPDATE matches SET state = 'valid', valid_at = COALESCE(valid_at, $2)
+			err = db.QueryRow(ctx, `
+				UPDATE matches SET state = 'voided', revision = revision + 1
 				WHERE id = $1
-			`, input.MatchID, input.Now)
+				RETURNING revision
+			`, input.MatchID).Scan(&revision)
+		} else {
+			err = db.QueryRow(ctx, `
+				UPDATE matches
+				SET state = 'valid', valid_at = COALESCE(valid_at, $2), revision = revision + 1
+				WHERE id = $1
+				RETURNING revision
+			`, input.MatchID, input.Now).Scan(&revision)
 		}
 		if err != nil {
 			return err
@@ -690,14 +711,20 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 				return err
 			}
 		}
+		result = matches.MutationResult{Changed: true, Revision: revision, State: targetState}
 		return nil
 	})
+	if err != nil {
+		return matches.MutationResult{}, err
+	}
+	return result, nil
 }
 
 // EditMatch edits or finalizes a pending/disputed match; agreed matches are
 // immutable and finalizing triggers resolution jobs.
-func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransition) error {
-	return s.tx.WithTx(ctx, func(db DBTX) error {
+func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransition) (matches.MutationResult, error) {
+	var result matches.MutationResult
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
 		var (
 			state       string
 			friendly    bool
@@ -750,13 +777,14 @@ func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransiti
 		if effectiveScore != "" {
 			scoreArg = effectiveScore
 		}
-		_, err = db.Exec(ctx, `
+		var revision int64
+		if err := db.QueryRow(ctx, `
 			UPDATE matches
 			SET score = $2::jsonb, state = $3, valid_at = $4,
-				submitted_at = COALESCE(submitted_at, $5)
+				submitted_at = COALESCE(submitted_at, $5), revision = revision + 1
 			WHERE id = $1
-		`, input.MatchID, scoreArg, newState, newValidAt, input.Now)
-		if err != nil {
+			RETURNING revision
+		`, input.MatchID, scoreArg, newState, newValidAt, input.Now).Scan(&revision); err != nil {
 			return err
 		}
 		if newState == matches.StateValid || newState == matches.StateVoided {
@@ -812,8 +840,13 @@ func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransiti
 				return err
 			}
 		}
+		result = matches.MutationResult{Changed: true, Revision: revision, State: newState}
 		return nil
 	})
+	if err != nil {
+		return matches.MutationResult{}, err
+	}
+	return result, nil
 }
 
 type rowScanner interface {
@@ -833,7 +866,7 @@ func scanMatch(row rowScanner) (matches.Match, error) {
 	)
 	err := row.Scan(
 		&match.ID, &match.GroupID, &match.CreatedBy, &submittedBy, &match.Sport, &match.Format,
-		&match.State, &match.BestOf, &scoreText, &match.ShareToken, &createdAt,
+		&match.State, &match.BestOf, &scoreText, &match.Revision, &createdAt,
 		&submittedAt, &validAt, &match.Friendly, &confirmedBy, &confirmedAt, &match.HasOpenDispute,
 	)
 	if err != nil {

@@ -17,15 +17,16 @@ import (
 )
 
 type fakeStore struct {
-	groups       map[uuid.UUID]GroupContext
-	memberships  map[uuid.UUID]map[uuid.UUID]policy.Membership
-	matches      map[uuid.UUID]Match
-	participants map[uuid.UUID][]Participant
-	events       map[uuid.UUID][]Event
-	disputes     map[uuid.UUID][]Dispute
-	tokens       map[string]uuid.UUID
-	jobs         []string
-	names        map[uuid.UUID]string
+	groups        map[uuid.UUID]GroupContext
+	memberships   map[uuid.UUID]map[uuid.UUID]policy.Membership
+	matches       map[uuid.UUID]Match
+	participants  map[uuid.UUID][]Participant
+	events        map[uuid.UUID][]Event
+	disputes      map[uuid.UUID][]Dispute
+	names         map[uuid.UUID]string
+	jobs          []string
+	reminders     []uuid.UUID
+	listEventsErr error
 }
 
 func newFakeStore() *fakeStore {
@@ -36,7 +37,6 @@ func newFakeStore() *fakeStore {
 		participants: map[uuid.UUID][]Participant{},
 		events:       map[uuid.UUID][]Event{},
 		disputes:     map[uuid.UUID][]Dispute{},
-		tokens:       map[string]uuid.UUID{},
 		names:        map[uuid.UUID]string{},
 	}
 }
@@ -59,11 +59,13 @@ func (f *fakeStore) GetMembership(_ context.Context, groupID, userID uuid.UUID) 
 }
 
 func (f *fakeStore) CreateMatch(_ context.Context, match Match, creator Participant, event Event) error {
-	if _, exists := f.tokens[match.ShareToken]; exists {
+	if _, exists := f.matches[match.ID]; exists {
 		return service.ErrConflict
 	}
+	if match.Revision == 0 {
+		match.Revision = 1
+	}
 	f.matches[match.ID] = match
-	f.tokens[match.ShareToken] = match.ID
 	creator.Name = f.names[creator.UserID]
 	creator.GroupMemberAtPlay = match.GroupID != uuid.Nil
 	f.participants[match.ID] = []Participant{creator}
@@ -79,14 +81,6 @@ func (f *fakeStore) GetMatch(_ context.Context, matchID uuid.UUID) (Match, error
 	return match, nil
 }
 
-func (f *fakeStore) GetMatchByShareToken(_ context.Context, shareToken string) (Match, error) {
-	matchID, ok := f.tokens[shareToken]
-	if !ok {
-		return Match{}, service.ErrNotFound
-	}
-	return f.matches[matchID], nil
-}
-
 func (f *fakeStore) ListParticipants(_ context.Context, matchIDs []uuid.UUID) (map[uuid.UUID][]Participant, error) {
 	result := make(map[uuid.UUID][]Participant, len(matchIDs))
 	for _, matchID := range matchIDs {
@@ -96,6 +90,9 @@ func (f *fakeStore) ListParticipants(_ context.Context, matchIDs []uuid.UUID) (m
 }
 
 func (f *fakeStore) ListEvents(_ context.Context, matchID uuid.UUID) ([]Event, error) {
+	if f.listEventsErr != nil {
+		return nil, f.listEventsErr
+	}
 	return append([]Event(nil), f.events[matchID]...), nil
 }
 
@@ -163,32 +160,23 @@ func (f *fakeStore) list(query ListQuery, include func(Match) bool) []Match {
 	return result
 }
 
-func (f *fakeStore) RotateShareToken(_ context.Context, matchID uuid.UUID, token string) (string, error) {
-	match, ok := f.matches[matchID]
-	if !ok {
-		return "", service.ErrNotFound
-	}
-	oldToken := match.ShareToken
-	delete(f.tokens, oldToken)
-	match.ShareToken = token
-	f.matches[matchID] = match
-	f.tokens[token] = matchID
-	return oldToken, nil
-}
-
-func (f *fakeStore) JoinMatch(_ context.Context, input JoinInput) error {
+func (f *fakeStore) JoinMatch(_ context.Context, input JoinInput) (MutationResult, error) {
 	match, ok := f.matches[input.MatchID]
 	if !ok {
-		return service.ErrNotFound
+		return MutationResult{}, service.ErrNotFound
 	}
 	participants := f.participants[input.MatchID]
 	for _, participant := range participants {
 		if participant.UserID == input.UserID {
-			return nil
+			return MutationResult{Changed: false, Revision: match.Revision, State: match.State}, nil
 		}
 	}
 	if match.State != StateOpen {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
+	}
+	membership, ok := f.memberships[match.GroupID][input.UserID]
+	if !ok || membership.UserID != input.UserID || membership.GroupID != match.GroupID || membership.Role == "" {
+		return MutationResult{}, service.ErrNotFound
 	}
 	count := 0
 	for _, participant := range participants {
@@ -197,7 +185,7 @@ func (f *fakeStore) JoinMatch(_ context.Context, input JoinInput) error {
 		}
 	}
 	if count >= slotCapacity(match.Format) {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
 	}
 	acceptedAt := input.AcceptedAt
 	participants = append(participants, Participant{
@@ -205,7 +193,7 @@ func (f *fakeStore) JoinMatch(_ context.Context, input JoinInput) error {
 		Name:              f.names[input.UserID],
 		Side:              input.Side,
 		AcceptedAt:        &acceptedAt,
-		GroupMemberAtPlay: match.GroupID != uuid.Nil,
+		GroupMemberAtPlay: true,
 	})
 	f.participants[input.MatchID] = participants
 	data, _ := json.Marshal(map[string]string{"side": input.Side})
@@ -216,13 +204,18 @@ func (f *fakeStore) JoinMatch(_ context.Context, input JoinInput) error {
 		Data:      data,
 		CreatedAt: input.AcceptedAt,
 	})
-	return nil
+	match.Revision++
+	f.matches[input.MatchID] = match
+	return MutationResult{Changed: true, Revision: match.Revision, State: match.State}, nil
 }
 
-func (f *fakeStore) MarkResultPending(_ context.Context, input ResultTransition) error {
+func (f *fakeStore) MarkResultPending(_ context.Context, input ResultTransition) (MutationResult, error) {
 	match, ok := f.matches[input.MatchID]
-	if !ok || match.State != StateOpen {
-		return service.ErrConflict
+	if !ok {
+		return MutationResult{}, service.ErrNotFound
+	}
+	if match.State != StateOpen {
+		return MutationResult{}, service.ErrConflict
 	}
 	match.State = StatePending
 	score := input.Score
@@ -231,6 +224,7 @@ func (f *fakeStore) MarkResultPending(_ context.Context, input ResultTransition)
 	match.SubmittedBy = &userID
 	submittedAt := input.SubmittedAt
 	match.SubmittedAt = &submittedAt
+	match.Revision++
 	f.matches[input.MatchID] = match
 	f.events[input.MatchID] = append(f.events[input.MatchID], Event{
 		ID:        input.EventID,
@@ -239,17 +233,20 @@ func (f *fakeStore) MarkResultPending(_ context.Context, input ResultTransition)
 		Data:      json.RawMessage(`{}`),
 		CreatedAt: input.SubmittedAt,
 	})
-	return nil
+	return MutationResult{Changed: true, Revision: match.Revision, State: StatePending}, nil
 }
 
 func (f *fakeStore) ListDisputes(_ context.Context, matchID uuid.UUID) ([]Dispute, error) {
 	return append([]Dispute(nil), f.disputes[matchID]...), nil
 }
 
-func (f *fakeStore) ConfirmResult(_ context.Context, input ConfirmTransition) error {
+func (f *fakeStore) ConfirmResult(_ context.Context, input ConfirmTransition) (MutationResult, error) {
 	match, ok := f.matches[input.MatchID]
-	if !ok || match.State != StatePending {
-		return service.ErrConflict
+	if !ok {
+		return MutationResult{}, service.ErrNotFound
+	}
+	if match.State != StatePending {
+		return MutationResult{}, service.ErrConflict
 	}
 	match.State = StateValid
 	confirmer := input.UserID
@@ -259,6 +256,7 @@ func (f *fakeStore) ConfirmResult(_ context.Context, input ConfirmTransition) er
 	if match.ValidAt == nil {
 		match.ValidAt = &confirmedAt
 	}
+	match.Revision++
 	f.matches[input.MatchID] = match
 	f.events[input.MatchID] = append(f.events[input.MatchID], Event{
 		ID:        input.EventID,
@@ -271,20 +269,23 @@ func (f *fakeStore) ConfirmResult(_ context.Context, input ConfirmTransition) er
 	if !match.Friendly && !input.Friendly {
 		f.jobs = append(f.jobs, "rating_apply")
 	}
-	return nil
+	return MutationResult{Changed: true, Revision: match.Revision, State: StateValid}, nil
 }
 
-func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (Dispute, error) {
+func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (Dispute, MutationResult, error) {
 	match, ok := f.matches[input.MatchID]
-	if !ok || match.State != StatePending {
-		return Dispute{}, service.ErrConflict
+	if !ok {
+		return Dispute{}, MutationResult{}, service.ErrNotFound
+	}
+	if match.State != StatePending {
+		return Dispute{}, MutationResult{}, service.ErrConflict
 	}
 	for _, existing := range f.disputes[input.MatchID] {
 		if existing.Status == DisputeStatusOpen {
 			if existing.OpenedBy == input.UserID {
-				return existing, nil
+				return existing, MutationResult{Changed: false, Revision: match.Revision, State: match.State}, nil
 			}
-			return Dispute{}, service.ErrConflict
+			return Dispute{}, MutationResult{}, service.ErrConflict
 		}
 	}
 	dispute := Dispute{
@@ -298,6 +299,7 @@ func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (D
 	f.disputes[input.MatchID] = append([]Dispute{dispute}, f.disputes[input.MatchID]...)
 	match.State = StateDisputed
 	match.HasOpenDispute = true
+	match.Revision++
 	f.matches[input.MatchID] = match
 	actor := input.UserID
 	f.events[input.MatchID] = append(f.events[input.MatchID], Event{
@@ -307,16 +309,16 @@ func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (D
 		Data:      json.RawMessage(`{}`),
 		CreatedAt: input.CreatedAt,
 	})
-	return dispute, nil
+	return dispute, MutationResult{Changed: true, Revision: match.Revision, State: StateDisputed}, nil
 }
 
-func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) error {
+func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) (MutationResult, error) {
 	match, ok := f.matches[input.MatchID]
 	if !ok {
-		return service.ErrNotFound
+		return MutationResult{}, service.ErrNotFound
 	}
 	if match.State != StateDisputed {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
 	}
 	for index := range f.disputes[input.MatchID] {
 		if f.disputes[input.MatchID][index].Status == DisputeStatusOpen {
@@ -339,36 +341,46 @@ func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) err
 		match.ValidAt = &validAt
 	}
 	match.HasOpenDispute = false
+	match.Revision++
 	f.matches[input.MatchID] = match
+	actor := input.ActorID
+	data, _ := json.Marshal(map[string]string{"resolution": input.Resolution})
+	f.events[input.MatchID] = append(f.events[input.MatchID], Event{
+		ID:        input.EventID,
+		Type:      "resolved",
+		ActorID:   &actor,
+		Data:      data,
+		CreatedAt: input.Now,
+	})
 	if target == StateValid {
 		if !match.Friendly && !input.Friendly {
 			f.jobs = append(f.jobs, "rating_apply")
 		}
 		f.jobs = append(f.jobs, "engagement_match_valid")
 	}
-	return nil
+	return MutationResult{Changed: true, Revision: match.Revision, State: target}, nil
 }
 
-func (f *fakeStore) EditMatch(_ context.Context, input EditTransition) error {
+func (f *fakeStore) EditMatch(_ context.Context, input EditTransition) (MutationResult, error) {
 	match, ok := f.matches[input.MatchID]
 	if !ok {
-		return service.ErrNotFound
+		return MutationResult{}, service.ErrNotFound
 	}
 	if match.State != StatePending && match.State != StateDisputed {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
 	}
 	newState := match.State
 	if input.State != nil {
 		newState = *input.State
 	}
 	if newState == StatePending && match.State != StatePending {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
 	}
 	if newState != StatePending && newState != StateValid && newState != StateVoided {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
 	}
 	if newState != StateVoided && input.Score == nil && match.Score == nil {
-		return service.ErrConflict
+		return MutationResult{}, service.ErrConflict
 	}
 	if input.Score != nil {
 		score := *input.Score
@@ -397,42 +409,131 @@ func (f *fakeStore) EditMatch(_ context.Context, input EditTransition) error {
 		}
 		match.HasOpenDispute = false
 	}
+	match.Revision++
 	f.matches[input.MatchID] = match
+	actor := input.ActorID
+	data, _ := json.Marshal(map[string]string{"state": newState})
+	f.events[input.MatchID] = append(f.events[input.MatchID], Event{
+		ID:        input.EventID,
+		Type:      "edited",
+		ActorID:   &actor,
+		Data:      data,
+		CreatedAt: input.Now,
+	})
 	if newState == StateValid {
 		if !match.Friendly && !input.Friendly {
 			f.jobs = append(f.jobs, "rating_apply")
 		}
 		f.jobs = append(f.jobs, "engagement_match_valid")
 	}
+	return MutationResult{Changed: true, Revision: match.Revision, State: newState}, nil
+}
+
+func (f *fakeStore) RemindOpenMatch(_ context.Context, matchID uuid.UUID, _ time.Time) error {
+	match, ok := f.matches[matchID]
+	if !ok || match.State != StateOpen {
+		return nil
+	}
+	f.reminders = append(f.reminders, matchID)
 	return nil
 }
 
+func (f *fakeStore) ExpireMatch(_ context.Context, matchID uuid.UUID, now time.Time) (MutationResult, error) {
+	match, ok := f.matches[matchID]
+	if !ok {
+		return MutationResult{}, nil
+	}
+	if match.State != StateOpen {
+		return MutationResult{Changed: false, Revision: match.Revision, State: match.State}, nil
+	}
+	match.State = StateExpired
+	match.Revision++
+	f.matches[matchID] = match
+	f.events[matchID] = append(f.events[matchID], Event{
+		ID:        uuid.New(),
+		Type:      "expired",
+		Data:      json.RawMessage(`{}`),
+		CreatedAt: now,
+	})
+	return MutationResult{Changed: true, Revision: match.Revision, State: StateExpired}, nil
+}
+
+func (f *fakeStore) AutoValidateMatch(_ context.Context, matchID uuid.UUID, now time.Time) (MutationResult, error) {
+	match, ok := f.matches[matchID]
+	if !ok {
+		return MutationResult{}, nil
+	}
+	if match.State != StatePending {
+		return MutationResult{Changed: false, Revision: match.Revision, State: match.State}, nil
+	}
+	match.State = StateValid
+	if match.ValidAt == nil {
+		validAt := now
+		match.ValidAt = &validAt
+	}
+	match.Revision++
+	f.matches[matchID] = match
+	f.events[matchID] = append(f.events[matchID], Event{
+		ID:        uuid.New(),
+		Type:      "auto_validated",
+		Data:      json.RawMessage(`{}`),
+		CreatedAt: now,
+	})
+	if !match.Friendly {
+		f.jobs = append(f.jobs, "rating_apply")
+	}
+	f.jobs = append(f.jobs, "engagement_match_valid")
+	return MutationResult{Changed: true, Revision: match.Revision, State: StateValid}, nil
+}
+
+type fakeSessions struct {
+	active bool
+	err    error
+}
+
+func (s *fakeSessions) SessionActive(_ context.Context, _ []byte) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	return s.active, nil
+}
+
 type fixture struct {
-	svc    *Service
-	store  *fakeStore
-	clock  time.Time
-	group  uuid.UUID
-	owner  uuid.UUID
-	admin  uuid.UUID
-	member uuid.UUID
-	out    uuid.UUID
-	extra  uuid.UUID
+	svc      *Service
+	store    *fakeStore
+	sessions *fakeSessions
+	broker   UpdateBroker
+	clock    time.Time
+	group    uuid.UUID
+	owner    uuid.UUID
+	admin    uuid.UUID
+	member   uuid.UUID
+	out      uuid.UUID
+	extra    uuid.UUID
 }
 
 var fixedNow = time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
+	return newFixtureWithBroker(t, newTestBroker())
+}
+
+func newFixtureWithBroker(t *testing.T, broker UpdateBroker) *fixture {
+	t.Helper()
 	store := newFakeStore()
+	sessions := &fakeSessions{active: true}
 	f := &fixture{
-		store:  store,
-		clock:  fixedNow,
-		group:  uuid.New(),
-		owner:  uuid.New(),
-		admin:  uuid.New(),
-		member: uuid.New(),
-		out:    uuid.New(),
-		extra:  uuid.New(),
+		store:    store,
+		sessions: sessions,
+		broker:   broker,
+		clock:    fixedNow,
+		group:    uuid.New(),
+		owner:    uuid.New(),
+		admin:    uuid.New(),
+		member:   uuid.New(),
+		out:      uuid.New(),
+		extra:    uuid.New(),
 	}
 	store.names[f.owner] = "Owner"
 	store.names[f.admin] = "Admin"
@@ -445,7 +546,7 @@ func newFixture(t *testing.T) *fixture {
 		f.admin:  {UserID: f.admin, GroupID: f.group, Role: policy.RoleAdmin},
 		f.member: {UserID: f.member, GroupID: f.group, Role: policy.RoleMember},
 	}
-	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), newMatchUpdateBroker(), "https://tabclash.party/", Timings{}, nil)
+	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), broker, sessions, Timings{}, nil)
 	f.svc.now = func() time.Time { return f.clock }
 	return f
 }
@@ -469,7 +570,7 @@ func TestCreateMatchLobby(t *testing.T) {
 	}
 	if detail.ID == uuid.Nil || detail.GroupID != f.group ||
 		detail.CreatedBy != f.member || detail.State != StateOpen || detail.BestOf != 1 ||
-		detail.Sport != SportFoosball || detail.Format != FormatSingles || !detail.CreatedAt.Equal(f.clock) {
+		detail.Sport != SportFoosball || detail.Format != FormatSingles || detail.Revision != 1 || !detail.CreatedAt.Equal(f.clock) {
 		t.Errorf("detail = %+v", detail)
 	}
 	if len(detail.Participants) != 1 || detail.Participants[0].UserID != f.member ||
@@ -480,9 +581,6 @@ func TestCreateMatchLobby(t *testing.T) {
 	}
 	if len(detail.OpenSlots) != 1 || detail.OpenSlots[0] != SideB {
 		t.Errorf("open slots = %v, want [B]", detail.OpenSlots)
-	}
-	if detail.Share.Token == "" || detail.Share.URL != "https://tabclash.party/m/"+detail.Share.Token {
-		t.Errorf("share = %+v", detail.Share)
 	}
 	if len(detail.Events) != 1 || detail.Events[0].Type != "created" || detail.Events[0].ActorID == nil ||
 		*detail.Events[0].ActorID != f.member || string(detail.Events[0].Data) != `{"friendly":false}` {
@@ -539,7 +637,7 @@ func TestCreateMatchLobby(t *testing.T) {
 
 }
 
-func TestSharePreviewAndRotate(t *testing.T) {
+func TestJoinDirect(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 
@@ -547,76 +645,32 @@ func TestSharePreviewAndRotate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateGroupMatch() error = %v", err)
 	}
-	preview, err := f.svc.Preview(ctx, groupMatch.Share.Token)
+	stream, err := f.svc.SubscribeMatch(ctx, f.owner, []byte("session"), groupMatch.ID)
 	if err != nil {
-		t.Fatalf("Preview(group) error = %v", err)
+		t.Fatalf("SubscribeMatch(owner) error = %v", err)
 	}
-	if preview.Sport != SportFoosball || preview.Format != FormatSingles || preview.BestOf != 1 ||
-		preview.State != StateOpen || preview.Group == nil || preview.Group.ID != f.group || preview.Group.Name != "Demo Group" {
-		t.Errorf("group preview = %+v", preview)
-	}
-	if len(preview.Participants) != 1 || preview.Participants[0].UserID != f.owner || preview.Participants[0].Name != "Owner" || preview.Participants[0].Side != SideA {
-		t.Errorf("preview participants = %+v", preview.Participants)
-	}
-	if len(preview.OpenSlots) != 1 || preview.OpenSlots[0] != SideB {
-		t.Errorf("preview open slots = %v", preview.OpenSlots)
-	}
+	defer stream.Unsubscribe()
 
-	if _, err := f.svc.Preview(ctx, "missing-token"); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("Preview(missing) error = %v, want ErrNotFound", err)
+	if _, err := f.svc.Join(ctx, f.out, groupMatch.ID, SideB); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("outsider join error = %v, want ErrNotFound", err)
 	}
-
-	// Share: participant or group member; outsider is hidden.
-	shared, err := f.svc.Share(ctx, f.member, groupMatch.ID, false)
-	if err != nil || shared.Token != groupMatch.Share.Token || shared.URL != groupMatch.Share.URL ||
-		len(shared.OpenSlots) != 1 || shared.OpenSlots[0] != SideB {
-		t.Fatalf("Share(member) = %+v, %v", shared, err)
-	}
-	if _, err := f.svc.Share(ctx, f.out, groupMatch.ID, false); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("Share(outsider) error = %v, want ErrNotFound", err)
-	}
-	rotated, err := f.svc.Share(ctx, f.owner, groupMatch.ID, true)
-	if err != nil || rotated.Token == "" || rotated.Token == groupMatch.Share.Token {
-		t.Fatalf("Share(regenerate) = %+v, %v; want fresh token", rotated, err)
-	}
-	if _, err := f.svc.Preview(ctx, groupMatch.Share.Token); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("Preview(old token) error = %v, want ErrNotFound", err)
-	}
-	freshPreview, err := f.svc.Preview(ctx, rotated.Token)
-	if err != nil || freshPreview.State != StateOpen {
-		t.Errorf("Preview(rotated token) = %+v, %v", freshPreview, err)
-	}
-}
-
-func TestJoinSharedMatch(t *testing.T) {
-	f := newFixture(t)
-	ctx := context.Background()
-
-	groupMatch, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
-	if err != nil {
-		t.Fatalf("CreateGroupMatch() error = %v", err)
-	}
-
-	if _, err := f.svc.Join(ctx, f.out, groupMatch.Share.Token, SideB); !errors.Is(err, service.ErrForbidden) {
-		t.Errorf("outsider group join error = %v, want ErrForbidden", err)
-	}
-	if _, err := f.svc.Join(ctx, f.member, groupMatch.Share.Token, "C"); !errors.Is(err, service.ErrValidation) {
+	if _, err := f.svc.Join(ctx, f.member, groupMatch.ID, "C"); !errors.Is(err, service.ErrValidation) {
 		t.Errorf("invalid side error = %v, want ErrValidation", err)
 	}
-	if _, err := f.svc.Join(ctx, f.member, "missing-token", SideB); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("missing token join error = %v, want ErrNotFound", err)
+	if _, err := f.svc.Join(ctx, f.member, uuid.New(), SideB); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("missing match join error = %v, want ErrNotFound", err)
 	}
-	if _, err := f.svc.Join(ctx, uuid.Nil, groupMatch.Share.Token, SideB); !errors.Is(err, service.ErrUnauthenticated) {
+	if _, err := f.svc.Join(ctx, uuid.Nil, groupMatch.ID, SideB); !errors.Is(err, service.ErrUnauthenticated) {
 		t.Errorf("nil actor join error = %v, want ErrUnauthenticated", err)
 	}
 
 	f.clock = f.clock.Add(time.Minute)
-	joined, err := f.svc.Join(ctx, f.member, groupMatch.Share.Token, SideB)
+	joined, err := f.svc.Join(ctx, f.member, groupMatch.ID, SideB)
 	if err != nil {
 		t.Fatalf("Join(member) error = %v", err)
 	}
-	if len(joined.Participants) != 2 || len(joined.OpenSlots) != 0 {
-		t.Fatalf("joined participants = %+v, open slots = %v", joined.Participants, joined.OpenSlots)
+	if joined.Revision != 2 || len(joined.Participants) != 2 || len(joined.OpenSlots) != 0 {
+		t.Fatalf("joined revision = %d, participants = %+v, open slots = %v", joined.Revision, joined.Participants, joined.OpenSlots)
 	}
 	var joiner *Participant
 	for index := range joined.Participants {
@@ -631,26 +685,71 @@ func TestJoinSharedMatch(t *testing.T) {
 		t.Errorf("events = %+v", joined.Events)
 	}
 
-	// Joining again is idempotent, even with a different side.
-	idempotent, err := f.svc.Join(ctx, f.member, groupMatch.Share.Token, SideA)
-	if err != nil || len(idempotent.Participants) != 2 || len(idempotent.Events) != 2 {
+	update := expectStreamUpdate(t, stream.Updates, StateOpen, 2)
+	snapshot := decodeSnapshot(t, update)
+	if snapshot.MatchID != groupMatch.ID || snapshot.State != StateOpen || snapshot.Revision != 2 ||
+		snapshot.Match == nil || len(snapshot.Match.Participants) != 2 || len(snapshot.Match.OpenSlots) != 0 {
+		t.Errorf("join snapshot = %+v", snapshot)
+	}
+	expectNoUpdate(t, stream.Updates)
+
+	// Joining again is idempotent, even with a different side: detail only,
+	// no event, revision bump, or publish.
+	beforeEvents := len(f.store.events[groupMatch.ID])
+	idempotent, err := f.svc.Join(ctx, f.member, groupMatch.ID, SideA)
+	if err != nil || idempotent.Revision != 2 || len(idempotent.Participants) != 2 || len(idempotent.Events) != beforeEvents {
 		t.Errorf("idempotent join = %+v, %v", idempotent, err)
 	}
+	for _, participant := range idempotent.Participants {
+		if participant.UserID == f.member && participant.Side != SideB {
+			t.Errorf("idempotent join changed side = %q, want B", participant.Side)
+		}
+	}
+	if got := f.store.matches[groupMatch.ID].Revision; got != 2 {
+		t.Errorf("revision after idempotent join = %d, want 2", got)
+	}
+	expectNoUpdate(t, stream.Updates)
+}
 
+func TestJoinConflictAndFullSide(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	full, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch(full) error = %v", err)
+	}
+	if _, err := f.svc.Join(ctx, f.member, full.ID, SideB); err != nil {
+		t.Fatalf("Join(full member) error = %v", err)
+	}
 	// Full match: another group member gets a conflict.
-	if _, err := f.svc.Join(ctx, f.admin, groupMatch.Share.Token, SideA); !errors.Is(err, service.ErrConflict) {
+	if _, err := f.svc.Join(ctx, f.admin, full.ID, SideA); !errors.Is(err, service.ErrConflict) {
 		t.Errorf("full match join error = %v, want ErrConflict", err)
+	}
+	if got := f.store.matches[full.ID].Revision; got != 2 {
+		t.Errorf("revision after rejected join = %d, want 2", got)
+	}
+
+	// Doubles side capacity: a third player cannot claim the full side.
+	doubles, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatDoubles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch(doubles) error = %v", err)
+	}
+	if _, err := f.svc.Join(ctx, f.admin, doubles.ID, SideA); err != nil {
+		t.Fatalf("Join(doubles admin) error = %v", err)
+	}
+	if _, err := f.svc.Join(ctx, f.member, doubles.ID, SideA); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("full side join error = %v, want ErrConflict", err)
 	}
 
 	// Non-open match: submitting fills the match and moves it to pending.
 	f.clock = f.clock.Add(MinFoosballDuration)
-	if _, err := f.svc.SubmitResult(ctx, f.owner, groupMatch.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+	if _, err := f.svc.SubmitResult(ctx, f.owner, full.ID, ResultInput{Final: []int{10, 7}}); err != nil {
 		t.Fatalf("SubmitResult() error = %v", err)
 	}
-	if _, err := f.svc.Join(ctx, f.admin, groupMatch.Share.Token, SideA); !errors.Is(err, service.ErrConflict) {
+	if _, err := f.svc.Join(ctx, f.admin, full.ID, SideA); !errors.Is(err, service.ErrConflict) {
 		t.Errorf("pending match join error = %v, want ErrConflict", err)
 	}
-
 }
 
 func TestListsAndPagination(t *testing.T) {
@@ -764,7 +863,7 @@ func TestSubmitResultFlow(t *testing.T) {
 		if err != nil {
 			t.Fatalf("create match error = %v", err)
 		}
-		detail, err = f.svc.Join(ctx, f.member, detail.Share.Token, SideB)
+		detail, err = f.svc.Join(ctx, f.member, detail.ID, SideB)
 		if err != nil {
 			t.Fatalf("join match error = %v", err)
 		}
@@ -810,7 +909,7 @@ func TestSubmitResultFlow(t *testing.T) {
 		t.Errorf("response = %+v", response)
 	}
 	stored := f.store.matches[full.ID]
-	if stored.State != StatePending || stored.Score == nil || len(stored.Score.Final) != 2 || stored.Score.Final[0] != 10 ||
+	if stored.State != StatePending || stored.Revision != 3 || stored.Score == nil || len(stored.Score.Final) != 2 || stored.Score.Final[0] != 10 ||
 		stored.Score.Final[1] != 7 || stored.Score.Games != nil || stored.SubmittedBy == nil || *stored.SubmittedBy != f.owner ||
 		stored.SubmittedAt == nil || !stored.SubmittedAt.Equal(f.clock) {
 		t.Errorf("stored match = %+v", stored)
@@ -820,13 +919,16 @@ func TestSubmitResultFlow(t *testing.T) {
 	}
 
 	// Idempotent retry: same submitter and score returns the same response and
-	// does not append another event.
+	// does not append another event or bump the revision.
 	retry, err := f.svc.SubmitResult(ctx, f.owner, full.ID, ResultInput{Final: []int{10, 7}})
 	if err != nil || retry.Match != response.Match || retry.Preview != nil {
 		t.Errorf("idempotent retry = %+v, %v; want %+v", retry, err, response)
 	}
 	if events := f.store.events[full.ID]; len(events) != 3 {
 		t.Errorf("events after retry = %d, want 3", len(events))
+	}
+	if got := f.store.matches[full.ID].Revision; got != 3 {
+		t.Errorf("revision after retry = %d, want 3", got)
 	}
 	// Different score or different submitter while pending: conflict.
 	if _, err := f.svc.SubmitResult(ctx, f.owner, full.ID, ResultInput{Final: []int{10, 8}}); !errors.Is(err, service.ErrConflict) {
@@ -864,24 +966,24 @@ func TestSubmitResultFlow(t *testing.T) {
 	}
 }
 
-func expectUpdate(t *testing.T, updates <-chan Update, wantMatch uuid.UUID, wantState string) Update {
+func expectStreamUpdate(t *testing.T, updates <-chan StreamUpdate, wantState string, wantRevision int64) StreamUpdate {
 	t.Helper()
 	select {
 	case update, ok := <-updates:
 		if !ok {
 			t.Fatal("update stream closed, want update")
 		}
-		if update.MatchID != wantMatch || update.State != wantState {
-			t.Errorf("update = %+v, want match %v state %q", update, wantMatch, wantState)
+		if update.State != wantState || update.Revision != wantRevision {
+			t.Errorf("update state/revision = %q/%d, want %q/%d", update.State, update.Revision, wantState, wantRevision)
 		}
 		return update
 	case <-time.After(time.Second):
-		t.Fatalf("timed out waiting for update state %q", wantState)
-		return Update{}
+		t.Fatalf("timed out waiting for update state %q revision %d", wantState, wantRevision)
+		return StreamUpdate{}
 	}
 }
 
-func expectNoUpdate(t *testing.T, updates <-chan Update) {
+func expectNoUpdate(t *testing.T, updates <-chan StreamUpdate) {
 	t.Helper()
 	select {
 	case update := <-updates:
@@ -890,7 +992,7 @@ func expectNoUpdate(t *testing.T, updates <-chan Update) {
 	}
 }
 
-func expectClosed(t *testing.T, updates <-chan Update) {
+func expectClosed(t *testing.T, updates <-chan StreamUpdate) {
 	t.Helper()
 	select {
 	case update, ok := <-updates:
@@ -899,6 +1001,34 @@ func expectClosed(t *testing.T, updates <-chan Update) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for stream close")
+	}
+}
+
+func decodeSnapshot(t *testing.T, update StreamUpdate) Snapshot {
+	t.Helper()
+	var snapshot Snapshot
+	if err := json.Unmarshal(update.JSON, &snapshot); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	return snapshot
+}
+
+func expectSingleSnapshot(t *testing.T, recorder *testBroker, wantState string, wantRevision int64) Snapshot {
+	t.Helper()
+	snapshots := recorder.take()
+	if len(snapshots) != 1 {
+		t.Fatalf("published snapshots = %d (%+v), want 1 state %q revision %d", len(snapshots), snapshots, wantState, wantRevision)
+	}
+	if snapshots[0].State != wantState || snapshots[0].Revision != wantRevision {
+		t.Errorf("published snapshot state/revision = %q/%d, want %q/%d", snapshots[0].State, snapshots[0].Revision, wantState, wantRevision)
+	}
+	return snapshots[0]
+}
+
+func expectNoPublished(t *testing.T, recorder *testBroker) {
+	t.Helper()
+	if snapshots := recorder.take(); len(snapshots) != 0 {
+		t.Errorf("unexpected published snapshots = %+v", snapshots)
 	}
 }
 
@@ -911,82 +1041,115 @@ func TestLiveMatchUpdates(t *testing.T) {
 		t.Fatalf("CreateGroupMatch() error = %v", err)
 	}
 
-	matchUpdates, unsubscribeMatch, err := f.svc.SubscribeMatch(ctx, f.member, groupMatch.ID)
+	stream, err := f.svc.SubscribeMatch(ctx, f.member, []byte("member-session"), groupMatch.ID)
 	if err != nil {
 		t.Fatalf("SubscribeMatch(member) error = %v", err)
 	}
-	defer unsubscribeMatch()
-	publicUpdates, unsubscribePublic, err := f.svc.SubscribeShare(ctx, groupMatch.Share.Token)
-	if err != nil {
-		t.Fatalf("SubscribeShare() error = %v", err)
-	}
-	defer unsubscribePublic()
+	defer stream.Unsubscribe()
 
-	if _, _, err := f.svc.SubscribeMatch(ctx, f.out, groupMatch.ID); !errors.Is(err, service.ErrNotFound) {
+	if stream.Initial.State != StateOpen || stream.Initial.Revision != 1 {
+		t.Errorf("initial state/revision = %q/%d, want open/1", stream.Initial.State, stream.Initial.Revision)
+	}
+	initial := decodeSnapshot(t, stream.Initial)
+	if initial.MatchID != groupMatch.ID || initial.State != StateOpen || initial.Revision != 1 || initial.Match == nil {
+		t.Fatalf("initial snapshot = %+v", initial)
+	}
+	if len(initial.Match.Participants) != 1 || initial.Match.Participants[0].UserID != f.owner ||
+		initial.Match.Participants[0].Name != "Owner" || initial.Match.Participants[0].Side != SideA {
+		t.Errorf("initial participants = %+v", initial.Match.Participants)
+	}
+	if len(initial.Match.OpenSlots) != 1 || initial.Match.OpenSlots[0] != SideB {
+		t.Errorf("initial open slots = %v, want [B]", initial.Match.OpenSlots)
+	}
+	if len(initial.Match.Events) != 1 || initial.Match.Events[0].Type != "created" {
+		t.Errorf("initial events = %+v", initial.Match.Events)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(stream.Initial.JSON, &raw); err != nil {
+		t.Fatalf("unmarshal raw initial snapshot: %v", err)
+	}
+	matchRaw, ok := raw["match"].(map[string]any)
+	if !ok {
+		t.Fatalf("raw snapshot match = %#v, want object", raw["match"])
+	}
+	eventsRaw, ok := matchRaw["events"].([]any)
+	if !ok || len(eventsRaw) != 1 {
+		t.Fatalf("raw snapshot events = %#v, want one compact event", matchRaw["events"])
+	}
+	eventRaw, _ := eventsRaw[0].(map[string]any)
+	if _, exists := eventRaw["data"]; exists {
+		t.Errorf("compact event leaked data: %#v", eventRaw)
+	}
+
+	if _, err := f.svc.SubscribeMatch(ctx, f.out, []byte("out-session"), groupMatch.ID); !errors.Is(err, service.ErrNotFound) {
 		t.Errorf("SubscribeMatch(outsider) error = %v, want ErrNotFound", err)
 	}
-	if _, _, err := f.svc.SubscribeMatch(ctx, uuid.Nil, groupMatch.ID); !errors.Is(err, service.ErrUnauthenticated) {
+	if _, err := f.svc.SubscribeMatch(ctx, uuid.Nil, []byte("session"), groupMatch.ID); !errors.Is(err, service.ErrUnauthenticated) {
 		t.Errorf("SubscribeMatch(nil actor) error = %v, want ErrUnauthenticated", err)
 	}
-	if _, _, err := f.svc.SubscribeMatch(ctx, f.owner, uuid.New()); !errors.Is(err, service.ErrNotFound) {
+	if _, err := f.svc.SubscribeMatch(ctx, f.owner, nil, groupMatch.ID); !errors.Is(err, service.ErrUnauthenticated) {
+		t.Errorf("SubscribeMatch(empty session) error = %v, want ErrUnauthenticated", err)
+	}
+	if _, err := f.svc.SubscribeMatch(ctx, f.owner, []byte("session"), uuid.New()); !errors.Is(err, service.ErrNotFound) {
 		t.Errorf("SubscribeMatch(unknown match) error = %v, want ErrNotFound", err)
 	}
-	if _, _, err := f.svc.SubscribeShare(ctx, "missing-token"); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("SubscribeShare(missing) error = %v, want ErrNotFound", err)
-	}
-	if _, _, err := f.svc.SubscribeShare(ctx, "   "); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("SubscribeShare(blank) error = %v, want ErrNotFound", err)
-	}
 
-	// Join publishes an update after commit to both match and public streams.
+	// Join publishes a revision 2 open snapshot after commit.
 	f.clock = f.clock.Add(time.Minute)
-	if _, err := f.svc.Join(ctx, f.member, groupMatch.Share.Token, SideB); err != nil {
+	if _, err := f.svc.Join(ctx, f.member, groupMatch.ID, SideB); err != nil {
 		t.Fatalf("Join() error = %v", err)
 	}
-	expectUpdate(t, matchUpdates, groupMatch.ID, StateOpen)
-	expectUpdate(t, publicUpdates, groupMatch.ID, StateOpen)
-	expectNoUpdate(t, matchUpdates)
-	expectNoUpdate(t, publicUpdates)
+	update := expectStreamUpdate(t, stream.Updates, StateOpen, 2)
+	snapshot := decodeSnapshot(t, update)
+	if snapshot.MatchID != groupMatch.ID || snapshot.Match == nil ||
+		len(snapshot.Match.Participants) != 2 || len(snapshot.Match.OpenSlots) != 0 {
+		t.Errorf("join snapshot = %+v", snapshot)
+	}
+	expectNoUpdate(t, stream.Updates)
 
-	// Rotating the share link while open publishes the update, closes the old
-	// public stream, rejects the old token, and keeps the new token live.
-	rotated, err := f.svc.Share(ctx, f.owner, groupMatch.ID, true)
-	if err != nil {
-		t.Fatalf("Share(regenerate) error = %v", err)
-	}
-	expectUpdate(t, matchUpdates, groupMatch.ID, StateOpen)
-	expectUpdate(t, publicUpdates, groupMatch.ID, StateOpen)
-	expectClosed(t, publicUpdates)
-	if _, _, err := f.svc.SubscribeShare(ctx, groupMatch.Share.Token); !errors.Is(err, service.ErrNotFound) {
-		t.Errorf("SubscribeShare(old token) error = %v, want ErrNotFound", err)
-	}
-	newPublicUpdates, unsubscribeNewPublic, err := f.svc.SubscribeShare(ctx, rotated.Token)
-	if err != nil {
-		t.Fatalf("SubscribeShare(new token) error = %v", err)
-	}
-	defer unsubscribeNewPublic()
-
-	// Result submission publishes a terminal score_submitted update and closes
-	// every stream; idempotent retry does not reopen or publish again.
+	// Submit publishes a live pending snapshot (stream stays open), and an
+	// idempotent retry does not publish again.
 	f.clock = f.clock.Add(MinFoosballDuration)
 	if _, err := f.svc.SubmitResult(ctx, f.owner, groupMatch.ID, ResultInput{Final: []int{10, 7}}); err != nil {
 		t.Fatalf("SubmitResult() error = %v", err)
 	}
-	for name, updates := range map[string]<-chan Update{"match": matchUpdates, "public": newPublicUpdates} {
-		update := expectUpdate(t, updates, groupMatch.ID, StatePending)
-		if update.Status != UpdateStatusScoreSubmitted {
-			t.Errorf("%s terminal update status = %q, want %q", name, update.Status, UpdateStatusScoreSubmitted)
-		}
-		expectClosed(t, updates)
+	update = expectStreamUpdate(t, stream.Updates, StatePending, 3)
+	snapshot = decodeSnapshot(t, update)
+	if snapshot.Match == nil || snapshot.Match.Score == nil || snapshot.Match.SubmittedBy == nil ||
+		*snapshot.Match.SubmittedBy != f.owner || snapshot.Match.SubmittedAt == nil {
+		t.Errorf("pending snapshot = %+v", snapshot)
 	}
+	expectNoUpdate(t, stream.Updates)
 	if _, err := f.svc.SubmitResult(ctx, f.owner, groupMatch.ID, ResultInput{Final: []int{10, 7}}); err != nil {
 		t.Fatalf("SubmitResult(retry) error = %v", err)
 	}
-	if _, _, err := f.svc.SubscribeMatch(ctx, f.member, groupMatch.ID); !errors.Is(err, service.ErrConflict) {
-		t.Errorf("SubscribeMatch(pending) error = %v, want ErrConflict", err)
+	expectNoUpdate(t, stream.Updates)
+
+	// Pending matches accept a subscription with their current snapshot.
+	pendingStream, err := f.svc.SubscribeMatch(ctx, f.owner, []byte("owner-session"), groupMatch.ID)
+	if err != nil {
+		t.Fatalf("SubscribeMatch(pending) error = %v", err)
 	}
-	if _, _, err := f.svc.SubscribeShare(ctx, rotated.Token); !errors.Is(err, service.ErrConflict) {
-		t.Errorf("SubscribeShare(pending) error = %v, want ErrConflict", err)
+	defer pendingStream.Unsubscribe()
+	if pendingStream.Initial.State != StatePending || pendingStream.Initial.Revision != 3 {
+		t.Errorf("pending initial = %q/%d, want pending/3", pendingStream.Initial.State, pendingStream.Initial.Revision)
+	}
+
+	// Confirm publishes a terminal valid snapshot to every stream and closes
+	// the streams; terminal matches reject new subscriptions.
+	if _, err := f.svc.Confirm(ctx, f.member, groupMatch.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	for name, updates := range map[string]<-chan StreamUpdate{"member": stream.Updates, "owner": pendingStream.Updates} {
+		terminal := expectStreamUpdate(t, updates, StateValid, 4)
+		snapshot := decodeSnapshot(t, terminal)
+		if snapshot.MatchID != groupMatch.ID || snapshot.Match == nil || snapshot.Match.HasOpenDispute {
+			t.Errorf("%s terminal snapshot = %+v", name, snapshot)
+		}
+		expectClosed(t, updates)
+	}
+	if _, err := f.svc.SubscribeMatch(ctx, f.member, []byte("member-session"), groupMatch.ID); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("SubscribeMatch(terminal) error = %v, want ErrConflict", err)
 	}
 
 	// A fresh open match stream closes on shutdown, and new subscriptions are
@@ -995,106 +1158,469 @@ func TestLiveMatchUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateGroupMatch(second) error = %v", err)
 	}
-	openUpdates, unsubscribeOpen, err := f.svc.SubscribeMatch(ctx, f.member, second.ID)
+	openStream, err := f.svc.SubscribeMatch(ctx, f.member, []byte("member-session"), second.ID)
 	if err != nil {
 		t.Fatalf("SubscribeMatch(second) error = %v", err)
 	}
-	defer unsubscribeOpen()
+	defer openStream.Unsubscribe()
 	f.svc.Shutdown()
-	expectClosed(t, openUpdates)
-	if _, _, err := f.svc.SubscribeMatch(ctx, f.member, second.ID); !errors.Is(err, service.ErrUnavailable) {
+	expectClosed(t, openStream.Updates)
+	if _, err := f.svc.SubscribeMatch(ctx, f.member, []byte("member-session"), second.ID); !errors.Is(err, service.ErrUnavailable) {
 		t.Errorf("SubscribeMatch(after shutdown) error = %v, want ErrUnavailable", err)
 	}
 }
 
-func TestUpdateBrokerCoalescesSlowSubscriber(t *testing.T) {
-	broker := newMatchUpdateBroker()
-	matchID := uuid.New()
-	live, unsubscribe, err := broker.SubscribeMatch(matchID, uuid.New())
+func TestSubscribeMatchDisputedAndTerminalStates(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
 	if err != nil {
-		t.Fatalf("subscribeMatch() error = %v", err)
+		t.Fatalf("CreateGroupMatch() error = %v", err)
 	}
-	defer unsubscribe()
-	for index := 0; index < streamBufferSize; index++ {
-		broker.Publish(matchID, StateOpen, "")
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
+		t.Fatalf("Join() error = %v", err)
 	}
-	broker.Publish(matchID, StatePending, UpdateStatusScoreSubmitted)
-	received := 0
-	var updates []Update
-	for {
-		select {
-		case update, ok := <-live:
-			if !ok {
-				t.Fatal("live subscription closed unexpectedly")
-			}
-			updates = append(updates, update)
-			received++
-			if received > streamBufferSize {
-				t.Fatalf("received %d buffered updates, want at most %d", received, streamBufferSize)
-			}
-			if len(live) == 0 {
-				if received != streamBufferSize {
-					t.Errorf("received %d buffered updates, want %d", received, streamBufferSize)
-				}
-				last := updates[len(updates)-1]
-				if last.State != StatePending || last.Status != UpdateStatusScoreSubmitted {
-					t.Errorf("latest buffered update = %+v", last)
-				}
-				broker.CloseMatch(matchID)
-				if _, ok := <-live; ok {
-					t.Error("live subscription stayed open after closeMatch")
-				}
-				return
-			}
-		default:
-			t.Fatalf("expected buffered updates, received %d", received)
+	f.clock = f.clock.Add(MinFoosballDuration)
+	if _, err := f.svc.SubmitResult(ctx, f.owner, detail.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult() error = %v", err)
+	}
+	stream, err := f.svc.SubscribeMatch(ctx, f.member, []byte("session"), detail.ID)
+	if err != nil {
+		t.Fatalf("SubscribeMatch(pending) error = %v", err)
+	}
+	defer stream.Unsubscribe()
+	if stream.Initial.State != StatePending || stream.Initial.Revision != 3 {
+		t.Errorf("pending initial = %q/%d, want pending/3", stream.Initial.State, stream.Initial.Revision)
+	}
+
+	if _, err := f.svc.Dispute(ctx, f.member, detail.ID, DisputeInput{Reason: "secret dispute reason"}); err != nil {
+		t.Fatalf("Dispute() error = %v", err)
+	}
+	update := expectStreamUpdate(t, stream.Updates, StateDisputed, 4)
+	snapshot := decodeSnapshot(t, update)
+	if snapshot.Match == nil || !snapshot.Match.HasOpenDispute {
+		t.Errorf("disputed snapshot = %+v", snapshot)
+	}
+	if bytes.Contains(update.JSON, []byte("secret dispute reason")) {
+		t.Errorf("disputed snapshot leaked dispute reason: %s", update.JSON)
+	}
+	disputedStream, err := f.svc.SubscribeMatch(ctx, f.owner, []byte("owner-session"), detail.ID)
+	if err != nil {
+		t.Fatalf("SubscribeMatch(disputed) error = %v", err)
+	}
+	defer disputedStream.Unsubscribe()
+	if disputedStream.Initial.State != StateDisputed || disputedStream.Initial.Revision != 4 {
+		t.Errorf("disputed initial = %q/%d, want disputed/4", disputedStream.Initial.State, disputedStream.Initial.Revision)
+	}
+
+	if _, err := f.svc.Resolve(ctx, f.admin, detail.ID, ResolveInput{Resolution: "valid"}); err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	for name, updates := range map[string]<-chan StreamUpdate{"member": stream.Updates, "owner": disputedStream.Updates} {
+		terminal := expectStreamUpdate(t, updates, StateValid, 5)
+		snapshot := decodeSnapshot(t, terminal)
+		if snapshot.Match == nil || snapshot.Match.HasOpenDispute {
+			t.Errorf("%s resolved snapshot = %+v", name, snapshot)
 		}
+		expectClosed(t, updates)
+	}
+	if _, err := f.svc.SubscribeMatch(ctx, f.owner, []byte("owner-session"), detail.ID); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("SubscribeMatch(terminal) error = %v, want ErrConflict", err)
 	}
 }
 
-func TestMatchUpdateBrokerLimits(t *testing.T) {
-	t.Run("per-match cap", func(t *testing.T) {
-		broker := newMatchUpdateBroker()
-		matchID := uuid.New()
-		for index := 0; index < maxMatchStreamSubs; index++ {
-			_, unsubscribe, err := broker.SubscribeMatch(matchID, uuid.New())
-			if err != nil {
-				t.Fatalf("subscribeMatch(%d) error = %v", index, err)
-			}
-			defer unsubscribe()
-		}
-		if _, _, err := broker.SubscribeMatch(matchID, uuid.New()); !errors.Is(err, service.ErrUnavailable) {
-			t.Errorf("subscribeMatch beyond cap error = %v, want ErrUnavailable", err)
-		}
-		if _, _, err := broker.SubscribeToken(matchID, "share-token"); !errors.Is(err, service.ErrUnavailable) {
-			t.Errorf("subscribeToken beyond cap error = %v, want ErrUnavailable", err)
-		}
-		broker.CloseAll()
-	})
+func TestResultMutationsPublishRevisionSnapshots(t *testing.T) {
+	recorder := newTestBroker()
+	f := newFixtureWithBroker(t, recorder)
+	ctx := context.Background()
 
-	t.Run("per-user cap", func(t *testing.T) {
-		broker := newMatchUpdateBroker()
-		userID := uuid.New()
-		var unsubscribes []func()
-		for index := 0; index < maxUserStreamSubs; index++ {
-			_, unsubscribe, err := broker.SubscribeMatch(uuid.New(), userID)
-			if err != nil {
-				t.Fatalf("subscribeMatch(%d) error = %v", index, err)
-			}
-			unsubscribes = append(unsubscribes, unsubscribe)
-		}
-		if _, _, err := broker.SubscribeMatch(uuid.New(), userID); !errors.Is(err, service.ErrUnavailable) {
-			t.Errorf("subscribeMatch beyond user cap error = %v, want ErrUnavailable", err)
-		}
-		unsubscribes[0]()
-		_, unsubscribe, err := broker.SubscribeMatch(uuid.New(), userID)
+	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch() error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
+		t.Fatalf("Join() error = %v", err)
+	}
+	joined := expectSingleSnapshot(t, recorder, StateOpen, 2)
+	if joined.MatchID != detail.ID || joined.Match == nil || len(joined.Match.Participants) != 2 {
+		t.Errorf("join snapshot = %+v", joined)
+	}
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideA); err != nil {
+		t.Fatalf("Join(retry) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[detail.ID].Revision; got != 2 {
+		t.Errorf("revision after idempotent join = %d, want 2", got)
+	}
+
+	f.clock = f.clock.Add(MinFoosballDuration)
+	if _, err := f.svc.SubmitResult(ctx, f.owner, detail.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult() error = %v", err)
+	}
+	submitted := expectSingleSnapshot(t, recorder, StatePending, 3)
+	if submitted.MatchID != detail.ID || submitted.Match == nil || submitted.Match.Score == nil ||
+		submitted.Match.SubmittedBy == nil || *submitted.Match.SubmittedBy != f.owner {
+		t.Errorf("submit snapshot = %+v", submitted)
+	}
+	if _, err := f.svc.SubmitResult(ctx, f.owner, detail.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult(retry) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[detail.ID].Revision; got != 3 {
+		t.Errorf("revision after idempotent submit = %d, want 3", got)
+	}
+
+	if _, err := f.svc.Confirm(ctx, f.member, detail.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	confirmed := expectSingleSnapshot(t, recorder, StateValid, 4)
+	if confirmed.MatchID != detail.ID || confirmed.Match == nil || confirmed.Match.HasOpenDispute {
+		t.Errorf("confirm snapshot = %+v", confirmed)
+	}
+	if _, err := f.svc.Confirm(ctx, f.member, detail.ID); err != nil {
+		t.Fatalf("Confirm(retry) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[detail.ID].Revision; got != 4 {
+		t.Errorf("revision after idempotent confirm = %d, want 4", got)
+	}
+
+	makePending := func() MatchDetail {
+		t.Helper()
+		created, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
 		if err != nil {
-			t.Errorf("subscribeMatch after release error = %v", err)
-			return
+			t.Fatalf("CreateGroupMatch() error = %v", err)
 		}
-		unsubscribe()
-		broker.CloseAll()
-	})
+		expectNoPublished(t, recorder)
+		if _, err := f.svc.Join(ctx, f.member, created.ID, SideB); err != nil {
+			t.Fatalf("Join() error = %v", err)
+		}
+		expectSingleSnapshot(t, recorder, StateOpen, 2)
+		f.clock = f.clock.Add(MinFoosballDuration)
+		if _, err := f.svc.SubmitResult(ctx, f.owner, created.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+			t.Fatalf("SubmitResult() error = %v", err)
+		}
+		expectSingleSnapshot(t, recorder, StatePending, 3)
+		return created
+	}
+
+	// Dispute and resolve valid.
+	disputedMatch := makePending()
+	if _, err := f.svc.Dispute(ctx, f.member, disputedMatch.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute() error = %v", err)
+	}
+	disputed := expectSingleSnapshot(t, recorder, StateDisputed, 4)
+	if disputed.MatchID != disputedMatch.ID || disputed.Match == nil || !disputed.Match.HasOpenDispute {
+		t.Errorf("dispute snapshot = %+v", disputed)
+	}
+	if _, err := f.svc.Dispute(ctx, f.member, disputedMatch.ID, DisputeInput{Reason: "again"}); err != nil {
+		t.Fatalf("Dispute(retry) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[disputedMatch.ID].Revision; got != 4 {
+		t.Errorf("revision after idempotent dispute = %d, want 4", got)
+	}
+	if _, err := f.svc.Resolve(ctx, f.admin, disputedMatch.ID, ResolveInput{Resolution: "valid"}); err != nil {
+		t.Fatalf("Resolve(valid) error = %v", err)
+	}
+	resolved := expectSingleSnapshot(t, recorder, StateValid, 5)
+	if resolved.MatchID != disputedMatch.ID || resolved.Match == nil || resolved.Match.HasOpenDispute {
+		t.Errorf("resolve snapshot = %+v", resolved)
+	}
+	if _, err := f.svc.Resolve(ctx, f.admin, disputedMatch.ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Resolve(retry) error = %v, want ErrConflict", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[disputedMatch.ID].Revision; got != 5 {
+		t.Errorf("revision after resolved retry = %d, want 5", got)
+	}
+
+	// Dispute and resolve voided.
+	voidMatch := makePending()
+	if _, err := f.svc.Dispute(ctx, f.member, voidMatch.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute() error = %v", err)
+	}
+	expectSingleSnapshot(t, recorder, StateDisputed, 4)
+	if _, err := f.svc.Resolve(ctx, f.admin, voidMatch.ID, ResolveInput{Resolution: "voided"}); err != nil {
+		t.Fatalf("Resolve(voided) error = %v", err)
+	}
+	voided := expectSingleSnapshot(t, recorder, StateVoided, 5)
+	if voided.MatchID != voidMatch.ID || voided.Match == nil || voided.Match.HasOpenDispute {
+		t.Errorf("voided snapshot = %+v", voided)
+	}
+
+	// Edit pending score, then finalize valid.
+	editMatch := makePending()
+	edited, err := f.svc.Edit(ctx, f.admin, editMatch.ID, EditInput{Score: &ResultInput{Final: []int{7, 10}}})
+	if err != nil || edited.State != StatePending || edited.Revision != 4 || edited.Score == nil || edited.Score.Final[0] != 7 {
+		t.Fatalf("Edit(score) = %+v, %v", edited, err)
+	}
+	editSnapshot := expectSingleSnapshot(t, recorder, StatePending, 4)
+	if editSnapshot.MatchID != editMatch.ID || editSnapshot.Match == nil || editSnapshot.Match.Score == nil || editSnapshot.Match.Score.Final[0] != 7 {
+		t.Errorf("edit snapshot = %+v", editSnapshot)
+	}
+	invalidState := StateDisputed
+	if _, err := f.svc.Edit(ctx, f.admin, editMatch.ID, EditInput{State: &invalidState}); !errors.Is(err, service.ErrValidation) {
+		t.Errorf("Edit(invalid state) error = %v, want ErrValidation", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[editMatch.ID].Revision; got != 4 {
+		t.Errorf("revision after invalid edit = %d, want 4", got)
+	}
+	validState := StateValid
+	finalized, err := f.svc.Edit(ctx, f.admin, editMatch.ID, EditInput{State: &validState})
+	if err != nil || finalized.State != StateValid || finalized.Revision != 5 {
+		t.Fatalf("Edit(valid) = %+v, %v", finalized, err)
+	}
+	expectSingleSnapshot(t, recorder, StateValid, 5)
+}
+
+func TestLifecycleUpdatesPublishAndNoOpsDoNot(t *testing.T) {
+	recorder := newTestBroker()
+	f := newFixtureWithBroker(t, recorder)
+	ctx := context.Background()
+
+	openMatch, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch(open) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+
+	if err := f.svc.RemindOpenMatch(ctx, openMatch.ID, f.clock); err != nil {
+		t.Fatalf("RemindOpenMatch() error = %v", err)
+	}
+	if len(f.store.reminders) != 1 || f.store.reminders[0] != openMatch.ID {
+		t.Errorf("reminders = %v, want [%v]", f.store.reminders, openMatch.ID)
+	}
+	expectNoPublished(t, recorder)
+
+	if err := f.svc.ExpireMatch(ctx, openMatch.ID, f.clock); err != nil {
+		t.Fatalf("ExpireMatch() error = %v", err)
+	}
+	expired := expectSingleSnapshot(t, recorder, StateExpired, 2)
+	if expired.MatchID != openMatch.ID || expired.Match == nil {
+		t.Errorf("expired snapshot = %+v", expired)
+	}
+	if got := f.store.matches[openMatch.ID]; got.State != StateExpired || got.Revision != 2 {
+		t.Errorf("expired stored match = %+v", got)
+	}
+	if err := f.svc.ExpireMatch(ctx, openMatch.ID, f.clock.Add(time.Minute)); err != nil {
+		t.Fatalf("ExpireMatch(no-op) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[openMatch.ID].Revision; got != 2 {
+		t.Errorf("revision after expire no-op = %d, want 2", got)
+	}
+	if err := f.svc.RemindOpenMatch(ctx, openMatch.ID, f.clock); err != nil {
+		t.Fatalf("RemindOpenMatch(expired) error = %v", err)
+	}
+	if len(f.store.reminders) != 1 {
+		t.Errorf("reminders after expired = %v, want 1", f.store.reminders)
+	}
+	if err := f.svc.ExpireMatch(ctx, uuid.New(), f.clock); err != nil {
+		t.Fatalf("ExpireMatch(unknown) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+
+	pendingMatch, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch(pending) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if _, err := f.svc.Join(ctx, f.member, pendingMatch.ID, SideB); err != nil {
+		t.Fatalf("Join() error = %v", err)
+	}
+	expectSingleSnapshot(t, recorder, StateOpen, 2)
+	f.clock = f.clock.Add(MinFoosballDuration)
+	if _, err := f.svc.SubmitResult(ctx, f.owner, pendingMatch.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult() error = %v", err)
+	}
+	expectSingleSnapshot(t, recorder, StatePending, 3)
+
+	if err := f.svc.AutoValidateMatch(ctx, pendingMatch.ID, f.clock); err != nil {
+		t.Fatalf("AutoValidateMatch() error = %v", err)
+	}
+	autoValid := expectSingleSnapshot(t, recorder, StateValid, 4)
+	if autoValid.MatchID != pendingMatch.ID || autoValid.Match == nil || autoValid.Match.HasOpenDispute {
+		t.Errorf("auto-valid snapshot = %+v", autoValid)
+	}
+	stored := f.store.matches[pendingMatch.ID]
+	if stored.State != StateValid || stored.Revision != 4 || stored.ValidAt == nil {
+		t.Errorf("auto-valid stored match = %+v", stored)
+	}
+	if len(f.store.jobs) != 2 || f.store.jobs[0] != "rating_apply" || f.store.jobs[1] != "engagement_match_valid" {
+		t.Errorf("auto-valid jobs = %v, want [rating_apply engagement_match_valid]", f.store.jobs)
+	}
+	if err := f.svc.AutoValidateMatch(ctx, pendingMatch.ID, f.clock.Add(time.Minute)); err != nil {
+		t.Fatalf("AutoValidateMatch(no-op) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[pendingMatch.ID].Revision; got != 4 {
+		t.Errorf("revision after auto-validate no-op = %d, want 4", got)
+	}
+
+	stillOpen, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch(still open) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if err := f.svc.AutoValidateMatch(ctx, stillOpen.ID, f.clock); err != nil {
+		t.Fatalf("AutoValidateMatch(open) error = %v", err)
+	}
+	expectNoPublished(t, recorder)
+	if got := f.store.matches[stillOpen.ID]; got.State != StateOpen || got.Revision != 1 {
+		t.Errorf("open match after auto-validate = %+v", got)
+	}
+}
+
+func TestCurrentGroupMembershipControlsViewJoinAndStream(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch() error = %v", err)
+	}
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
+		t.Fatalf("Join(member) error = %v", err)
+	}
+	if _, err := f.svc.Get(ctx, f.member, detail.ID); err != nil {
+		t.Fatalf("Get(member) error = %v", err)
+	}
+	stream, err := f.svc.SubscribeMatch(ctx, f.member, []byte("member-session"), detail.ID)
+	if err != nil {
+		t.Fatalf("SubscribeMatch(member) error = %v", err)
+	}
+	stream.Unsubscribe()
+
+	if _, err := f.svc.Get(ctx, f.out, detail.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Get(outsider) error = %v, want ErrNotFound", err)
+	}
+	if _, err := f.svc.Join(ctx, f.out, detail.ID, SideA); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Join(outsider) error = %v, want ErrNotFound", err)
+	}
+
+	// Removing the membership revokes view, join, and stream access even for
+	// an existing participant.
+	delete(f.store.memberships[f.group], f.member)
+	if _, err := f.svc.Get(ctx, f.member, detail.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Get(former member) error = %v, want ErrNotFound", err)
+	}
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideA); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Join(former member) error = %v, want ErrNotFound", err)
+	}
+	if _, err := f.svc.SubscribeMatch(ctx, f.member, []byte("member-session"), detail.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("SubscribeMatch(former member) error = %v, want ErrNotFound", err)
+	}
+	if _, err := f.svc.Get(ctx, f.owner, detail.ID); err != nil {
+		t.Errorf("Get(current member owner) error = %v, want nil", err)
+	}
+}
+
+func TestRevalidateMatchStream(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch() error = %v", err)
+	}
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
+		t.Fatalf("Join() error = %v", err)
+	}
+	session := []byte("session")
+
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, detail.ID); err != nil {
+		t.Fatalf("Revalidate(owner) error = %v", err)
+	}
+	if err := f.svc.RevalidateMatchStream(ctx, f.member, session, detail.ID); err != nil {
+		t.Fatalf("Revalidate(member) error = %v", err)
+	}
+
+	f.sessions.active = false
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, detail.ID); !errors.Is(err, service.ErrUnauthenticated) {
+		t.Errorf("Revalidate(inactive session) error = %v, want ErrUnauthenticated", err)
+	}
+	f.sessions.active = true
+	if err := f.svc.RevalidateMatchStream(ctx, f.out, session, detail.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Revalidate(outsider) error = %v, want ErrNotFound", err)
+	}
+	if err := f.svc.RevalidateMatchStream(ctx, uuid.Nil, session, detail.ID); !errors.Is(err, service.ErrUnauthenticated) {
+		t.Errorf("Revalidate(nil actor) error = %v, want ErrUnauthenticated", err)
+	}
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, nil, detail.ID); !errors.Is(err, service.ErrUnauthenticated) {
+		t.Errorf("Revalidate(empty session) error = %v, want ErrUnauthenticated", err)
+	}
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, uuid.New()); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Revalidate(unknown match) error = %v, want ErrNotFound", err)
+	}
+
+	delete(f.store.memberships[f.group], f.member)
+	if err := f.svc.RevalidateMatchStream(ctx, f.member, session, detail.ID); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Revalidate(former member) error = %v, want ErrNotFound", err)
+	}
+	f.store.memberships[f.group][f.member] = policy.Membership{UserID: f.member, GroupID: f.group, Role: policy.RoleMember}
+
+	f.sessions.err = errors.New("session backend down")
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, detail.ID); !errors.Is(err, f.sessions.err) {
+		t.Errorf("Revalidate(session error) error = %v, want session error", err)
+	}
+	f.sessions.err = nil
+
+	sessions := f.svc.sessions
+	f.svc.sessions = nil
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, detail.ID); !errors.Is(err, service.ErrUnavailable) {
+		t.Errorf("Revalidate(nil session checker) error = %v, want ErrUnavailable", err)
+	}
+	f.svc.sessions = sessions
+
+	f.clock = f.clock.Add(MinFoosballDuration)
+	if _, err := f.svc.SubmitResult(ctx, f.owner, detail.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult() error = %v", err)
+	}
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, detail.ID); err != nil {
+		t.Errorf("Revalidate(pending) error = %v, want nil", err)
+	}
+	if _, err := f.svc.Confirm(ctx, f.member, detail.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if err := f.svc.RevalidateMatchStream(ctx, f.owner, session, detail.ID); !errors.Is(err, service.ErrConflict) {
+		t.Errorf("Revalidate(terminal) error = %v, want ErrConflict", err)
+	}
+}
+
+func TestSnapshotFallbackWhenBuildFails(t *testing.T) {
+	recorder := newTestBroker()
+	f := newFixtureWithBroker(t, recorder)
+	ctx := context.Background()
+
+	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch() error = %v", err)
+	}
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
+		t.Fatalf("Join() error = %v", err)
+	}
+	expectSingleSnapshot(t, recorder, StateOpen, 2)
+	f.clock = f.clock.Add(MinFoosballDuration)
+
+	f.store.listEventsErr = errors.New("events unavailable")
+	if _, err := f.svc.SubmitResult(ctx, f.owner, detail.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult() error = %v", err)
+	}
+	snapshot := expectSingleSnapshot(t, recorder, StatePending, 3)
+	if snapshot.MatchID != detail.ID || snapshot.Match != nil {
+		t.Errorf("fallback snapshot = %+v, want match nil with pending revision 3", snapshot)
+	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatalf("marshal fallback snapshot: %v", err)
+	}
+	if !bytes.Contains(raw, []byte(`"match":null`)) {
+		t.Errorf("fallback JSON = %s, want match null", raw)
+	}
 }
 
 func TestValidateScore(t *testing.T) {

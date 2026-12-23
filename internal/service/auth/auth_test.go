@@ -116,7 +116,11 @@ func (f *fakeAccountsStore) DeleteAccount(_ context.Context, userID uuid.UUID, d
 }
 
 func newTestService(accounts AccountsStore) *Service {
-	svc := NewService(accounts, policy.NewPolicyService(), 720*time.Hour, time.Hour)
+	return newTestServiceWithRevoker(accounts, nil)
+}
+
+func newTestServiceWithRevoker(accounts AccountsStore, revoker StreamRevoker) *Service {
+	svc := NewService(accounts, policy.NewPolicyService(), 720*time.Hour, time.Hour, revoker)
 	svc.now = func() time.Time { return time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) }
 	return svc
 }
@@ -381,5 +385,54 @@ func TestDeleteAccountPropagatesStoreError(t *testing.T) {
 	}
 	if accounts.deleteAccount.calls != 1 {
 		t.Errorf("DeleteAccount store calls = %d, want 1", accounts.deleteAccount.calls)
+	}
+}
+
+type fakeStreamRevoker struct {
+	sessions []string
+	users    []uuid.UUID
+}
+
+func (f *fakeStreamRevoker) RevokeSession(_ context.Context, sessionID []byte) {
+	f.sessions = append(f.sessions, string(sessionID))
+}
+
+func (f *fakeStreamRevoker) RevokeUserSessions(_ context.Context, userID uuid.UUID) {
+	f.users = append(f.users, userID)
+}
+
+func TestSessionLifecyclePublishesRevocationAndChecksActiveSession(t *testing.T) {
+	accounts := &fakeAccountsStore{}
+	revoker := &fakeStreamRevoker{}
+	svc := newTestServiceWithRevoker(accounts, revoker)
+	ctx := context.Background()
+	sessionID := []byte{7, 8, 9}
+	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+
+	if active, err := svc.SessionActive(ctx, sessionID); err != nil || !active {
+		t.Fatalf("SessionActive(live) = %v, %v; want true, nil", active, err)
+	}
+	accounts.sessionErr = service.ErrUnauthenticated
+	if active, err := svc.SessionActive(ctx, sessionID); err != nil || active {
+		t.Fatalf("SessionActive(revoked) = %v, %v; want false, nil", active, err)
+	}
+	if active, err := svc.SessionActive(ctx, nil); err != nil || active {
+		t.Fatalf("SessionActive(empty) = %v, %v; want false, nil", active, err)
+	}
+
+	if err := svc.Logout(ctx, sessionID); err != nil {
+		t.Fatalf("Logout() error = %v", err)
+	}
+	if err := svc.LogoutAll(ctx, userID); err != nil {
+		t.Fatalf("LogoutAll() error = %v", err)
+	}
+	if err := svc.DeleteAccount(ctx, userID, svc.now()); err != nil {
+		t.Fatalf("DeleteAccount() error = %v", err)
+	}
+	if len(revoker.sessions) != 1 || revoker.sessions[0] != string(sessionID) {
+		t.Errorf("revoked sessions = %q, want [%q]", revoker.sessions, string(sessionID))
+	}
+	if len(revoker.users) != 2 || revoker.users[0] != userID || revoker.users[1] != userID {
+		t.Errorf("revoked users = %v, want user twice", revoker.users)
 	}
 }

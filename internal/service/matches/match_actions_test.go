@@ -52,7 +52,7 @@ func TestMinimumDurationBlocksResultSubmission(t *testing.T) {
 				t.Fatalf("create error = %v", err)
 			}
 			f.clock = f.clock.Add(time.Minute)
-			if _, err := f.svc.Join(ctx, f.member, detail.Share.Token, SideB); err != nil {
+			if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
 				t.Fatalf("join error = %v", err)
 			}
 			// The latest lobby join is the baseline, not creation time.
@@ -80,7 +80,7 @@ func TestMinimumDurationAppliesToFriendlyMatches(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create error = %v", err)
 	}
-	if _, err := f.svc.Join(ctx, f.member, detail.Share.Token, SideB); err != nil {
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
 		t.Fatalf("join error = %v", err)
 	}
 	if _, err := f.svc.SubmitResult(ctx, f.owner, detail.ID, ResultInput{Final: []int{10, 7}}); !errors.Is(err, service.ErrMatchTooShort) {
@@ -101,7 +101,7 @@ func (f *fixture) fullMatch(t *testing.T, sport string, friendly bool) MatchDeta
 	if err != nil {
 		t.Fatalf("create error = %v", err)
 	}
-	if _, err := f.svc.Join(ctx, f.member, detail.Share.Token, SideB); err != nil {
+	if _, err := f.svc.Join(ctx, f.member, detail.ID, SideB); err != nil {
 		t.Fatalf("join error = %v", err)
 	}
 	f.clock = f.clock.Add(MinFoosballDuration)
@@ -205,6 +205,13 @@ func TestDisputeMovesPendingMatchToDisputed(t *testing.T) {
 	retry, err := f.svc.Dispute(ctx, f.member, detail.ID, DisputeInput{Reason: "again"})
 	if err != nil || retry.Dispute.ID != response.Dispute.ID || retry.Match.State != StateDisputed {
 		t.Errorf("Dispute(retry) = %+v, %v; want same dispute", retry, err)
+	}
+	// Policy denials remain hidden on an already-disputed match.
+	if _, err := f.svc.Dispute(ctx, f.owner, detail.ID, DisputeInput{Reason: "submitter"}); !errors.Is(err, service.ErrForbidden) {
+		t.Errorf("Dispute(disputed submitter) error = %v, want ErrForbidden", err)
+	}
+	if _, err := f.svc.Dispute(ctx, f.out, detail.ID, DisputeInput{Reason: "outsider"}); !errors.Is(err, service.ErrNotFound) {
+		t.Errorf("Dispute(disputed outsider) error = %v, want ErrNotFound", err)
 	}
 	got, err := f.svc.Get(ctx, f.owner, detail.ID)
 	if err != nil {
@@ -359,7 +366,7 @@ func TestMatchDetailHeadToHeadOnlyForParticipants(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	provider := &fakeHeadToHead{}
-	f.svc = NewService(f.store, f.svc.policy, f.svc.groupRules, newMatchUpdateBroker(), "https://tabclash.party/", Timings{}, provider)
+	f.svc = NewService(f.store, f.svc.policy, f.svc.groupRules, newTestBroker(), f.sessions, Timings{}, provider)
 	f.svc.now = func() time.Time { return f.clock }
 
 	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})

@@ -47,16 +47,23 @@ func TestGroupOnlyMatchPolicies(t *testing.T) {
 	}
 
 	if !policy.CanViewMatch(owner, match, ownerMembership).Allowed() {
-		t.Fatal("participant denied match view")
+		t.Fatal("member participant denied match view")
 	}
 	if policy.CanViewMatch(outsider, match, nil).Allowed() {
 		t.Fatal("outsider viewed match")
 	}
-	if !policy.CanJoinSharedMatch(Actor{UserID: member}, match, memberMembership).Allowed() {
-		t.Fatal("member denied shared join")
+	formerMember := &Membership{UserID: owner, GroupID: id(0x11), Role: RoleMember}
+	if policy.CanViewMatch(owner, match, formerMember).Allowed() {
+		t.Fatal("former member viewed match")
 	}
-	if policy.CanJoinSharedMatch(Actor{UserID: outsider}, match, nil).Allowed() {
-		t.Fatal("outsider joined shared match")
+	if policy.CanViewMatch(owner, match, nil).Allowed() {
+		t.Fatal("participant without current membership viewed match")
+	}
+	if !policy.CanJoinMatch(Actor{UserID: member}, match, memberMembership).Allowed() {
+		t.Fatal("member denied direct join")
+	}
+	if decision := policy.CanJoinMatch(Actor{UserID: outsider}, match, nil); decision.Allowed() || decision.Reason() != DenyNotFound {
+		t.Fatal("outsider direct join should be not found")
 	}
 	if !policy.CanSubmitResult(member, match).Allowed() || !policy.CanSubmitResult(owner, match).Allowed() {
 		t.Fatal("participant denied result submission")

@@ -27,6 +27,8 @@ const (
 	DefaultMatchReminderAfter      = 6 * time.Hour
 	DefaultMatchExpiryAfter        = 72 * time.Hour
 	DefaultResultAutoValidateAfter = 24 * time.Hour
+	DefaultMaxMatchStreams         = 64
+	DefaultMaxUserStreams          = 8
 )
 
 // OIDCConfig holds one OIDC identity provider's settings.
@@ -45,6 +47,7 @@ func (c OIDCConfig) Enabled() bool {
 // Config holds the API configuration loaded from environment variables.
 type Config struct {
 	DatabaseURL             string
+	ValkeyURL               string
 	Port                    int
 	Env                     string
 	LogLevel                slog.Level
@@ -62,6 +65,8 @@ type Config struct {
 	MatchReminderAfter      time.Duration
 	MatchExpiryAfter        time.Duration
 	ResultAutoValidateAfter time.Duration
+	MaxMatchStreams         int
+	MaxUserStreams          int
 }
 
 // LoadFromEnv loads configuration from the process environment.
@@ -76,6 +81,7 @@ type lookupFunc = func(string) string
 func Load(getenv lookupFunc) (Config, error) {
 	cfg := Config{
 		DatabaseURL:             strings.TrimSpace(getenv("DATABASE_URL")),
+		ValkeyURL:               strings.TrimSpace(getenv("VALKEY_URL")),
 		Port:                    DefaultPort,
 		Env:                     DefaultEnv,
 		LogLevel:                slog.LevelInfo,
@@ -91,6 +97,8 @@ func Load(getenv lookupFunc) (Config, error) {
 		MatchReminderAfter:      DefaultMatchReminderAfter,
 		MatchExpiryAfter:        DefaultMatchExpiryAfter,
 		ResultAutoValidateAfter: DefaultResultAutoValidateAfter,
+		MaxMatchStreams:         DefaultMaxMatchStreams,
+		MaxUserStreams:          DefaultMaxUserStreams,
 	}
 
 	var problems []string
@@ -102,6 +110,9 @@ func Load(getenv lookupFunc) (Config, error) {
 
 	if cfg.DatabaseURL == "" {
 		problems = append(problems, "DATABASE_URL is required")
+	}
+	if cfg.ValkeyURL == "" {
+		problems = append(problems, "VALKEY_URL is required")
 	}
 
 	if raw := strings.TrimSpace(getenv("PORT")); raw != "" {
@@ -172,6 +183,21 @@ func Load(getenv lookupFunc) (Config, error) {
 		}
 	}
 
+	parsePositiveInt := func(name string, fallback int, dest *int) {
+		raw := strings.TrimSpace(getenv(name))
+		if raw == "" {
+			return
+		}
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 {
+			problems = append(problems, fmt.Sprintf("%s must be a positive integer, got %q", name, raw))
+			return
+		}
+		*dest = value
+	}
+	parsePositiveInt("SSE_MAX_STREAMS_PER_MATCH", DefaultMaxMatchStreams, &cfg.MaxMatchStreams)
+	parsePositiveInt("SSE_MAX_STREAMS_PER_USER", DefaultMaxUserStreams, &cfg.MaxUserStreams)
+
 	if cfg.SessionRefreshInterval >= cfg.SessionTTL {
 		problems = append(problems, "SESSION_REFRESH_INTERVAL must be less than SESSION_TTL")
 	}
@@ -183,8 +209,8 @@ func Load(getenv lookupFunc) (Config, error) {
 	return cfg, nil
 }
 
-// loadPublicAppURL validates the public web base URL used for share links and
-// derived OIDC redirect URIs. It falls back to the default when unset.
+// loadPublicAppURL validates the public web base URL used for derived OIDC
+// redirect URIs. It falls back to the default when unset.
 func loadPublicAppURL(getenv lookupFunc, requireHTTPS bool, problems *[]string) string {
 	raw := strings.TrimSpace(getenv("PUBLIC_APP_URL"))
 	if raw == "" {

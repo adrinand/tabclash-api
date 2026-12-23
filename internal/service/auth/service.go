@@ -4,6 +4,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -37,6 +38,13 @@ type PolicyService interface {
 	CanDeleteOwnAccount(actorID, targetID uuid.UUID) policy.Decision
 }
 
+// StreamRevoker publishes targeted revocation control messages for live match
+// streams hosted on any API replica.
+type StreamRevoker interface {
+	RevokeSession(ctx context.Context, sessionID []byte)
+	RevokeUserSessions(ctx context.Context, userID uuid.UUID)
+}
+
 // SessionService is the session behavior consumed by OIDC sign-in.
 type SessionService interface {
 	CreateSession(ctx context.Context, userID uuid.UUID) (string, time.Time, error)
@@ -47,18 +55,20 @@ type SessionService interface {
 type Service struct {
 	accounts        AccountsStore
 	policy          PolicyService
+	revoker         StreamRevoker
 	sessionTTL      time.Duration
 	refreshInterval time.Duration
 	now             func() time.Time
 	random          io.Reader
 }
 
-// NewService constructs a Service with its dependencies, session lifetime, and
-// sliding-refresh interval.
-func NewService(accounts AccountsStore, policyService PolicyService, sessionTTL, refreshInterval time.Duration) *Service {
+// NewService constructs a Service with its dependencies, session lifetime,
+// sliding-refresh interval, and live-stream revocation publisher.
+func NewService(accounts AccountsStore, policyService PolicyService, sessionTTL, refreshInterval time.Duration, revoker StreamRevoker) *Service {
 	return &Service{
 		accounts:        accounts,
 		policy:          policyService,
+		revoker:         revoker,
 		sessionTTL:      sessionTTL,
 		refreshInterval: refreshInterval,
 		now:             time.Now,
@@ -119,14 +129,41 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (AuthState,
 	return state, nil
 }
 
-// Logout deletes one session.
-func (s *Service) Logout(ctx context.Context, sessionID []byte) error {
-	return s.accounts.DeleteSession(ctx, sessionID)
+// SessionActive reports whether sessionID still resolves to a live account.
+func (s *Service) SessionActive(ctx context.Context, sessionID []byte) (bool, error) {
+	if len(sessionID) == 0 {
+		return false, nil
+	}
+	_, err := s.accounts.GetSessionUser(ctx, sessionID, s.now().UTC())
+	if err != nil {
+		if errors.Is(err, service.ErrUnauthenticated) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
-// LogoutAll deletes every session for the user.
+// Logout deletes one session and closes any streams bound to it.
+func (s *Service) Logout(ctx context.Context, sessionID []byte) error {
+	if err := s.accounts.DeleteSession(ctx, sessionID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeSession(ctx, sessionID)
+	}
+	return nil
+}
+
+// LogoutAll deletes every session for the user and closes their streams.
 func (s *Service) LogoutAll(ctx context.Context, userID uuid.UUID) error {
-	return s.accounts.DeleteSessionsForUser(ctx, userID)
+	if err := s.accounts.DeleteSessionsForUser(ctx, userID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeUserSessions(ctx, userID)
+	}
+	return nil
 }
 
 // Me loads the current user, linked identities, and display timezone.
@@ -180,5 +217,11 @@ func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCr
 	if err != nil {
 		return err
 	}
-	return s.accounts.DeleteAccount(ctx, userID, now, auditEventID)
+	if err := s.accounts.DeleteAccount(ctx, userID, now, auditEventID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeUserSessions(ctx, userID)
+	}
+	return nil
 }

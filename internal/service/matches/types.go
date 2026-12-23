@@ -69,13 +69,14 @@ type Participant struct {
 	GroupMemberAtPlay bool       `json:"-"`
 }
 
-// Match is the list-item view of a group match. Detail adds share state,
-// events, dispute state and an optional private head-to-head snippet.
+// Match is the match view shared by list items, detail, and realtime
+// snapshots. Detail adds events, dispute state and an optional private
+// head-to-head snippet.
 type Match struct {
 	ID             uuid.UUID     `json:"id"`
 	GroupID        uuid.UUID     `json:"group_id"`
 	CreatedBy      uuid.UUID     `json:"created_by"`
-	SubmittedBy    *uuid.UUID    `json:"-"`
+	SubmittedBy    *uuid.UUID    `json:"submitted_by"`
 	Sport          string        `json:"sport"`
 	Format         string        `json:"format"`
 	State          string        `json:"state"`
@@ -85,10 +86,10 @@ type Match struct {
 	ConfirmedBy    *uuid.UUID    `json:"confirmed_by,omitempty"`
 	ConfirmedAt    *time.Time    `json:"confirmed_at,omitempty"`
 	HasOpenDispute bool          `json:"has_open_dispute"`
+	Revision       int64         `json:"revision"`
 	CreatedAt      time.Time     `json:"created_at"`
 	SubmittedAt    *time.Time    `json:"submitted_at"`
 	ValidAt        *time.Time    `json:"valid_at"`
-	ShareToken     string        `json:"-"`
 	ReminderAt     time.Time     `json:"-"`
 	ExpiryAt       time.Time     `json:"-"`
 	Participants   []Participant `json:"participants"`
@@ -118,19 +119,6 @@ type Dispute struct {
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
-// Share is a match's share link state.
-type Share struct {
-	Token string `json:"token"`
-	URL   string `json:"url"`
-}
-
-// ShareResponse is returned by the share endpoint.
-type ShareResponse struct {
-	Token     string   `json:"token"`
-	URL       string   `json:"url"`
-	OpenSlots []string `json:"open_slots"`
-}
-
 // RivalryOpponent is one opponent line in a match's private head-to-head
 // snippet.
 type RivalryOpponent struct {
@@ -150,40 +138,73 @@ type HeadToHeadSnippet struct {
 	Opponents []RivalryOpponent `json:"opponents"`
 }
 
-// MatchDetail is a match with its share link, event timeline, and optional
-// private or dispute state.
+// MatchDetail is a match with its event timeline and optional private or
+// dispute state.
 type MatchDetail struct {
 	Match
-	Share       Share              `json:"share"`
 	Events      []Event            `json:"events"`
 	OpenDispute *Dispute           `json:"open_dispute"`
 	HeadToHead  *HeadToHeadSnippet `json:"head_to_head,omitempty"`
 }
 
-// GroupPreview is the group shown on a public match preview.
-type GroupPreview struct {
-	ID   uuid.UUID `json:"id"`
-	Name string    `json:"name"`
+// MutationResult reports whether a store transaction changed match detail and
+// the resulting revision and state.
+type MutationResult struct {
+	Changed  bool
+	Revision int64
+	State    string
 }
 
-// PreviewParticipant is one participant on a public match preview.
-type PreviewParticipant struct {
+// Snapshot is the shared compact live match payload pushed over SSE and
+// Valkey. Match is null when the post-commit snapshot could not be built and
+// clients should refetch once.
+type Snapshot struct {
+	MatchID  uuid.UUID     `json:"match_id"`
+	State    string        `json:"state"`
+	Revision int64         `json:"revision"`
+	Match    *CompactMatch `json:"match"`
+}
+
+// CompactMatch is the viewer-independent live subset of a match detail.
+type CompactMatch struct {
+	Score          *Score               `json:"score"`
+	SubmittedBy    *uuid.UUID           `json:"submitted_by"`
+	SubmittedAt    *time.Time           `json:"submitted_at"`
+	Participants   []CompactParticipant `json:"participants"`
+	OpenSlots      []string             `json:"open_slots"`
+	HasOpenDispute bool                 `json:"has_open_dispute"`
+	Events         []CompactEvent       `json:"events"`
+}
+
+// CompactParticipant is a live participant without avatar or acceptance time.
+type CompactParticipant struct {
 	UserID uuid.UUID `json:"user_id"`
 	Name   string    `json:"name"`
-	Avatar *string   `json:"avatar"`
 	Side   string    `json:"side"`
 }
 
-// Preview is the public view of a shared match.
-type Preview struct {
-	Sport        string               `json:"sport"`
-	Format       string               `json:"format"`
-	BestOf       int                  `json:"best_of"`
-	State        string               `json:"state"`
-	Friendly     bool                 `json:"friendly"`
-	Group        *GroupPreview        `json:"group"`
-	Participants []PreviewParticipant `json:"participants"`
-	OpenSlots    []string             `json:"open_slots"`
+// CompactEvent is a live timeline event without payload data.
+type CompactEvent struct {
+	ID        uuid.UUID  `json:"id"`
+	Type      string     `json:"type"`
+	ActorID   *uuid.UUID `json:"actor_id"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// StreamUpdate is one SSE-ready snapshot with shared serialized JSON so each
+// API replica serializes a snapshot once for all local subscribers.
+type StreamUpdate struct {
+	State    string
+	Revision int64
+	JSON     []byte
+}
+
+// MatchStream is one accepted authenticated match subscription. Initial is
+// sent before any Updates.
+type MatchStream struct {
+	Initial     StreamUpdate
+	Updates     <-chan StreamUpdate
+	Unsubscribe func()
 }
 
 // MatchPage is a cursor-paginated match list.
@@ -274,20 +295,6 @@ type ListQuery struct {
 	Format     string
 	State      string
 	Player     *uuid.UUID
-}
-
-// Update status values. An empty status is a normal lobby update; the score
-// submission status is terminal and closes the stream.
-const (
-	UpdateStatusScoreSubmitted = "score_submitted"
-)
-
-// Update is a realtime signal carrying only match id, state, and optional
-// terminal status; clients refetch detail or preview.
-type Update struct {
-	MatchID uuid.UUID `json:"match_id"`
-	State   string    `json:"state"`
-	Status  string    `json:"status,omitempty"`
 }
 
 // JoinInput is the atomic join request passed to the store.

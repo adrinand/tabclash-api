@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,20 +25,18 @@ import (
 )
 
 type fakeMatchService struct {
-	createGroup    func(ctx context.Context, actorID, groupID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
-	listGroup      func(ctx context.Context, actorID, groupID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
-	listMy         func(ctx context.Context, actorID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
-	get            func(ctx context.Context, actorID, matchID uuid.UUID) (matches.MatchDetail, error)
-	share          func(ctx context.Context, actorID, matchID uuid.UUID, regenerate bool) (matches.ShareResponse, error)
-	preview        func(ctx context.Context, token string) (matches.Preview, error)
-	join           func(ctx context.Context, actorID uuid.UUID, token, side string) (matches.MatchDetail, error)
-	submitResult   func(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResultInput) (matches.ResultResponse, error)
-	confirm        func(ctx context.Context, actorID, matchID uuid.UUID) (matches.ResultResponse, error)
-	dispute        func(ctx context.Context, actorID, matchID uuid.UUID, input matches.DisputeInput) (matches.DisputeResponse, error)
-	resolve        func(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResolveInput) (matches.ResultResponse, error)
-	edit           func(ctx context.Context, actorID, matchID uuid.UUID, input matches.EditInput) (matches.MatchDetail, error)
-	subscribeMatch func(ctx context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error)
-	subscribeShare func(ctx context.Context, token string) (<-chan matches.Update, func(), error)
+	createGroup           func(ctx context.Context, actorID, groupID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error)
+	listGroup             func(ctx context.Context, actorID, groupID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
+	listMy                func(ctx context.Context, actorID uuid.UUID, params matches.ListParams) (matches.MatchPage, error)
+	get                   func(ctx context.Context, actorID, matchID uuid.UUID) (matches.MatchDetail, error)
+	join                  func(ctx context.Context, actorID, matchID uuid.UUID, side string) (matches.MatchDetail, error)
+	submitResult          func(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResultInput) (matches.ResultResponse, error)
+	confirm               func(ctx context.Context, actorID, matchID uuid.UUID) (matches.ResultResponse, error)
+	dispute               func(ctx context.Context, actorID, matchID uuid.UUID, input matches.DisputeInput) (matches.DisputeResponse, error)
+	resolve               func(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResolveInput) (matches.ResultResponse, error)
+	edit                  func(ctx context.Context, actorID, matchID uuid.UUID, input matches.EditInput) (matches.MatchDetail, error)
+	subscribeMatch        func(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) (matches.MatchStream, error)
+	revalidateMatchStream func(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) error
 }
 
 func (f *fakeMatchService) CreateGroupMatch(ctx context.Context, actorID, groupID uuid.UUID, input matches.CreateInput) (matches.MatchDetail, error) {
@@ -67,25 +67,11 @@ func (f *fakeMatchService) Get(ctx context.Context, actorID, matchID uuid.UUID) 
 	return f.get(ctx, actorID, matchID)
 }
 
-func (f *fakeMatchService) Share(ctx context.Context, actorID, matchID uuid.UUID, regenerate bool) (matches.ShareResponse, error) {
-	if f.share == nil {
-		return matches.ShareResponse{}, nil
-	}
-	return f.share(ctx, actorID, matchID, regenerate)
-}
-
-func (f *fakeMatchService) Preview(ctx context.Context, token string) (matches.Preview, error) {
-	if f.preview == nil {
-		return matches.Preview{}, nil
-	}
-	return f.preview(ctx, token)
-}
-
-func (f *fakeMatchService) Join(ctx context.Context, actorID uuid.UUID, token, side string) (matches.MatchDetail, error) {
+func (f *fakeMatchService) Join(ctx context.Context, actorID, matchID uuid.UUID, side string) (matches.MatchDetail, error) {
 	if f.join == nil {
 		return matches.MatchDetail{}, nil
 	}
-	return f.join(ctx, actorID, token, side)
+	return f.join(ctx, actorID, matchID, side)
 }
 
 func (f *fakeMatchService) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, input matches.ResultInput) (matches.ResultResponse, error) {
@@ -123,22 +109,20 @@ func (f *fakeMatchService) Edit(ctx context.Context, actorID, matchID uuid.UUID,
 	return f.edit(ctx, actorID, matchID, input)
 }
 
-func (f *fakeMatchService) SubscribeMatch(ctx context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error) {
+func (f *fakeMatchService) SubscribeMatch(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) (matches.MatchStream, error) {
 	if f.subscribeMatch == nil {
-		ch := make(chan matches.Update)
-		close(ch)
-		return ch, func() {}, nil
+		updates := make(chan matches.StreamUpdate)
+		close(updates)
+		return matches.MatchStream{Updates: updates, Unsubscribe: func() {}}, nil
 	}
-	return f.subscribeMatch(ctx, actorID, matchID)
+	return f.subscribeMatch(ctx, actorID, sessionID, matchID)
 }
 
-func (f *fakeMatchService) SubscribeShare(ctx context.Context, token string) (<-chan matches.Update, func(), error) {
-	if f.subscribeShare == nil {
-		ch := make(chan matches.Update)
-		close(ch)
-		return ch, func() {}, nil
+func (f *fakeMatchService) RevalidateMatchStream(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) error {
+	if f.revalidateMatchStream == nil {
+		return nil
 	}
-	return f.subscribeShare(ctx, token)
+	return f.revalidateMatchStream(ctx, actorID, sessionID, matchID)
 }
 
 func newMatchesTestServer(t *testing.T, matchesService MatchService) (*Server, auth.AuthState) {
@@ -182,8 +166,7 @@ func TestMatchRoutesRequireAuth(t *testing.T) {
 		{name: "list my matches", method: http.MethodGet, path: "/api/me/matches"},
 		{name: "get match", method: http.MethodGet, path: "/api/matches/" + matchID},
 		{name: "stream match", method: http.MethodGet, path: "/api/matches/" + matchID + "/stream"},
-		{name: "share match", method: http.MethodPost, path: "/api/matches/" + matchID + "/share"},
-		{name: "join match", method: http.MethodPost, path: "/api/matches/share/token-1/join"},
+		{name: "join match", method: http.MethodPost, path: "/api/matches/" + matchID + "/join"},
 		{name: "submit result", method: http.MethodPost, path: "/api/matches/" + matchID + "/result"},
 		{name: "confirm result", method: http.MethodPost, path: "/api/matches/" + matchID + "/confirm"},
 		{name: "dispute result", method: http.MethodPost, path: "/api/matches/" + matchID + "/dispute"},
@@ -207,19 +190,20 @@ func TestMatchRoutesRequireAuth(t *testing.T) {
 
 func TestCreateMatchHandlers(t *testing.T) {
 	groupID := "01900000-0000-7000-8000-000000000010"
+	submittedBy := uuid.MustParse("01900000-0000-7000-8000-000000000002")
 	detail := matches.MatchDetail{
 		Match: matches.Match{
-			ID:         uuid.MustParse("01900000-0000-7000-8000-000000000201"),
-			GroupID:    uuid.MustParse(groupID),
-			CreatedBy:  uuid.MustParse("01900000-0000-7000-8000-000000000001"),
-			Sport:      matches.SportFoosball,
-			Format:     matches.FormatSingles,
-			State:      matches.StateOpen,
-			BestOf:     3,
-			OpenSlots:  []string{matches.SideB},
-			ShareToken: "share-1",
+			ID:          uuid.MustParse("01900000-0000-7000-8000-000000000201"),
+			GroupID:     uuid.MustParse(groupID),
+			CreatedBy:   uuid.MustParse("01900000-0000-7000-8000-000000000001"),
+			SubmittedBy: &submittedBy,
+			Sport:       matches.SportFoosball,
+			Format:      matches.FormatSingles,
+			State:       matches.StateOpen,
+			BestOf:      3,
+			Revision:    4,
+			OpenSlots:   []string{matches.SideB},
 		},
-		Share:  matches.Share{Token: "share-1", URL: "https://tabclash.party/m/share-1"},
 		Events: []matches.Event{},
 	}
 
@@ -246,8 +230,19 @@ func TestCreateMatchHandlers(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 			t.Fatalf("decode response: %v", err)
 		}
-		if body.ID != detail.ID || body.Share.URL != detail.Share.URL || len(body.OpenSlots) != 1 {
+		if body.ID != detail.ID || body.Revision != detail.Revision || body.SubmittedBy == nil ||
+			*body.SubmittedBy != submittedBy || len(body.OpenSlots) != 1 {
 			t.Errorf("response = %+v", body)
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode raw response: %v", err)
+		}
+		if _, ok := raw["share"]; ok {
+			t.Error("create response unexpectedly includes share")
+		}
+		if _, ok := raw["share_token"]; ok {
+			t.Error("create response unexpectedly includes share_token")
 		}
 	})
 
@@ -412,18 +407,55 @@ type paramsCapture struct {
 	params  matches.ListParams
 }
 
-func TestGetAndShareMatchHandlers(t *testing.T) {
+func TestGetMatchHandlers(t *testing.T) {
 	matchID := "01900000-0000-7000-8000-000000000201"
+	targetID := uuid.MustParse(matchID)
+	groupID := uuid.MustParse("01900000-0000-7000-8000-000000000010")
+	creatorID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	submittedBy := uuid.MustParse("01900000-0000-7000-8000-000000000002")
+	opponentID := uuid.MustParse("01900000-0000-7000-8000-000000000003")
+	submittedAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
-	t.Run("get match returns detail", func(t *testing.T) {
+	t.Run("get match returns detail without share", func(t *testing.T) {
 		fake := &fakeMatchService{}
 		var gotActor, gotMatch uuid.UUID
 		fake.get = func(_ context.Context, actorID, targetMatchID uuid.UUID) (matches.MatchDetail, error) {
 			gotActor, gotMatch = actorID, targetMatchID
 			return matches.MatchDetail{
-				Match:  matches.Match{ID: targetMatchID, State: matches.StateOpen, OpenSlots: []string{matches.SideB}},
-				Share:  matches.Share{Token: "share-1", URL: "https://tabclash.party/m/share-1"},
-				Events: []matches.Event{{ID: uuid.New(), Type: "created", Data: json.RawMessage(`{}`)}},
+				Match: matches.Match{
+					ID:             targetMatchID,
+					GroupID:        groupID,
+					CreatedBy:      creatorID,
+					SubmittedBy:    &submittedBy,
+					Sport:          matches.SportFoosball,
+					Format:         matches.FormatSingles,
+					State:          matches.StateDisputed,
+					BestOf:         1,
+					Score:          &matches.Score{Final: []int{10, 7}},
+					Friendly:       true,
+					HasOpenDispute: true,
+					Revision:       5,
+					SubmittedAt:    &submittedAt,
+					Participants: []matches.Participant{
+						{UserID: creatorID, Name: "Ana", Side: matches.SideA, AcceptedAt: &submittedAt},
+					},
+					OpenSlots: []string{},
+				},
+				Events: []matches.Event{
+					{ID: uuid.MustParse("01900000-0000-7000-8000-000000000301"), Type: "score_submitted", ActorID: &submittedBy, Data: json.RawMessage(`{}`), CreatedAt: submittedAt},
+				},
+				OpenDispute: &matches.Dispute{
+					ID:        uuid.MustParse("01900000-0000-7000-8000-000000000401"),
+					MatchID:   targetMatchID,
+					OpenedBy:  opponentID,
+					Reason:    "wrong score",
+					Status:    matches.DisputeStatusOpen,
+					CreatedAt: submittedAt.Add(time.Minute),
+				},
+				HeadToHead: &matches.HeadToHeadSnippet{
+					GroupID: groupID, Sport: matches.SportFoosball, Format: matches.FormatSingles,
+					Opponents: []matches.RivalryOpponent{{UserID: opponentID, Name: "Bob", Meetings: 2, Wins: 1, Losses: 1}},
+				},
 			}, nil
 		}
 		srv, state := newMatchesTestServer(t, fake)
@@ -432,18 +464,73 @@ func TestGetAndShareMatchHandlers(t *testing.T) {
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
 		}
-		if gotActor != state.User.ID || gotMatch.String() != matchID {
+		if gotActor != state.User.ID || gotMatch != targetID {
 			t.Errorf("call = actor %v match %v", gotActor, gotMatch)
 		}
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
 			t.Fatalf("decode response: %v", err)
 		}
-		if _, ok := raw["share"]; !ok {
-			t.Error("detail response missing share")
+		for _, removed := range []string{"share", "share_token"} {
+			if _, ok := raw[removed]; ok {
+				t.Errorf("detail response unexpectedly includes %q", removed)
+			}
+		}
+		if string(raw["revision"]) != "5" {
+			t.Errorf("revision = %s, want 5", raw["revision"])
+		}
+		var gotSubmittedBy uuid.UUID
+		if err := json.Unmarshal(raw["submitted_by"], &gotSubmittedBy); err != nil || gotSubmittedBy != submittedBy {
+			t.Errorf("submitted_by = %s, err=%v", raw["submitted_by"], err)
+		}
+		if string(raw["friendly"]) != "true" || string(raw["has_open_dispute"]) != "true" {
+			t.Errorf("friendly=%s has_open_dispute=%s", raw["friendly"], raw["has_open_dispute"])
+		}
+		if _, ok := raw["open_dispute"]; !ok || string(raw["open_dispute"]) == "null" {
+			t.Errorf("open_dispute = %s, want dispute", raw["open_dispute"])
 		}
 		if _, ok := raw["events"]; !ok {
 			t.Error("detail response missing events")
+		}
+		if _, ok := raw["head_to_head"]; !ok {
+			t.Error("detail response missing head_to_head")
+		}
+		var body matches.MatchDetail
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode detail: %v", err)
+		}
+		if body.ID != targetID || body.Revision != 5 || body.SubmittedBy == nil || *body.SubmittedBy != submittedBy ||
+			body.OpenDispute == nil || body.HeadToHead == nil || len(body.Events) != 1 {
+			t.Errorf("detail = %+v", body)
+		}
+	})
+
+	t.Run("unsubmitted match includes null submitted_by and zero revision", func(t *testing.T) {
+		fake := &fakeMatchService{}
+		fake.get = func(_ context.Context, _, targetMatchID uuid.UUID) (matches.MatchDetail, error) {
+			return matches.MatchDetail{
+				Match:  matches.Match{ID: targetMatchID, State: matches.StateOpen, OpenSlots: []string{matches.SideA, matches.SideB}},
+				Events: []matches.Event{},
+			}, nil
+		}
+		srv, _ := newMatchesTestServer(t, fake)
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodGet, "/api/matches/"+matchID, "raw-token", ""))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+		}
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if got, ok := raw["submitted_by"]; !ok || string(got) != "null" {
+			t.Errorf("submitted_by = %s (present=%t), want null", got, ok)
+		}
+		if got, ok := raw["revision"]; !ok || string(got) != "0" {
+			t.Errorf("revision = %s (present=%t), want 0", got, ok)
+		}
+		if _, ok := raw["share"]; ok {
+			t.Error("detail response unexpectedly includes share")
 		}
 	})
 
@@ -461,54 +548,6 @@ func TestGetAndShareMatchHandlers(t *testing.T) {
 		}
 	})
 
-	t.Run("share with empty body keeps token", func(t *testing.T) {
-		fake := &fakeMatchService{}
-		var gotRegenerate bool
-		fake.share = func(_ context.Context, actorID, targetMatchID uuid.UUID, regenerate bool) (matches.ShareResponse, error) {
-			gotRegenerate = regenerate
-			return matches.ShareResponse{Token: "share-1", URL: "https://tabclash.party/m/share-1", OpenSlots: []string{matches.SideB}}, nil
-		}
-		srv, _ := newMatchesTestServer(t, fake)
-		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/"+matchID+"/share", "raw-token", ""))
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
-		}
-		if gotRegenerate {
-			t.Error("regenerate = true for empty body")
-		}
-		var body matches.ShareResponse
-		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
-			t.Fatalf("decode response: %v", err)
-		}
-		if body.Token != "share-1" || body.URL != "https://tabclash.party/m/share-1" || len(body.OpenSlots) != 1 {
-			t.Errorf("response = %+v", body)
-		}
-	})
-
-	t.Run("share regenerate flag and unknown field", func(t *testing.T) {
-		fake := &fakeMatchService{}
-		var gotRegenerate bool
-		fake.share = func(_ context.Context, _ uuid.UUID, _ uuid.UUID, regenerate bool) (matches.ShareResponse, error) {
-			gotRegenerate = regenerate
-			return matches.ShareResponse{Token: "share-2", URL: "https://tabclash.party/m/share-2", OpenSlots: []string{}}, nil
-		}
-		srv, _ := newMatchesTestServer(t, fake)
-		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/"+matchID+"/share", "raw-token", `{"regenerate":true}`))
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200", recorder.Code)
-		}
-		if !gotRegenerate {
-			t.Error("regenerate flag not passed")
-		}
-		recorder = httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/"+matchID+"/share", "raw-token", `{"bogus":true}`))
-		if recorder.Code != http.StatusBadRequest {
-			t.Errorf("unknown field status = %d, want 400", recorder.Code)
-		}
-	})
-
 	t.Run("accept endpoint does not exist", func(t *testing.T) {
 		fake := &fakeMatchService{}
 		srv, _ := newMatchesTestServer(t, fake)
@@ -520,103 +559,175 @@ func TestGetAndShareMatchHandlers(t *testing.T) {
 	})
 }
 
-func TestPreviewAndJoinMatchHandlers(t *testing.T) {
-	t.Run("preview is public", func(t *testing.T) {
+func TestJoinMatchHandlers(t *testing.T) {
+	matchID := "01900000-0000-7000-8000-000000000201"
+	targetID := uuid.MustParse(matchID)
+
+	t.Run("join passes match id and side and returns detail", func(t *testing.T) {
 		fake := &fakeMatchService{}
-		var gotToken string
-		fake.preview = func(_ context.Context, token string) (matches.Preview, error) {
-			gotToken = token
-			return matches.Preview{
-				Sport:        matches.SportFoosball,
-				Format:       matches.FormatSingles,
-				BestOf:       1,
-				State:        matches.StateOpen,
-				Group:        nil,
-				Participants: []matches.PreviewParticipant{{UserID: uuid.New(), Name: "Ana", Side: matches.SideA}},
-				OpenSlots:    []string{matches.SideB},
+		var gotActor, gotMatch uuid.UUID
+		var gotSide string
+		fake.join = func(_ context.Context, actorID, targetMatchID uuid.UUID, side string) (matches.MatchDetail, error) {
+			gotActor, gotMatch, gotSide = actorID, targetMatchID, side
+			return matches.MatchDetail{
+				Match:  matches.Match{ID: targetMatchID, State: matches.StateOpen, Revision: 8, OpenSlots: []string{}},
+				Events: []matches.Event{},
 			}, nil
 		}
-		srv, _ := newMatchesTestServer(t, fake)
+		srv, state := newMatchesTestServer(t, fake)
 		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/matches/share/token-1", nil))
+		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/"+matchID+"/join", "raw-token", `{"side":"B"}`))
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
 		}
-		if gotToken != "token-1" {
-			t.Errorf("token = %q, want token-1", gotToken)
+		if gotActor != state.User.ID || gotMatch != targetID || gotSide != matches.SideB {
+			t.Errorf("call = actor %v match %v side %q", gotActor, gotMatch, gotSide)
 		}
-		var body matches.Preview
-		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
 			t.Fatalf("decode response: %v", err)
 		}
-		if body.Group != nil || len(body.Participants) != 1 || len(body.OpenSlots) != 1 {
+		if string(raw["revision"]) != "8" {
+			t.Errorf("revision = %s, want 8", raw["revision"])
+		}
+		if _, ok := raw["share"]; ok {
+			t.Error("join response unexpectedly includes share")
+		}
+		var body matches.MatchDetail
+		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode detail: %v", err)
+		}
+		if body.ID != targetID || body.Revision != 8 {
 			t.Errorf("response = %+v", body)
 		}
 	})
 
-	t.Run("preview unknown token is 404", func(t *testing.T) {
+	t.Run("invalid match id is 404", func(t *testing.T) {
 		fake := &fakeMatchService{}
-		fake.preview = func(context.Context, string) (matches.Preview, error) {
-			return matches.Preview{}, service.ErrNotFound
+		fake.join = func(context.Context, uuid.UUID, uuid.UUID, string) (matches.MatchDetail, error) {
+			t.Error("service called for invalid match id")
+			return matches.MatchDetail{}, nil
 		}
 		srv, _ := newMatchesTestServer(t, fake)
 		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/matches/share/missing", nil))
+		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/bogus/join", "raw-token", `{"side":"B"}`))
 		if recorder.Code != http.StatusNotFound {
 			t.Errorf("status = %d, want 404", recorder.Code)
 		}
 	})
 
-	t.Run("join passes side and returns detail", func(t *testing.T) {
-		fake := &fakeMatchService{}
-		var gotToken, gotSide string
-		var gotActor uuid.UUID
-		fake.join = func(_ context.Context, actorID uuid.UUID, token, side string) (matches.MatchDetail, error) {
-			gotActor, gotToken, gotSide = actorID, token, side
-			return matches.MatchDetail{Match: matches.Match{ID: uuid.New(), State: matches.StateOpen, OpenSlots: []string{}}, Events: []matches.Event{}}, nil
-		}
-		srv, state := newMatchesTestServer(t, fake)
-		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/share/token-1/join", "raw-token", `{"side":"B"}`))
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
-		}
-		if gotActor != state.User.ID || gotToken != "token-1" || gotSide != "B" {
-			t.Errorf("call = actor %v token %q side %q", gotActor, gotToken, gotSide)
+	t.Run("invalid bodies rejected before service", func(t *testing.T) {
+		for _, body := range []string{
+			`{"side":"B","bogus":1}`,
+			`{"side":`,
+			`not-json`,
+			``,
+		} {
+			fake := &fakeMatchService{}
+			fake.join = func(context.Context, uuid.UUID, uuid.UUID, string) (matches.MatchDetail, error) {
+				t.Errorf("service called for invalid body %q", body)
+				return matches.MatchDetail{}, nil
+			}
+			srv, _ := newMatchesTestServer(t, fake)
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/"+matchID+"/join", "raw-token", body))
+			if recorder.Code != http.StatusBadRequest {
+				t.Errorf("body %q: status = %d, want 400; body=%s", body, recorder.Code, recorder.Body.String())
+			}
 		}
 	})
 
-	t.Run("join error and body validation", func(t *testing.T) {
+	t.Run("missing JSON header rejected before service", func(t *testing.T) {
+		fake := &fakeMatchService{}
+		fake.join = func(context.Context, uuid.UUID, uuid.UUID, string) (matches.MatchDetail, error) {
+			t.Error("service called without JSON header")
+			return matches.MatchDetail{}, nil
+		}
+		srv, _ := newMatchesTestServer(t, fake)
+		req := httptest.NewRequest(http.MethodPost, "/api/matches/"+matchID+"/join", strings.NewReader(`{"side":"B"}`))
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "raw-token"})
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusBadRequest {
+			t.Errorf("status = %d, want 400", recorder.Code)
+		}
+	})
+
+	t.Run("service errors map to status", func(t *testing.T) {
 		cases := []struct {
 			name   string
 			body   string
 			err    error
 			status int
+			code   string
 		}{
-			{name: "missing side validation", body: `{}`, err: service.ErrValidation, status: http.StatusBadRequest},
-			{name: "non-member forbidden", body: `{"side":"B"}`, err: service.ErrForbidden, status: http.StatusForbidden},
-			{name: "full conflict", body: `{"side":"A"}`, err: service.ErrConflict, status: http.StatusConflict},
-			{name: "unknown token", body: `{"side":"B"}`, err: service.ErrNotFound, status: http.StatusNotFound},
-			{name: "unknown field", body: `{"side":"B","bogus":1}`, status: http.StatusBadRequest},
+			{name: "missing side validation", body: `{}`, err: service.ErrValidation, status: http.StatusBadRequest, code: httpx.CodeValidationError},
+			{name: "unknown match", body: `{"side":"B"}`, err: service.ErrNotFound, status: http.StatusNotFound, code: httpx.CodeNotFound},
+			{name: "closed match", body: `{"side":"A"}`, err: service.ErrConflict, status: http.StatusConflict, code: httpx.CodeConflict},
+			{name: "broker unavailable", body: `{"side":"B"}`, err: service.ErrUnavailable, status: http.StatusServiceUnavailable, code: httpx.CodeServiceUnavailable},
+			{name: "non-member forbidden", body: `{"side":"B"}`, err: service.ErrForbidden, status: http.StatusForbidden, code: httpx.CodeForbidden},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				fake := &fakeMatchService{}
-				fake.join = func(context.Context, uuid.UUID, string, string) (matches.MatchDetail, error) {
-					if tc.err == nil {
-						t.Error("service called for invalid body")
-					}
+				called := false
+				fake.join = func(context.Context, uuid.UUID, uuid.UUID, string) (matches.MatchDetail, error) {
+					called = true
 					return matches.MatchDetail{}, tc.err
 				}
 				srv, _ := newMatchesTestServer(t, fake)
 				recorder := httptest.NewRecorder()
-				srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/share/token-1/join", "raw-token", tc.body))
+				srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodPost, "/api/matches/"+matchID+"/join", "raw-token", tc.body))
 				if recorder.Code != tc.status {
 					t.Errorf("status = %d, want %d; body=%s", recorder.Code, tc.status, recorder.Body.String())
+				}
+				if !called {
+					t.Error("join service was not called")
+				}
+				if envelope := decodeErrorEnvelope(t, recorder); envelope.Error.Code != tc.code {
+					t.Errorf("code = %q, want %q", envelope.Error.Code, tc.code)
 				}
 			})
 		}
 	})
+}
+
+func TestRemovedShareRoutesAreNotFound(t *testing.T) {
+	matchID := "01900000-0000-7000-8000-000000000201"
+	cases := []struct {
+		name          string
+		method        string
+		path          string
+		authenticated bool
+	}{
+		{name: "share match", method: http.MethodPost, path: "/api/matches/" + matchID + "/share", authenticated: true},
+		{name: "preview share", method: http.MethodGet, path: "/api/matches/share/token-1"},
+		{name: "stream share", method: http.MethodGet, path: "/api/matches/share/token-1/stream"},
+		{name: "join share", method: http.MethodPost, path: "/api/matches/share/token-1/join", authenticated: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := newMatchesTestServer(t, &fakeMatchService{})
+			var req *http.Request
+			if tc.authenticated {
+				body := ""
+				if tc.method == http.MethodPost {
+					body = `{}`
+				}
+				req = groupJSONRequest(tc.method, tc.path, "raw-token", body)
+			} else {
+				req = httptest.NewRequest(tc.method, tc.path, nil)
+			}
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, req)
+			if recorder.Code != http.StatusNotFound {
+				t.Errorf("status = %d, want 404; body=%s", recorder.Code, recorder.Body.String())
+			}
+			if envelope := decodeErrorEnvelope(t, recorder); envelope.Error.Code != httpx.CodeNotFound {
+				t.Errorf("code = %q, want not_found", envelope.Error.Code)
+			}
+		})
+	}
 }
 
 func TestSubmitResultHandler(t *testing.T) {
@@ -759,36 +870,93 @@ func assertSSEConnected(t *testing.T, response *http.Response) *bufio.Reader {
 	if got := response.Header.Get("Content-Type"); got != "text/event-stream" {
 		t.Errorf("Content-Type = %q, want text/event-stream", got)
 	}
-	if got := response.Header.Get("Cache-Control"); got != "no-cache" {
-		t.Errorf("Cache-Control = %q, want no-cache", got)
+	if got := response.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
 	}
 	if got := response.Header.Get("X-Accel-Buffering"); got != "no" {
 		t.Errorf("X-Accel-Buffering = %q, want no", got)
 	}
 	reader := bufio.NewReader(response.Body)
-	readSSELine(t, reader, "retry: 3000\n")
+	retryLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read retry line: %v", err)
+	}
+	if !strings.HasPrefix(retryLine, "retry: ") || !strings.HasSuffix(retryLine, "\n") {
+		t.Fatalf("retry line = %q, want retry: <millis>", retryLine)
+	}
+	retryMillis, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(retryLine, "retry: ")))
+	if err != nil || retryMillis < 2000 || retryMillis > 5000 {
+		t.Errorf("retry line = %q, want 2000-5000ms", retryLine)
+	}
 	readSSELine(t, reader, "\n")
 	readSSELine(t, reader, ": connected\n")
 	readSSELine(t, reader, "\n")
 	return reader
 }
 
+func readMatchStreamEvent(t *testing.T, reader *bufio.Reader) []byte {
+	t.Helper()
+	readSSELine(t, reader, "event: match_updated\n")
+	dataLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read data line: %v", err)
+	}
+	if !strings.HasPrefix(dataLine, "data: ") || !strings.HasSuffix(dataLine, "\n") {
+		t.Fatalf("data line = %q, want data: <json>", dataLine)
+	}
+	payload := strings.TrimSuffix(strings.TrimPrefix(dataLine, "data: "), "\n")
+	readSSELine(t, reader, "\n")
+	return []byte(payload)
+}
+
+func testMatchStreamUpdate(t *testing.T, matchID uuid.UUID, state string, revision int64, compact *matches.CompactMatch) matches.StreamUpdate {
+	t.Helper()
+	data, err := json.Marshal(matches.Snapshot{MatchID: matchID, State: state, Revision: revision, Match: compact})
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	return matches.StreamUpdate{State: state, Revision: revision, JSON: data}
+}
+
+func decodeMatchStreamSnapshot(t *testing.T, data []byte) matches.Snapshot {
+	t.Helper()
+	var snapshot matches.Snapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		t.Fatalf("decode snapshot %q: %v", data, err)
+	}
+	return snapshot
+}
+
 func TestMatchStreamHandlers(t *testing.T) {
 	matchID := "01900000-0000-7000-8000-000000000201"
 	targetID := uuid.MustParse(matchID)
+	playerID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	submittedBy := uuid.MustParse("01900000-0000-7000-8000-000000000001")
+	eventID := uuid.MustParse("01900000-0000-7000-8000-000000000301")
+	submittedAt := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
-	t.Run("authenticated stream stays open past request and write timeouts", func(t *testing.T) {
+	t.Run("authenticated stream sends initial snapshot and live updates past timeouts", func(t *testing.T) {
 		fake := &fakeMatchService{}
-		updates := make(chan matches.Update, 1)
+		updates := make(chan matches.StreamUpdate, 2)
 		unsubscribed := make(chan struct{}, 1)
 		type subscribeCall struct {
-			actorID uuid.UUID
-			matchID uuid.UUID
+			actorID   uuid.UUID
+			sessionID []byte
+			matchID   uuid.UUID
 		}
 		calls := make(chan subscribeCall, 1)
-		fake.subscribeMatch = func(_ context.Context, actorID, matchID uuid.UUID) (<-chan matches.Update, func(), error) {
-			calls <- subscribeCall{actorID: actorID, matchID: matchID}
-			return updates, func() { unsubscribed <- struct{}{} }, nil
+		initial := testMatchStreamUpdate(t, targetID, matches.StateOpen, 2, &matches.CompactMatch{
+			Participants: []matches.CompactParticipant{{UserID: playerID, Name: "Ana", Side: matches.SideA}},
+			OpenSlots:    []string{matches.SideB},
+			Events:       []matches.CompactEvent{},
+		})
+		fake.subscribeMatch = func(_ context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) (matches.MatchStream, error) {
+			calls <- subscribeCall{actorID: actorID, sessionID: append([]byte(nil), sessionID...), matchID: matchID}
+			return matches.MatchStream{
+				Initial:     initial,
+				Updates:     updates,
+				Unsubscribe: func() { unsubscribed <- struct{}{} },
+			}, nil
 		}
 		srv, state := newMatchesTestServerWithTimeout(t, fake, 30*time.Millisecond)
 		httpServer := httptest.NewUnstartedServer(srv.Handler())
@@ -804,37 +972,60 @@ func TestMatchStreamHandlers(t *testing.T) {
 			t.Fatalf("NewRequest: %v", err)
 		}
 		request.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "raw-token"})
-		response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+		response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
 		if err != nil {
 			t.Fatalf("GET stream: %v", err)
 		}
 		defer response.Body.Close()
 		reader := assertSSEConnected(t, response)
 		call := <-calls
-		if call.actorID != state.User.ID || call.matchID != targetID {
-			t.Errorf("SubscribeMatch called with actor %v match %v", call.actorID, call.matchID)
+		if call.actorID != state.User.ID || call.matchID != targetID || !bytes.Equal(call.sessionID, state.Session.ID) {
+			t.Errorf("SubscribeMatch call = actor %v session %v match %v", call.actorID, call.sessionID, call.matchID)
+		}
+
+		initialSnapshot := decodeMatchStreamSnapshot(t, readMatchStreamEvent(t, reader))
+		if initialSnapshot.MatchID != targetID || initialSnapshot.State != matches.StateOpen ||
+			initialSnapshot.Revision != 2 || initialSnapshot.Match == nil ||
+			len(initialSnapshot.Match.OpenSlots) != 1 || initialSnapshot.Match.OpenSlots[0] != matches.SideB {
+			t.Errorf("initial snapshot = %+v", initialSnapshot)
 		}
 
 		// Wait past both the request timeout and the write timeout before
 		// publishing; the stream must still be alive and flush the event.
 		time.Sleep(80 * time.Millisecond)
-		updates <- matches.Update{MatchID: targetID, State: matches.StateOpen}
-		readSSELine(t, reader, "event: match_updated\n")
-		dataLine, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("read data line: %v", err)
+		updates <- testMatchStreamUpdate(t, targetID, matches.StatePending, 3, &matches.CompactMatch{
+			Score:          &matches.Score{Final: []int{10, 7}},
+			SubmittedBy:    &submittedBy,
+			SubmittedAt:    &submittedAt,
+			Participants:   []matches.CompactParticipant{{UserID: playerID, Name: "Ana", Side: matches.SideA}},
+			OpenSlots:      []string{},
+			HasOpenDispute: false,
+			Events:         []matches.CompactEvent{{ID: eventID, Type: "score_submitted", ActorID: &submittedBy, CreatedAt: submittedAt}},
+		})
+		liveSnapshot := decodeMatchStreamSnapshot(t, readMatchStreamEvent(t, reader))
+		if liveSnapshot.MatchID != targetID || liveSnapshot.State != matches.StatePending ||
+			liveSnapshot.Revision != 3 || liveSnapshot.Match == nil ||
+			liveSnapshot.Match.Score == nil || len(liveSnapshot.Match.Score.Final) != 2 ||
+			liveSnapshot.Match.Score.Final[0] != 10 || liveSnapshot.Match.Score.Final[1] != 7 ||
+			liveSnapshot.Match.SubmittedBy == nil || *liveSnapshot.Match.SubmittedBy != submittedBy ||
+			len(liveSnapshot.Match.Events) != 1 || liveSnapshot.Match.Events[0].ID != eventID {
+			t.Errorf("live snapshot = %+v", liveSnapshot)
 		}
-		if len(dataLine) < len("data: \n") || dataLine[:len("data: ")] != "data: " {
-			t.Fatalf("data line = %q", dataLine)
+
+		updates <- testMatchStreamUpdate(t, targetID, matches.StatePending, 4, nil)
+		fallbackData := readMatchStreamEvent(t, reader)
+		var rawFallback map[string]json.RawMessage
+		if err := json.Unmarshal(fallbackData, &rawFallback); err != nil {
+			t.Fatalf("decode fallback snapshot: %v", err)
 		}
-		var update matches.Update
-		if err := json.Unmarshal([]byte(dataLine[len("data: "):]), &update); err != nil {
-			t.Fatalf("decode update: %v (line=%q)", err, dataLine)
+		if string(rawFallback["match"]) != "null" {
+			t.Errorf("fallback match = %s, want null", rawFallback["match"])
 		}
-		if update.MatchID != targetID || update.State != matches.StateOpen {
-			t.Errorf("update = %+v", update)
+		fallbackSnapshot := decodeMatchStreamSnapshot(t, fallbackData)
+		if fallbackSnapshot.MatchID != targetID || fallbackSnapshot.State != matches.StatePending ||
+			fallbackSnapshot.Revision != 4 || fallbackSnapshot.Match != nil {
+			t.Errorf("fallback snapshot = %+v", fallbackSnapshot)
 		}
-		readSSELine(t, reader, "\n")
 
 		// Closing the subscription ends the stream and unsubscribes.
 		close(updates)
@@ -848,72 +1039,178 @@ func TestMatchStreamHandlers(t *testing.T) {
 		}
 	})
 
-	t.Run("public preview stream requires no session", func(t *testing.T) {
-		fake := &fakeMatchService{}
-		updates := make(chan matches.Update, 1)
-		unsubscribed := make(chan struct{}, 1)
-		tokens := make(chan string, 1)
-		fake.subscribeShare = func(_ context.Context, token string) (<-chan matches.Update, func(), error) {
-			tokens <- token
-			return updates, func() { unsubscribed <- struct{}{} }, nil
-		}
-		srv, _ := newMatchesTestServer(t, fake)
-		httpServer := httptest.NewServer(srv.Handler())
-		defer httpServer.Close()
+	t.Run("terminal snapshots are written then stream closes", func(t *testing.T) {
+		for _, terminal := range []string{matches.StateValid, matches.StateVoided, matches.StateExpired} {
+			t.Run(terminal, func(t *testing.T) {
+				fake := &fakeMatchService{}
+				updates := make(chan matches.StreamUpdate, 1)
+				unsubscribed := make(chan struct{}, 1)
+				initial := testMatchStreamUpdate(t, targetID, matches.StatePending, 5, &matches.CompactMatch{
+					Participants: []matches.CompactParticipant{},
+					OpenSlots:    []string{},
+					Events:       []matches.CompactEvent{},
+				})
+				updates <- testMatchStreamUpdate(t, targetID, terminal, 6, nil)
+				fake.subscribeMatch = func(_ context.Context, _ uuid.UUID, _ []byte, _ uuid.UUID) (matches.MatchStream, error) {
+					return matches.MatchStream{
+						Initial:     initial,
+						Updates:     updates,
+						Unsubscribe: func() { unsubscribed <- struct{}{} },
+					}, nil
+				}
+				srv, _ := newMatchesTestServer(t, fake)
+				httpServer := httptest.NewServer(srv.Handler())
+				defer httpServer.Close()
 
-		response, err := http.Get(httpServer.URL + "/api/matches/share/share-token-1/stream")
-		if err != nil {
-			t.Fatalf("GET public stream: %v", err)
-		}
-		defer response.Body.Close()
-		reader := assertSSEConnected(t, response)
-		if gotToken := <-tokens; gotToken != "share-token-1" {
-			t.Errorf("SubscribeShare token = %q, want share-token-1", gotToken)
-		}
-		updates <- matches.Update{MatchID: targetID, State: matches.StatePending, Status: matches.UpdateStatusScoreSubmitted}
-		readSSELine(t, reader, "event: match_updated\n")
-		readSSELine(t, reader, `data: {"match_id":"`+matchID+`","state":"pending","status":"score_submitted"}`+"\n")
-		readSSELine(t, reader, "\n")
-		close(updates)
-		if _, err := reader.ReadString('\n'); !errors.Is(err, io.EOF) {
-			t.Errorf("public stream read after close error = %v, want EOF", err)
-		}
-		select {
-		case <-unsubscribed:
-		case <-time.After(time.Second):
-			t.Error("public unsubscribe was not called")
+				request, err := http.NewRequest(http.MethodGet, httpServer.URL+"/api/matches/"+matchID+"/stream", nil)
+				if err != nil {
+					t.Fatalf("NewRequest: %v", err)
+				}
+				request.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "raw-token"})
+				response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+				if err != nil {
+					t.Fatalf("GET stream: %v", err)
+				}
+				defer response.Body.Close()
+				reader := assertSSEConnected(t, response)
+
+				initialSnapshot := decodeMatchStreamSnapshot(t, readMatchStreamEvent(t, reader))
+				if initialSnapshot.State != matches.StatePending || initialSnapshot.Revision != 5 {
+					t.Errorf("initial snapshot = %+v", initialSnapshot)
+				}
+				terminalSnapshot := decodeMatchStreamSnapshot(t, readMatchStreamEvent(t, reader))
+				if terminalSnapshot.MatchID != targetID || terminalSnapshot.State != terminal ||
+					terminalSnapshot.Revision != 6 || terminalSnapshot.Match != nil {
+					t.Errorf("terminal snapshot = %+v", terminalSnapshot)
+				}
+
+				// The updates channel remains open; the handler must still end
+				// the response after writing the terminal snapshot.
+				if _, err := reader.ReadString('\n'); !errors.Is(err, io.EOF) {
+					t.Errorf("stream read after terminal snapshot error = %v, want EOF", err)
+				}
+				select {
+				case <-unsubscribed:
+				case <-time.After(time.Second):
+					t.Error("unsubscribe was not called")
+				}
+			})
 		}
 	})
 
 	t.Run("subscription errors return JSON before streaming", func(t *testing.T) {
-		fake := &fakeMatchService{}
-		fake.subscribeMatch = func(context.Context, uuid.UUID, uuid.UUID) (<-chan matches.Update, func(), error) {
-			return nil, nil, service.ErrNotFound
+		cases := []struct {
+			name   string
+			err    error
+			status int
+			code   string
+		}{
+			{name: "not found", err: service.ErrNotFound, status: http.StatusNotFound, code: httpx.CodeNotFound},
+			{name: "forbidden", err: service.ErrForbidden, status: http.StatusForbidden, code: httpx.CodeForbidden},
+			{name: "non-live match", err: service.ErrConflict, status: http.StatusConflict, code: httpx.CodeConflict},
+			{name: "broker unavailable", err: service.ErrUnavailable, status: http.StatusServiceUnavailable, code: httpx.CodeServiceUnavailable},
 		}
-		fake.subscribeShare = func(context.Context, string) (<-chan matches.Update, func(), error) {
-			return nil, nil, service.ErrConflict
-		}
-		srv, _ := newMatchesTestServer(t, fake)
-
-		recorder := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodGet, "/api/matches/"+matchID+"/stream", "raw-token", ""))
-		if recorder.Code != http.StatusNotFound {
-			t.Errorf("authenticated stream not found status = %d, want 404", recorder.Code)
-		}
-		if envelope := decodeErrorEnvelope(t, recorder); envelope.Error.Code != httpx.CodeNotFound {
-			t.Errorf("authenticated stream code = %q, want not_found", envelope.Error.Code)
-		}
-		if got := recorder.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
-			t.Errorf("error Content-Type = %q, want JSON", got)
-		}
-
-		recorder = httptest.NewRecorder()
-		srv.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/matches/share/missing/stream", nil))
-		if recorder.Code != http.StatusConflict {
-			t.Errorf("closed match stream status = %d, want 409", recorder.Code)
-		}
-		if envelope := decodeErrorEnvelope(t, recorder); envelope.Error.Code != httpx.CodeConflict {
-			t.Errorf("closed match stream code = %q, want conflict", envelope.Error.Code)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := &fakeMatchService{}
+				var gotActor, gotMatch uuid.UUID
+				var gotSession []byte
+				fake.subscribeMatch = func(_ context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) (matches.MatchStream, error) {
+					gotActor, gotMatch, gotSession = actorID, matchID, append([]byte(nil), sessionID...)
+					return matches.MatchStream{}, tc.err
+				}
+				srv, state := newMatchesTestServer(t, fake)
+				recorder := httptest.NewRecorder()
+				srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodGet, "/api/matches/"+matchID+"/stream", "raw-token", ""))
+				if recorder.Code != tc.status {
+					t.Errorf("status = %d, want %d; body=%s", recorder.Code, tc.status, recorder.Body.String())
+				}
+				if gotActor != state.User.ID || gotMatch != targetID || !bytes.Equal(gotSession, state.Session.ID) {
+					t.Errorf("SubscribeMatch call = actor %v session %v match %v", gotActor, gotSession, gotMatch)
+				}
+				if got := recorder.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+					t.Errorf("error Content-Type = %q, want JSON", got)
+				}
+				if envelope := decodeErrorEnvelope(t, recorder); envelope.Error.Code != tc.code {
+					t.Errorf("code = %q, want %q", envelope.Error.Code, tc.code)
+				}
+				if strings.Contains(recorder.Body.String(), "event: match_updated") {
+					t.Error("error response unexpectedly streamed an event")
+				}
+			})
 		}
 	})
+
+	t.Run("invalid match id is 404 before subscribe", func(t *testing.T) {
+		fake := &fakeMatchService{}
+		fake.subscribeMatch = func(context.Context, uuid.UUID, []byte, uuid.UUID) (matches.MatchStream, error) {
+			t.Error("service called for invalid match id")
+			return matches.MatchStream{}, nil
+		}
+		srv, _ := newMatchesTestServer(t, fake)
+		recorder := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(recorder, groupJSONRequest(http.MethodGet, "/api/matches/bogus/stream", "raw-token", ""))
+		if recorder.Code != http.StatusNotFound {
+			t.Errorf("status = %d, want 404", recorder.Code)
+		}
+		if envelope := decodeErrorEnvelope(t, recorder); envelope.Error.Code != httpx.CodeNotFound {
+			t.Errorf("code = %q, want not_found", envelope.Error.Code)
+		}
+	})
+}
+
+func TestMatchStreamSkipsStaleAndDuplicateRevisions(t *testing.T) {
+	matchID := uuid.MustParse("01900000-0000-7000-8000-000000000201")
+	id := matchID.String()
+	updates := make(chan matches.StreamUpdate, 5)
+	initial := testMatchStreamUpdate(t, matchID, matches.StateOpen, 2, &matches.CompactMatch{
+		Participants: []matches.CompactParticipant{},
+		OpenSlots:    []string{matches.SideB},
+		Events:       []matches.CompactEvent{},
+	})
+	updates <- testMatchStreamUpdate(t, matchID, matches.StateOpen, 3, nil)
+	updates <- testMatchStreamUpdate(t, matchID, matches.StateOpen, 2, nil)
+	updates <- testMatchStreamUpdate(t, matchID, matches.StatePending, 4, nil)
+	updates <- testMatchStreamUpdate(t, matchID, matches.StatePending, 4, nil)
+	updates <- testMatchStreamUpdate(t, matchID, matches.StatePending, 5, nil)
+	close(updates)
+
+	fake := &fakeMatchService{}
+	fake.subscribeMatch = func(_ context.Context, _ uuid.UUID, _ []byte, _ uuid.UUID) (matches.MatchStream, error) {
+		return matches.MatchStream{Initial: initial, Updates: updates, Unsubscribe: func() {}}, nil
+	}
+	srv, _ := newMatchesTestServer(t, fake)
+	httpServer := httptest.NewServer(srv.Handler())
+	defer httpServer.Close()
+
+	request, err := http.NewRequest(http.MethodGet, httpServer.URL+"/api/matches/"+id+"/stream", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	request.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "raw-token"})
+	response, err := (&http.Client{Timeout: 2 * time.Second}).Do(request)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer response.Body.Close()
+	reader := assertSSEConnected(t, response)
+	if got := decodeMatchStreamSnapshot(t, readMatchStreamEvent(t, reader)); got.Revision != 2 {
+		t.Fatalf("initial revision = %d, want 2", got.Revision)
+	}
+	for _, want := range []struct {
+		state    string
+		revision int64
+	}{
+		{matches.StateOpen, 3},
+		{matches.StatePending, 4},
+		{matches.StatePending, 5},
+	} {
+		got := decodeMatchStreamSnapshot(t, readMatchStreamEvent(t, reader))
+		if got.State != want.state || got.Revision != want.revision {
+			t.Errorf("stream snapshot = state %q revision %d, want %q %d", got.State, got.Revision, want.state, want.revision)
+		}
+	}
+	if _, err := reader.ReadString('\n'); !errors.Is(err, io.EOF) {
+		t.Errorf("stream read after updates error = %v, want EOF", err)
+	}
 }

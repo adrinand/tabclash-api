@@ -37,8 +37,8 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 	}
 	defer pool.Close()
 
-	ownerID, memberID := uuid.New(), uuid.New()
-	for _, id := range []uuid.UUID{ownerID, memberID} {
+	ownerID, memberID, removedID := uuid.New(), uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{ownerID, memberID, removedID} {
 		execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Player')`, id)
 	}
 	groupID := uuid.New()
@@ -52,9 +52,11 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 	`, groupID, ownerID, string(rawSettings))
 	execOK(t, pool, `
 		INSERT INTO memberships (user_id, group_id, role) VALUES
-			($1, $3, 'owner'),
-			($2, $3, 'member')
-	`, ownerID, memberID, groupID)
+			($1, $4, 'owner'),
+			($2, $4, 'member'),
+			($3, $4, 'member')
+	`, ownerID, memberID, removedID, groupID)
+	execOK(t, pool, `DELETE FROM memberships WHERE group_id = $1 AND user_id = $2`, groupID, removedID)
 
 	rowCount := func(query string, args ...any) int {
 		t.Helper()
@@ -67,7 +69,7 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 
 	policyService := policy.NewPolicyService()
 	matchesStore := store.NewMatchesStore(pool)
-	matchesService := matchessvc.NewService(matchesStore, policyService, groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party", matchessvc.Timings{}, nil)
+	matchesService := matchessvc.NewService(matchesStore, policyService, groups.NewRules(), newLiveValkeyBroker(t), nil, matchessvc.Timings{}, nil)
 	ratingsStore := store.NewRatingsStore(pool)
 	ratingsService := ratingssvc.NewService(ratingsStore)
 	engagementStore := store.NewEngagementStore(pool)
@@ -86,8 +88,21 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 		t.Errorf("open match jobs = %d, want 2", got)
 	}
 
-	if _, err := matchesService.Join(ctx, memberID, match.Share.Token, matchessvc.SideB); err != nil {
+	if match.Revision != 1 || match.State != matchessvc.StateOpen {
+		t.Fatalf("created match = revision %d state %q; want 1 open", match.Revision, match.State)
+	}
+	if _, err := matchesService.Join(ctx, removedID, match.ID, matchessvc.SideB); !errors.Is(err, service.ErrNotFound) {
+		t.Fatalf("Join(removed member) error = %v, want ErrNotFound", err)
+	}
+	if _, err := matchesService.Join(ctx, uuid.New(), match.ID, matchessvc.SideB); !errors.Is(err, service.ErrNotFound) {
+		t.Fatalf("Join(outsider) error = %v, want ErrNotFound", err)
+	}
+	joined, err := matchesService.Join(ctx, memberID, match.ID, matchessvc.SideB)
+	if err != nil {
 		t.Fatalf("Join() error = %v", err)
+	}
+	if joined.Revision != 2 || joined.State != matchessvc.StateOpen {
+		t.Fatalf("Joined match = revision %d state %q; want 2 open", joined.Revision, joined.State)
 	}
 	execOK(t, pool, `UPDATE matches SET created_at = now() - interval '2 minutes' WHERE id = $1`, match.ID)
 	execOK(t, pool, `UPDATE match_participants SET accepted_at = now() - interval '2 minutes' WHERE match_id = $1`, match.ID)
@@ -302,7 +317,7 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 	if got := rowCount(`SELECT count(*) FROM group_rating_seeds WHERE group_id = $1 AND sport = 'table_tennis'`, groupID); got != 0 {
 		t.Errorf("friendly captured rating seeds = %d, want 0", got)
 	}
-	if _, err := matchesService.Join(ctx, memberID, friendly.Share.Token, matchessvc.SideB); err != nil {
+	if _, err := matchesService.Join(ctx, memberID, friendly.ID, matchessvc.SideB); err != nil {
 		t.Fatalf("Join(friendly) error = %v", err)
 	}
 	execOK(t, pool, `UPDATE matches SET created_at = now() - interval '3 minutes' WHERE id = $1`, friendly.ID)
@@ -376,7 +391,7 @@ func TestDisputeResolutionAndImmutableResults(t *testing.T) {
 		return count
 	}
 	matchesStore := store.NewMatchesStore(pool)
-	matchesService := matchessvc.NewService(matchesStore, policy.NewPolicyService(), groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party", matchessvc.Timings{}, nil)
+	matchesService := matchessvc.NewService(matchesStore, policy.NewPolicyService(), groups.NewRules(), newLiveValkeyBroker(t), nil, matchessvc.Timings{}, nil)
 	ratingsService := ratingssvc.NewService(store.NewRatingsStore(pool))
 
 	pendingMatch := func(sport, format string) matchessvc.MatchDetail {
@@ -385,7 +400,7 @@ func TestDisputeResolutionAndImmutableResults(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateGroupMatch() error = %v", err)
 		}
-		if _, err := matchesService.Join(ctx, memberID, detail.Share.Token, matchessvc.SideB); err != nil {
+		if _, err := matchesService.Join(ctx, memberID, detail.ID, matchessvc.SideB); err != nil {
 			t.Fatalf("Join() error = %v", err)
 		}
 		execOK(t, pool, `UPDATE matches SET created_at = now() - interval '3 minutes' WHERE id = $1`, detail.ID)
@@ -525,7 +540,7 @@ func TestGroupSeedingUsesExistingGroupRatings(t *testing.T) {
 
 	matchesService := matchessvc.NewService(
 		store.NewMatchesStore(pool), policy.NewPolicyService(), groups.NewRules(),
-		matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party", matchessvc.Timings{}, nil,
+		newLiveValkeyBroker(t), nil, matchessvc.Timings{}, nil,
 	)
 	if _, err := matchesService.CreateGroupMatch(ctx, userID, newGroup, matchessvc.CreateInput{
 		Sport: matchessvc.SportFoosball, Format: matchessvc.FormatSingles,
@@ -618,17 +633,18 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 		Sport: matchessvc.SportFoosball, Format: matchessvc.FormatSingles,
 		State: matchessvc.StateOpen, BestOf: 1, CreatedAt: now,
 		ReminderAt: now.Add(time.Hour), ExpiryAt: now.Add(2 * time.Hour),
-		ShareToken: "lifecycle-open-token",
 	}
 	createdEvent := matchessvc.Event{ID: uuid.New(), Type: "created", ActorID: &ownerID, Data: json.RawMessage(`{}`), CreatedAt: now}
 	if err := matchesStore.CreateMatch(ctx, openMatch, matchessvc.Participant{UserID: ownerID, Side: matchessvc.SideA, AcceptedAt: &now}, createdEvent); err != nil {
 		t.Fatalf("CreateMatch(open) error = %v", err)
 	}
-	if err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
+	openJoin, err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
 		MatchID: openID, UserID: memberID, Side: matchessvc.SideB, AcceptedAt: now, EventID: uuid.New(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("JoinMatch(open) error = %v", err)
 	}
+	assertMutationResult(t, openJoin, true, 2, matchessvc.StateOpen)
 	if _, ok, err := jobsStore.ClaimJob(ctx, "worker", now); err != nil || ok {
 		t.Fatalf("ClaimJob(before due) = %v, %v; want false", ok, err)
 	}
@@ -648,14 +664,18 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	if err := jobsStore.CompleteJob(ctx, reminderJob.ID, "worker", now.Add(time.Hour)); err != nil {
 		t.Fatalf("CompleteJob(reminder) error = %v", err)
 	}
-	if err := matchesStore.ExpireMatch(ctx, openID, now.Add(2*time.Hour)); err != nil {
+	openExpired, err := matchesStore.ExpireMatch(ctx, openID, now.Add(2*time.Hour))
+	if err != nil {
 		t.Fatalf("ExpireMatch() error = %v", err)
 	}
-	if err := matchesStore.ExpireMatch(ctx, openID, now.Add(2*time.Hour)); err != nil {
+	assertMutationResult(t, openExpired, true, 3, matchessvc.StateExpired)
+	openExpiredRetry, err := matchesStore.ExpireMatch(ctx, openID, now.Add(2*time.Hour))
+	if err != nil {
 		t.Fatalf("ExpireMatch(replay) error = %v", err)
 	}
-	if loaded, err := matchesStore.GetMatch(ctx, openID); err != nil || loaded.State != matchessvc.StateExpired {
-		t.Errorf("expired match = %+v, %v", loaded, err)
+	assertMutationResult(t, openExpiredRetry, false, 3, matchessvc.StateExpired)
+	if loaded, err := matchesStore.GetMatch(ctx, openID); err != nil || loaded.State != matchessvc.StateExpired || loaded.Revision != 3 {
+		t.Errorf("expired match = %+v, %v; want revision 3 expired", loaded, err)
 	}
 	if got := rowCount(`SELECT count(*) FROM match_events WHERE match_id = $1 AND type = 'expired'`, openID); got != 1 {
 		t.Errorf("expired events = %d, want 1", got)
@@ -672,25 +692,29 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	autoMatch := matchessvc.Match{
 		ID: autoID, GroupID: groupID, CreatedBy: ownerID,
 		Sport: matchessvc.SportFoosball, Format: matchessvc.FormatSingles,
-		State: matchessvc.StateOpen, BestOf: 1, CreatedAt: now, ShareToken: "lifecycle-auto-token",
+		State: matchessvc.StateOpen, BestOf: 1, CreatedAt: now,
 	}
 	autoCreatedEvent := createdEvent
 	autoCreatedEvent.ID = uuid.New()
 	if err := matchesStore.CreateMatch(ctx, autoMatch, matchessvc.Participant{UserID: ownerID, Side: matchessvc.SideA, AcceptedAt: &now}, autoCreatedEvent); err != nil {
 		t.Fatalf("CreateMatch(auto) error = %v", err)
 	}
-	if err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
+	autoJoin, err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
 		MatchID: autoID, UserID: memberID, Side: matchessvc.SideB, AcceptedAt: now, EventID: uuid.New(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("JoinMatch(auto) error = %v", err)
 	}
+	assertMutationResult(t, autoJoin, true, 2, matchessvc.StateOpen)
 	submittedAt := now.Add(2 * time.Minute)
-	if err := matchesStore.MarkResultPending(ctx, matchessvc.ResultTransition{
+	autoPending, err := matchesStore.MarkResultPending(ctx, matchessvc.ResultTransition{
 		MatchID: autoID, UserID: ownerID, Score: matchessvc.Score{Final: []int{10, 7}},
 		SubmittedAt: submittedAt, EventID: uuid.New(), AutoValidateAt: now.Add(24 * time.Hour),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("MarkResultPending() error = %v", err)
 	}
+	assertMutationResult(t, autoPending, true, 3, matchessvc.StatePending)
 	if times, err := engagementStore.ListPlayerMatchTimes(ctx, ownerID); err != nil || len(times) != 1 || !times[0].Equal(submittedAt) {
 		t.Errorf("pending match streak times = %v, %v; want %v", times, err, submittedAt)
 	}
@@ -702,15 +726,19 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 		t.Fatalf("CompleteJob(auto validate) error = %v", err)
 	}
 	autoAt := now.Add(24 * time.Hour)
-	if err := matchesStore.AutoValidateMatch(ctx, autoID, autoAt); err != nil {
+	autoValidated, err := matchesStore.AutoValidateMatch(ctx, autoID, autoAt)
+	if err != nil {
 		t.Fatalf("AutoValidateMatch() error = %v", err)
 	}
-	if err := matchesStore.AutoValidateMatch(ctx, autoID, autoAt); err != nil {
+	assertMutationResult(t, autoValidated, true, 4, matchessvc.StateValid)
+	autoRetry, err := matchesStore.AutoValidateMatch(ctx, autoID, autoAt)
+	if err != nil {
 		t.Fatalf("AutoValidateMatch(replay) error = %v", err)
 	}
+	assertMutationResult(t, autoRetry, false, 4, matchessvc.StateValid)
 	loaded, err := matchesStore.GetMatch(ctx, autoID)
-	if err != nil || loaded.State != matchessvc.StateValid || loaded.ConfirmedBy != nil || loaded.ValidAt == nil {
-		t.Errorf("auto-validated match = %+v, %v", loaded, err)
+	if err != nil || loaded.State != matchessvc.StateValid || loaded.Revision != 4 || loaded.ConfirmedBy != nil || loaded.ValidAt == nil {
+		t.Errorf("auto-validated match = %+v, %v; want revision 4 valid", loaded, err)
 	}
 	if got := rowCount(`SELECT count(*) FROM jobs WHERE kind = 'rating_apply' AND payload->>'match_id' = $1`, autoID.String()); got != 1 {
 		t.Errorf("auto rating jobs = %d, want 1", got)
@@ -727,33 +755,40 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	disputedID := uuid.New()
 	disputedMatch := autoMatch
 	disputedMatch.ID = disputedID
-	disputedMatch.ShareToken = "lifecycle-disputed-token"
 	disputedCreated := createdEvent
 	disputedCreated.ID = uuid.New()
 	if err := matchesStore.CreateMatch(ctx, disputedMatch, matchessvc.Participant{UserID: ownerID, Side: matchessvc.SideA, AcceptedAt: &now}, disputedCreated); err != nil {
 		t.Fatalf("CreateMatch(disputed) error = %v", err)
 	}
-	if err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
+	disputedJoin, err := matchesStore.JoinMatch(ctx, matchessvc.JoinInput{
 		MatchID: disputedID, UserID: memberID, Side: matchessvc.SideB, AcceptedAt: now, EventID: uuid.New(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("JoinMatch(disputed) error = %v", err)
 	}
-	if err := matchesStore.MarkResultPending(ctx, matchessvc.ResultTransition{
+	assertMutationResult(t, disputedJoin, true, 2, matchessvc.StateOpen)
+	disputedPending, err := matchesStore.MarkResultPending(ctx, matchessvc.ResultTransition{
 		MatchID: disputedID, UserID: ownerID, Score: matchessvc.Score{Final: []int{10, 7}},
 		SubmittedAt: submittedAt.Add(time.Minute), EventID: uuid.New(), AutoValidateAt: now.Add(24 * time.Hour),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("MarkResultPending(disputed) error = %v", err)
 	}
-	if _, err := matchesStore.CreateDispute(ctx, matchessvc.DisputeTransition{
+	assertMutationResult(t, disputedPending, true, 3, matchessvc.StatePending)
+	_, disputeCreated, err := matchesStore.CreateDispute(ctx, matchessvc.DisputeTransition{
 		MatchID: disputedID, UserID: memberID, Reason: "wrong", CreatedAt: autoAt, EventID: uuid.New(), DisputeID: uuid.New(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateDispute() error = %v", err)
 	}
-	if err := matchesStore.AutoValidateMatch(ctx, disputedID, autoAt); err != nil {
+	assertMutationResult(t, disputeCreated, true, 4, matchessvc.StateDisputed)
+	disputedAuto, err := matchesStore.AutoValidateMatch(ctx, disputedID, autoAt)
+	if err != nil {
 		t.Fatalf("AutoValidateMatch(disputed) error = %v", err)
 	}
-	if loaded, err := matchesStore.GetMatch(ctx, disputedID); err != nil || loaded.State != matchessvc.StateDisputed {
-		t.Errorf("disputed auto-validate result = %+v, %v; want disputed", loaded, err)
+	assertMutationResult(t, disputedAuto, false, 4, matchessvc.StateDisputed)
+	if loaded, err := matchesStore.GetMatch(ctx, disputedID); err != nil || loaded.State != matchessvc.StateDisputed || loaded.Revision != 4 {
+		t.Errorf("disputed auto-validate result = %+v, %v; want revision 4 disputed", loaded, err)
 	}
 	if times, err := engagementStore.ListPlayerMatchTimes(ctx, ownerID); err != nil || len(times) != 2 ||
 		!times[0].Equal(submittedAt) || !times[1].Equal(submittedAt.Add(time.Minute)) {
@@ -862,9 +897,9 @@ func TestLeaderboardQueryAndMembership(t *testing.T) {
 		execOK(t, pool, `
 			INSERT INTO matches (
 				id, group_id, created_by, submitted_by, sport, format, state, best_of,
-				score, submitted_at, valid_at, friendly, share_token, created_at
-			) VALUES ($1, $2, $3, $3, 'foosball', 'singles', $4, 1, $5::jsonb, $6, $6, $7, $8, $6)
-		`, id, groupID, alice, state, string(score), at, friendly, "leaderboard-share-"+id.String())
+				score, submitted_at, valid_at, friendly, created_at
+			) VALUES ($1, $2, $3, $3, 'foosball', 'singles', $4, 1, $5::jsonb, $6, $6, $7, $6)
+		`, id, groupID, alice, state, string(score), at, friendly)
 		execOK(t, pool, `
 			INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
 			VALUES ($1, $2, 'A', true), ($1, $3, 'B', true)

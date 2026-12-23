@@ -288,13 +288,10 @@ func (p *PolicyService) CanCreateMatch(actorID, groupID uuid.UUID, membership *M
 	}
 }
 
-// CanViewMatch allows a participant or a member of the match's group to view it.
+// CanViewMatch allows a current member of the match's group to view it.
 func (p *PolicyService) CanViewMatch(actorID uuid.UUID, match Match, membership *Membership) Decision {
 	if actorID == uuid.Nil {
 		return Deny(DenyUnauthenticated)
-	}
-	if IsParticipant(match, actorID) {
-		return Allow()
 	}
 	if membership != nil && membership.belongsTo(actorID, match.GroupID) {
 		return Allow()
@@ -302,21 +299,16 @@ func (p *PolicyService) CanViewMatch(actorID uuid.UUID, match Match, membership 
 	return Deny(DenyNotFound)
 }
 
-// CanShareMatch allows a group member or a participant to share the match link.
-func (p *PolicyService) CanShareMatch(actorID uuid.UUID, match Match, membership *Membership) Decision {
-	return p.CanViewMatch(actorID, match, membership)
-}
-
-// CanJoinSharedMatch allows a current member of the match's group to claim an
-// open slot. Slot availability and state are separate checks.
-func (p *PolicyService) CanJoinSharedMatch(actor Actor, match Match, membership *Membership) Decision {
+// CanJoinMatch allows a current member of the match's group to claim an open
+// slot. Slot availability and state are separate checks.
+func (p *PolicyService) CanJoinMatch(actor Actor, match Match, membership *Membership) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
 	}
 	if membership != nil && membership.belongsTo(actor.UserID, match.GroupID) {
 		return Allow()
 	}
-	return Deny(DenyForbidden)
+	return Deny(DenyNotFound)
 }
 
 // CanSubmitResult allows any participant to submit a result. The verification

@@ -41,6 +41,7 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
+		nil,
 	)
 	rawToken, expiresAt, err := svc.CreateSession(ctx, userID)
 	if err != nil {
@@ -191,6 +192,7 @@ func TestAuthStoreMeAndUpdateTimezone(t *testing.T) {
 		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
+		nil,
 	)
 	me, err := svc.Me(ctx, user1)
 	if err != nil {
@@ -264,6 +266,7 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
+		nil,
 	)
 
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
@@ -289,8 +292,8 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 			($3, $2, 'member')
 	`, userID, groupID, opponentID)
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, submitted_by, sport, format, state, best_of, share_token)
-		VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1, 'auth-store-share-1')
+		INSERT INTO matches (id, group_id, created_by, submitted_by, sport, format, state, best_of)
+		VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1)
 	`, matchID, groupID, userID)
 	execOK(t, pool, `
 		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play) VALUES
