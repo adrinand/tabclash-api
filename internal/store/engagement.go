@@ -230,16 +230,6 @@ func (s *EngagementStore) RecordAchievementUnlock(ctx context.Context, userID uu
 // ListAccountMatches returns the player's valid matches in canonical
 // submitted_at order with win and explicit-confirmation information.
 func (s *EngagementStore) ListAccountMatches(ctx context.Context, userID uuid.UUID) ([]engagement.AccountMatch, error) {
-	return s.listAccountMatches(ctx, userID, nil)
-}
-
-// ListAccountMatchesUntil returns valid matches agreed no later than until in
-// canonical submitted_at order.
-func (s *EngagementStore) ListAccountMatchesUntil(ctx context.Context, userID uuid.UUID, until time.Time) ([]engagement.AccountMatch, error) {
-	return s.listAccountMatches(ctx, userID, &until)
-}
-
-func (s *EngagementStore) listAccountMatches(ctx context.Context, userID uuid.UUID, until *time.Time) ([]engagement.AccountMatch, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT m.id, COALESCE(m.submitted_at, m.valid_at, m.created_at),
 			COALESCE(m.valid_at, m.created_at),
@@ -252,9 +242,8 @@ func (s *EngagementStore) listAccountMatches(ctx context.Context, userID uuid.UU
 		FROM matches m
 		JOIN match_participants me ON me.match_id = m.id AND me.user_id = $1
 		WHERE m.state = 'valid'
-			AND ($2::timestamptz IS NULL OR COALESCE(m.valid_at, m.created_at) <= $2)
 		ORDER BY COALESCE(m.submitted_at, m.valid_at, m.created_at), m.id
-	`, userID, nullableTime(until))
+	`, userID)
 	if err != nil {
 		return nil, err
 	}

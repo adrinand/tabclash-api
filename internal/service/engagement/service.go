@@ -29,7 +29,6 @@ type Store interface {
 	ListAchievementsBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]AchievementUnlock, error)
 	RecordAchievementUnlock(ctx context.Context, userID uuid.UUID, code string, now time.Time) (bool, error)
 	ListAccountMatches(ctx context.Context, userID uuid.UUID) ([]AccountMatch, error)
-	ListAccountMatchesUntil(ctx context.Context, userID uuid.UUID, until time.Time) ([]AccountMatch, error)
 	AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error)
 	SumXP(ctx context.Context, userID uuid.UUID) (int, error)
 	SumXPEarnedBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) (int, error)
@@ -726,7 +725,7 @@ func (s *Service) ProcessMatchValid(ctx context.Context, matchID uuid.UUID) erro
 				return err
 			}
 		}
-		if err := s.evaluateAchievements(ctx, participant.UserID, at); err != nil {
+		if err := s.evaluateAchievements(ctx, participant.UserID); err != nil {
 			return err
 		}
 	}
@@ -764,7 +763,7 @@ func (s *Service) ProcessConfirmation(ctx context.Context, matchID, userID uuid.
 		match.MatchID.String(), at); err != nil {
 		return err
 	}
-	return s.evaluateAchievements(ctx, userID, at)
+	return s.evaluateAchievements(ctx, userID)
 }
 
 // Backfill awards missing historical XP and retroactively unlocks eligible
@@ -791,7 +790,7 @@ func (s *Service) Backfill(ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) evaluateAchievements(ctx context.Context, userID uuid.UUID, at time.Time) error {
+func (s *Service) evaluateAchievements(ctx context.Context, userID uuid.UUID) error {
 	entries, err := s.store.ListAchievements(ctx)
 	if err != nil {
 		return err
@@ -800,20 +799,37 @@ func (s *Service) evaluateAchievements(ctx context.Context, userID uuid.UUID, at
 	if err != nil {
 		return err
 	}
-	history, err := s.store.ListAccountMatchesUntil(ctx, userID, at)
+	history, err := s.store.ListAccountMatches(ctx, userID)
 	if err != nil {
 		return err
 	}
-	snapshot := snapshotFromHistory(history)
-	for _, entry := range entries {
-		if _, ok := unlocked[entry.Code]; ok {
+	times := make([]time.Time, 0, len(history))
+	for _, match := range history {
+		times = append(times, match.ValidAt)
+	}
+	sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+	for i, at := range times {
+		if i > 0 && at.Equal(times[i-1]) {
 			continue
 		}
-		if snapshot.ProgressFor(entry) < entry.Threshold {
-			continue
+		valid := make([]AccountMatch, 0, len(history))
+		for _, match := range history {
+			if !match.ValidAt.After(at) {
+				valid = append(valid, match)
+			}
 		}
-		if _, err := s.store.RecordAchievementUnlock(ctx, userID, entry.Code, at); err != nil {
-			return err
+		snapshot := snapshotFromHistory(valid)
+		for _, entry := range entries {
+			if _, ok := unlocked[entry.Code]; ok {
+				continue
+			}
+			if snapshot.ProgressFor(entry) < entry.Threshold {
+				continue
+			}
+			if _, err := s.store.RecordAchievementUnlock(ctx, userID, entry.Code, at); err != nil {
+				return err
+			}
+			unlocked[entry.Code] = at
 		}
 	}
 	return nil

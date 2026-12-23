@@ -135,17 +135,6 @@ func (f *fakeStore) ListAccountMatches(_ context.Context, userID uuid.UUID) ([]A
 	return f.history[userID], nil
 }
 
-func (f *fakeStore) ListAccountMatchesUntil(_ context.Context, userID uuid.UUID, until time.Time) ([]AccountMatch, error) {
-	result := make([]AccountMatch, 0)
-	for _, match := range f.history[userID] {
-		if match.ValidAt.After(until) {
-			continue
-		}
-		result = append(result, match)
-	}
-	return result, nil
-}
-
 func (f *fakeStore) AwardXP(_ context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error) {
 	key := userID.String() + ":" + sourceType + ":" + sourceKey
 	if f.xpKeys[key] != 0 {
@@ -813,6 +802,53 @@ func TestBackfillAwardsHistoricalProgress(t *testing.T) {
 	}
 	if _, ok := store.unlocked[userID]["regular"]; ok {
 		t.Errorf("regular unlocked with only 5 matches")
+	}
+}
+
+func TestAchievementUnlockUsesEarliestAgreementTime(t *testing.T) {
+	userID := uuid.New()
+	store := newFakeStore()
+	store.catalog = sampleCatalog()
+	submittedFirst := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	validEarlier := submittedFirst.Add(-time.Hour)
+	validLater := submittedFirst.Add(time.Hour)
+	earlyMatch, lateMatch := uuid.New(), uuid.New()
+	for _, match := range []struct {
+		id        uuid.UUID
+		submitted time.Time
+		validAt   time.Time
+	}{
+		{lateMatch, submittedFirst, validLater},
+		{earlyMatch, submittedFirst.Add(30 * time.Minute), validEarlier},
+	} {
+		validAt := match.validAt
+		store.matches[match.id] = MatchEngagementContext{
+			MatchID: match.id, Sport: "foosball", Format: "singles", State: "valid", ValidAt: &validAt,
+			Final:        [2]int{10, 5},
+			Participants: []MatchParticipant{{UserID: userID, Side: "A"}},
+		}
+		store.history[userID] = append(store.history[userID], AccountMatch{
+			MatchID: match.id, SubmittedAt: match.submitted, ValidAt: validAt, Won: true,
+		})
+	}
+	svc := NewService(store)
+	ctx := context.Background()
+
+	// Processing the later agreement first must still stamp the earlier trigger.
+	if err := svc.ProcessMatchValid(ctx, lateMatch); err != nil {
+		t.Fatalf("ProcessMatchValid(late) error = %v", err)
+	}
+	if at := store.unlocked[userID]["first_match"]; !at.Equal(validEarlier) {
+		t.Errorf("first_match unlock timestamp = %v, want earliest agreement %v", at, validEarlier)
+	}
+	if at := store.unlocked[userID]["first_win"]; !at.Equal(validEarlier) {
+		t.Errorf("first_win unlock timestamp = %v, want earliest agreement %v", at, validEarlier)
+	}
+	if err := svc.ProcessMatchValid(ctx, earlyMatch); err != nil {
+		t.Fatalf("ProcessMatchValid(early) error = %v", err)
+	}
+	if at := store.unlocked[userID]["first_match"]; !at.Equal(validEarlier) {
+		t.Errorf("first_match unlock timestamp after early job = %v, want %v", at, validEarlier)
 	}
 }
 
