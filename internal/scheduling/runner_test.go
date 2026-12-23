@@ -12,17 +12,23 @@ import (
 )
 
 type fakeStore struct {
-	jobs      []Job
-	requeued  int
-	completed []uuid.UUID
-	failed    []uuid.UUID
-	failRetry []*time.Time
-	failMsg   []string
-	claimErr  error
+	jobs            []Job
+	requeued        int
+	requeueMax      int
+	completed       []uuid.UUID
+	completeWorkers []string
+	completeErr     error
+	failed          []uuid.UUID
+	failWorkers     []string
+	failRetry       []*time.Time
+	failMsg         []string
+	failErr         error
+	claimErr        error
 }
 
-func (f *fakeStore) RequeueStale(context.Context, time.Time, time.Duration, int) error {
+func (f *fakeStore) RequeueStale(_ context.Context, _ time.Time, _ time.Duration, maxAttempts int) error {
 	f.requeued++
+	f.requeueMax = maxAttempts
 	return nil
 }
 
@@ -38,16 +44,18 @@ func (f *fakeStore) ClaimJob(context.Context, string, time.Time) (Job, bool, err
 	return job, true, nil
 }
 
-func (f *fakeStore) CompleteJob(_ context.Context, jobID uuid.UUID, _ time.Time) error {
+func (f *fakeStore) CompleteJob(_ context.Context, jobID uuid.UUID, workerID string, _ time.Time) error {
 	f.completed = append(f.completed, jobID)
-	return nil
+	f.completeWorkers = append(f.completeWorkers, workerID)
+	return f.completeErr
 }
 
-func (f *fakeStore) FailJob(_ context.Context, jobID uuid.UUID, _ time.Time, retryAt *time.Time, message string) error {
+func (f *fakeStore) FailJob(_ context.Context, jobID uuid.UUID, workerID string, _ time.Time, retryAt *time.Time, message string) error {
 	f.failed = append(f.failed, jobID)
+	f.failWorkers = append(f.failWorkers, workerID)
 	f.failRetry = append(f.failRetry, retryAt)
 	f.failMsg = append(f.failMsg, message)
-	return nil
+	return f.failErr
 }
 
 type fakeRating struct {
@@ -124,13 +132,13 @@ func (testWriter) Write(p []byte) (int, error) { return len(p), nil }
 func TestRunnerDispatchesAllJobKinds(t *testing.T) {
 	matchID, userID := uuid.New(), uuid.New()
 	store := &fakeStore{jobs: []Job{
-		{ID: uuid.New(), Kind: "match_reminder", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "match_expiry", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "result_auto_validate", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "engagement_match_valid", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "engagement_confirmation", Payload: mustJSON(t, map[string]any{"match_id": matchID, "user_id": userID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "achievement_backfill", Payload: json.RawMessage(`{}`), Attempts: 1, MaxAttempts: 3},
+		{ID: uuid.New(), Kind: "match_reminder", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "match_expiry", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "result_auto_validate", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "engagement_match_valid", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "engagement_confirmation", Payload: mustJSON(t, map[string]any{"match_id": matchID, "user_id": userID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "achievement_backfill", Payload: json.RawMessage(`{}`), Attempts: 1},
 	}}
 	rating := &fakeRating{}
 	engagement := &fakeEngagement{}
@@ -164,9 +172,9 @@ func TestRunnerDispatchesAllJobKinds(t *testing.T) {
 func TestRunnerRetriesAndFails(t *testing.T) {
 	matchID := uuid.New()
 	store := &fakeStore{jobs: []Job{
-		{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "unknown_kind", Payload: json.RawMessage(`{}`), Attempts: 3, MaxAttempts: 3},
-		{ID: uuid.New(), Kind: "rating_apply", Payload: json.RawMessage(`not-json`), Attempts: 3, MaxAttempts: 3},
+		{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+		{ID: uuid.New(), Kind: "unknown_kind", Payload: json.RawMessage(`{}`), Attempts: 3},
+		{ID: uuid.New(), Kind: "rating_apply", Payload: json.RawMessage(`not-json`), Attempts: 3},
 	}}
 	rating := &fakeRating{err: errors.New("rating failed")}
 	runner := testRunner(store, rating, &fakeEngagement{}, &fakeLifecycle{})
@@ -203,8 +211,34 @@ func TestRunnerDrainRequeuesStaleAndStops(t *testing.T) {
 	store := &fakeStore{}
 	runner := testRunner(store, &fakeRating{}, &fakeEngagement{}, &fakeLifecycle{})
 	runner.drain(context.Background())
-	if store.requeued != 1 {
-		t.Errorf("RequeueStale calls = %d, want 1", store.requeued)
+	if store.requeued != 1 || store.requeueMax != 3 {
+		t.Errorf("RequeueStale calls = %d maxAttempts=%d, want 1/3", store.requeued, store.requeueMax)
+	}
+}
+
+func TestRunnerTreatsLostLeaseAsNonFatal(t *testing.T) {
+	matchID := uuid.New()
+	store := &fakeStore{
+		jobs: []Job{
+			{ID: uuid.New(), Kind: "rating_apply", Payload: mustJSON(t, map[string]any{"match_id": matchID}), Attempts: 1},
+			{ID: uuid.New(), Kind: "unknown_kind", Payload: json.RawMessage(`{}`), Attempts: 1},
+		},
+		completeErr: ErrJobLeaseLost,
+		failErr:     ErrJobLeaseLost,
+	}
+	runner := testRunner(store, &fakeRating{}, &fakeEngagement{}, &fakeLifecycle{})
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		processed, err := runner.ProcessNext(ctx)
+		if err != nil || !processed {
+			t.Fatalf("ProcessNext(%d) = %v, %v; want true, nil", i, processed, err)
+		}
+	}
+	if len(store.completeWorkers) != 1 || store.completeWorkers[0] != "worker-1" {
+		t.Errorf("complete workers = %v, want worker-1", store.completeWorkers)
+	}
+	if len(store.failWorkers) != 1 || store.failWorkers[0] != "worker-1" {
+		t.Errorf("fail workers = %v, want worker-1", store.failWorkers)
 	}
 }
 

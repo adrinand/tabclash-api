@@ -195,14 +195,14 @@ func (f *fakeStore) ListOpponentMeetings(_ context.Context, userID uuid.UUID, gr
 	return result, nil
 }
 
-func (f *fakeStore) ListPlayerValidMatchTimes(_ context.Context, userID uuid.UUID) ([]time.Time, error) {
+func (f *fakeStore) ListPlayerMatchTimes(_ context.Context, userID uuid.UUID) ([]time.Time, error) {
 	return f.validTimes[userID], nil
 }
 
 func (f *fakeStore) ListPlayerMatchesBetween(_ context.Context, userID uuid.UUID, from, to time.Time) ([]PlayerMatch, error) {
 	result := make([]PlayerMatch, 0)
 	for _, match := range f.playerMatches[userID] {
-		if !match.SubmittedAt.Before(from) && match.SubmittedAt.Before(to) {
+		if !match.ValidAt.Before(from) && match.ValidAt.Before(to) {
 			result = append(result, match)
 		}
 	}
@@ -212,7 +212,7 @@ func (f *fakeStore) ListPlayerMatchesBetween(_ context.Context, userID uuid.UUID
 func (f *fakeStore) ListPlayerMatchRatingChangesBetween(_ context.Context, userID uuid.UUID, from, to time.Time) ([]MatchRatingDelta, error) {
 	result := make([]MatchRatingDelta, 0)
 	for _, change := range f.ratingChanges[userID] {
-		if !change.SubmittedAt.Before(from) && change.SubmittedAt.Before(to) {
+		if !change.ValidAt.Before(from) && change.ValidAt.Before(to) {
 			result = append(result, change)
 		}
 	}
@@ -383,7 +383,7 @@ func TestProcessMatchValidAndConfirmationAreIdempotent(t *testing.T) {
 	}
 	store.history[alice] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: true}}
 	store.history[bob] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: false, ConfirmedOpposing: true}}
-	store.now = validAt
+	store.now = validAt.Add(48 * time.Hour)
 	svc := NewService(store)
 	svc.now = func() time.Time { return store.now }
 	ctx := context.Background()
@@ -399,6 +399,9 @@ func TestProcessMatchValidAndConfirmationAreIdempotent(t *testing.T) {
 	}
 	if store.unlocked[alice]["first_match"].IsZero() || store.unlocked[alice]["first_win"].IsZero() || store.unlocked[bob]["first_match"].IsZero() {
 		t.Errorf("unlocks alice=%v bob=%v", store.unlocked[alice], store.unlocked[bob])
+	}
+	if !store.unlocked[alice]["first_match"].Equal(validAt) || !store.unlocked[bob]["first_match"].Equal(validAt) {
+		t.Errorf("unlock timestamps alice=%v bob=%v, want %v", store.unlocked[alice]["first_match"], store.unlocked[bob]["first_match"], validAt)
 	}
 	// Replay is idempotent: same XP totals and no duplicate notifications.
 	notificationsBefore := len(store.notifications[alice]) + len(store.notifications[bob])
@@ -602,15 +605,15 @@ func TestRecapIncludesWeekDetailsAndExcludesFriendliesFromRatings(t *testing.T) 
 	store := newFakeStore()
 	weekStart := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
 	store.playerMatches[userID] = []PlayerMatch{
-		{MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(24 * time.Hour), Friendly: true, Final: [2]int{10, 5}, Side: "A", OpponentNames: []string{"Bob"}},
-		{MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(48 * time.Hour), Final: [2]int{10, 7}, Side: "A", OpponentNames: []string{"Cara"}},
-		{MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(72 * time.Hour), Final: [2]int{5, 10}, Side: "A", OpponentNames: []string{"Dani"}},
+		{MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", ValidAt: weekStart.Add(24 * time.Hour), Friendly: true, Final: [2]int{10, 5}, Side: "A", OpponentNames: []string{"Bob"}},
+		{MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", ValidAt: weekStart.Add(48 * time.Hour), Final: [2]int{10, 7}, Side: "A", OpponentNames: []string{"Cara"}},
+		{MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", ValidAt: weekStart.Add(72 * time.Hour), Final: [2]int{5, 10}, Side: "A", OpponentNames: []string{"Dani"}},
 	}
 	winMatchID := store.playerMatches[userID][1].MatchID
 	lossMatchID := store.playerMatches[userID][2].MatchID
 	store.ratingChanges[userID] = []MatchRatingDelta{
-		{MatchID: winMatchID, GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(48 * time.Hour), Delta: 15},
-		{MatchID: lossMatchID, GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(72 * time.Hour), Delta: -10},
+		{MatchID: winMatchID, GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", ValidAt: weekStart.Add(48 * time.Hour), Delta: 15},
+		{MatchID: lossMatchID, GroupID: groupID, GroupName: "Demo", Sport: "foosball", Format: "singles", ValidAt: weekStart.Add(72 * time.Hour), Delta: -10},
 	}
 	store.gains[userID] = []Gain{{Amount: 27, SourceType: "valid_match", CreatedAt: weekStart.Add(50 * time.Hour)}}
 	store.catalog = sampleCatalog()
@@ -634,6 +637,9 @@ func TestRecapIncludesWeekDetailsAndExcludesFriendliesFromRatings(t *testing.T) 
 		{MatchID: uuid.New(), GroupID: groupID, Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(48 * time.Hour), OpponentID: nOpponent, OpponentName: "Bob", Won: false},
 		{MatchID: uuid.New(), GroupID: groupID, Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(72 * time.Hour), OpponentID: nOpponent, OpponentName: "Bob", Won: false},
 	}
+	for i := range store.meetings[userID] {
+		store.meetings[userID][i].ValidAt = store.meetings[userID][i].SubmittedAt
+	}
 	svc := NewService(store)
 	svc.now = func() time.Time { return weekStart.Add(96 * time.Hour) }
 
@@ -655,7 +661,8 @@ func TestRecapIncludesWeekDetailsAndExcludesFriendliesFromRatings(t *testing.T) 
 		t.Errorf("rating deltas = %+v, want delta 5 across 2 matches", recap.RatingDeltas)
 	}
 	if recap.BestWin == nil || recap.BestWin.MatchID != winMatchID || recap.BestWin.RatingDelta != 15 ||
-		recap.BestWin.Final[0] != 10 || len(recap.BestWin.Opponents) != 1 || recap.BestWin.Opponents[0] != "Cara" {
+		recap.BestWin.Final[0] != 10 || len(recap.BestWin.Opponents) != 1 || recap.BestWin.Opponents[0] != "Cara" ||
+		!recap.BestWin.ValidAt.Equal(weekStart.Add(48*time.Hour)) {
 		t.Errorf("best win = %+v", recap.BestWin)
 	}
 	if len(recap.NemesisChanges) != 1 {
@@ -676,6 +683,47 @@ func TestRecapIncludesWeekDetailsAndExcludesFriendliesFromRatings(t *testing.T) 
 	}
 	if _, err := svc.Recap(context.Background(), userID, "invalid"); !errors.Is(err, service.ErrValidation) {
 		t.Errorf("invalid week error = %v, want ErrValidation", err)
+	}
+}
+
+func TestRecapUsesAgreementWeekAndKeepsAwardsWithoutMatches(t *testing.T) {
+	userID, groupID := uuid.New(), uuid.New()
+	store := newFakeStore()
+	agreement := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	store.playerMatches[userID] = []PlayerMatch{{
+		MatchID: uuid.New(), GroupID: groupID, GroupName: "Demo",
+		Sport: "foosball", Format: "singles", ValidAt: agreement,
+		Final: [2]int{10, 5}, Side: "A", OpponentNames: []string{"Bob"},
+	}}
+	svc := NewService(store)
+	svc.now = func() time.Time { return agreement.Add(24 * time.Hour) }
+
+	submittedWeek, err := svc.Recap(context.Background(), userID, "2026-12-14")
+	if err != nil {
+		t.Fatalf("Recap(submitted week) error = %v", err)
+	}
+	if submittedWeek.HasMatches || submittedWeek.Matches != 0 {
+		t.Errorf("submitted week recap = %+v, want no matches", submittedWeek)
+	}
+	agreementWeek, err := svc.Recap(context.Background(), userID, "2026-12-21")
+	if err != nil {
+		t.Fatalf("Recap(agreement week) error = %v", err)
+	}
+	if !agreementWeek.HasMatches || agreementWeek.Matches != 1 || agreementWeek.Wins != 1 || agreementWeek.Losses != 0 {
+		t.Errorf("agreement week recap = %+v, want one win", agreementWeek)
+	}
+
+	// Backfilled awards in a week with no matches are still returned.
+	awardAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store.gains[userID] = []Gain{{Amount: XPAchievement, SourceType: "achievement_unlocked", SourceKey: "first_match", CreatedAt: awardAt}}
+	store.catalog = sampleCatalog()
+	store.unlocked[userID] = map[string]time.Time{"first_match": awardAt}
+	noMatchWeek, err := svc.Recap(context.Background(), userID, "2026-11-30")
+	if err != nil {
+		t.Fatalf("Recap(no matches) error = %v", err)
+	}
+	if noMatchWeek.HasMatches || noMatchWeek.XPEarned != XPAchievement || len(noMatchWeek.Achievements) != 1 || noMatchWeek.Achievements[0].Code != "first_match" {
+		t.Errorf("no-match recap = %+v, want achievement XP and unlock", noMatchWeek)
 	}
 }
 
@@ -731,7 +779,7 @@ func TestBackfillAwardsHistoricalProgress(t *testing.T) {
 	if store.unlocked[userID]["first_match"].IsZero() || store.unlocked[userID]["first_win"].IsZero() {
 		t.Errorf("unlocks = %v", store.unlocked[userID])
 	}
-	if at := store.unlocked[userID]["first_match"]; !at.Equal(now) {
-		t.Errorf("backfill unlock timestamp = %v, want run time %v", at, now)
+	if at := store.unlocked[userID]["first_match"]; !at.Equal(validAt) {
+		t.Errorf("backfill unlock timestamp = %v, want valid_at %v", at, validAt)
 	}
 }

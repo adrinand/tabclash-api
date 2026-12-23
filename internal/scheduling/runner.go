@@ -11,12 +11,16 @@ import (
 	"github.com/google/uuid"
 )
 
+// ErrJobLeaseLost is returned when a worker tries to finish a job it no longer
+// owns.
+var ErrJobLeaseLost = errors.New("job lease lost")
+
 // Store is the persistence surface for the job queue.
 type Store interface {
 	RequeueStale(ctx context.Context, now time.Time, lockTimeout time.Duration, maxAttempts int) error
 	ClaimJob(ctx context.Context, workerID string, now time.Time) (Job, bool, error)
-	CompleteJob(ctx context.Context, jobID uuid.UUID, now time.Time) error
-	FailJob(ctx context.Context, jobID uuid.UUID, now time.Time, retryAt *time.Time, message string) error
+	CompleteJob(ctx context.Context, jobID uuid.UUID, workerID string, now time.Time) error
+	FailJob(ctx context.Context, jobID uuid.UUID, workerID string, now time.Time, retryAt *time.Time, message string) error
 }
 
 // RatingApplier applies agreed match results to group rating snapshots.
@@ -127,9 +131,10 @@ func (r *Runner) ProcessNext(ctx context.Context) (bool, error) {
 		if attempts < 1 {
 			attempts = 1
 		}
-		if attempts >= job.MaxAttempts || job.MaxAttempts <= 0 {
-			if failErr := r.store.FailJob(ctx, job.ID, now, nil, err.Error()); failErr != nil {
-				return true, failErr
+		if attempts >= r.cfg.MaxAttempts {
+			failErr := r.store.FailJob(ctx, job.ID, r.cfg.WorkerID, now, nil, err.Error())
+			if failErr != nil {
+				return r.jobFailResult(ctx, job, failErr)
 			}
 			r.logger.ErrorContext(ctx, "job failed permanently",
 				"job_id", job.ID, "kind", job.Kind, "error", err)
@@ -137,17 +142,32 @@ func (r *Runner) ProcessNext(ctx context.Context) (bool, error) {
 		}
 		backoff := r.cfg.RetryBackoff * time.Duration(attempts)
 		retryAt := now.Add(backoff)
-		if failErr := r.store.FailJob(ctx, job.ID, now, &retryAt, err.Error()); failErr != nil {
-			return true, failErr
+		failErr := r.store.FailJob(ctx, job.ID, r.cfg.WorkerID, now, &retryAt, err.Error())
+		if failErr != nil {
+			return r.jobFailResult(ctx, job, failErr)
 		}
 		r.logger.WarnContext(ctx, "job failed, retry scheduled",
 			"job_id", job.ID, "kind", job.Kind, "attempt", attempts, "error", err)
 		return true, nil
 	}
-	if err := r.store.CompleteJob(ctx, job.ID, now); err != nil {
+	if err := r.store.CompleteJob(ctx, job.ID, r.cfg.WorkerID, now); err != nil {
+		if errors.Is(err, ErrJobLeaseLost) {
+			r.logger.WarnContext(ctx, "job lease lost while completing",
+				"job_id", job.ID, "kind", job.Kind)
+			return true, nil
+		}
 		return true, err
 	}
 	return true, nil
+}
+
+func (r *Runner) jobFailResult(ctx context.Context, job Job, err error) (bool, error) {
+	if errors.Is(err, ErrJobLeaseLost) {
+		r.logger.WarnContext(ctx, "job lease lost while failing",
+			"job_id", job.ID, "kind", job.Kind)
+		return true, nil
+	}
+	return true, err
 }
 
 type matchPayload struct {

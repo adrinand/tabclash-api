@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/adrinand/tabclash-api/internal/scheduling"
 	"github.com/adrinand/tabclash-api/internal/service"
 	engagementsvc "github.com/adrinand/tabclash-api/internal/service/engagement"
 	"github.com/adrinand/tabclash-api/internal/service/groups"
@@ -253,6 +254,23 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 		len(recap.RatingDeltas) != 1 || recap.RatingDeltas[0].Delta != 20 ||
 		recap.BestWin == nil || recap.BestWin.RatingDelta != 20 || recap.XPEarned != 65 {
 		t.Errorf("recap = %+v", recap)
+	}
+	// Recap membership and ratings follow valid_at, not submitted_at.
+	oldSubmission := time.Now().UTC().AddDate(0, 0, -8)
+	execOK(t, pool, `UPDATE matches SET submitted_at = $2 WHERE id = $1`, match.ID, oldSubmission)
+	recap, err = engagementService.Recap(ctx, ownerID, "")
+	if err != nil {
+		t.Fatalf("Recap(after old submitted_at) error = %v", err)
+	}
+	if !recap.HasMatches || recap.Matches != 1 || recap.Wins != 1 || len(recap.RatingDeltas) != 1 {
+		t.Errorf("recap by valid_at = %+v", recap)
+	}
+	oldWeekRecap, err := engagementService.Recap(ctx, ownerID, oldSubmission.Format("2006-01-02"))
+	if err != nil {
+		t.Fatalf("Recap(old submission week) error = %v", err)
+	}
+	if oldWeekRecap.HasMatches || oldWeekRecap.Matches != 0 {
+		t.Errorf("recap old submission week = %+v, want no matches", oldWeekRecap)
 	}
 	notifications, err := engagementService.ListNotifications(ctx, ownerID, 10)
 	if err != nil || len(notifications) != 2 {
@@ -590,6 +608,7 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 
 	matchesStore := store.NewMatchesStore(pool)
 	jobsStore := store.NewJobsStore(pool)
+	engagementStore := store.NewEngagementStore(pool)
 	execOK(t, pool, `DELETE FROM jobs`)
 	now := time.Now().UTC().Truncate(time.Second)
 
@@ -626,7 +645,7 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	if err != nil || !ok || reminderJob.Kind != "match_reminder" {
 		t.Fatalf("ClaimJob(reminder) = %+v, %v, %v", reminderJob, ok, err)
 	}
-	if err := jobsStore.CompleteJob(ctx, reminderJob.ID, now.Add(time.Hour)); err != nil {
+	if err := jobsStore.CompleteJob(ctx, reminderJob.ID, "worker", now.Add(time.Hour)); err != nil {
 		t.Fatalf("CompleteJob(reminder) error = %v", err)
 	}
 	if err := matchesStore.ExpireMatch(ctx, openID, now.Add(2*time.Hour)); err != nil {
@@ -645,7 +664,7 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	if err != nil || !ok || expiryJob.Kind != "match_expiry" {
 		t.Fatalf("ClaimJob(expiry) = %+v, %v, %v", expiryJob, ok, err)
 	}
-	if err := jobsStore.CompleteJob(ctx, expiryJob.ID, now.Add(2*time.Hour)); err != nil {
+	if err := jobsStore.CompleteJob(ctx, expiryJob.ID, "worker", now.Add(2*time.Hour)); err != nil {
 		t.Fatalf("CompleteJob(expiry) error = %v", err)
 	}
 
@@ -672,11 +691,14 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("MarkResultPending() error = %v", err)
 	}
+	if times, err := engagementStore.ListPlayerMatchTimes(ctx, ownerID); err != nil || len(times) != 1 || !times[0].Equal(submittedAt) {
+		t.Errorf("pending match streak times = %v, %v; want %v", times, err, submittedAt)
+	}
 	resultJob, ok, err := jobsStore.ClaimJob(ctx, "worker", now.Add(24*time.Hour))
 	if err != nil || !ok || resultJob.Kind != "result_auto_validate" {
 		t.Fatalf("ClaimJob(auto validate) = %+v, %v, %v", resultJob, ok, err)
 	}
-	if err := jobsStore.CompleteJob(ctx, resultJob.ID, now.Add(24*time.Hour)); err != nil {
+	if err := jobsStore.CompleteJob(ctx, resultJob.ID, "worker", now.Add(24*time.Hour)); err != nil {
 		t.Fatalf("CompleteJob(auto validate) error = %v", err)
 	}
 	autoAt := now.Add(24 * time.Hour)
@@ -718,7 +740,7 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	}
 	if err := matchesStore.MarkResultPending(ctx, matchessvc.ResultTransition{
 		MatchID: disputedID, UserID: ownerID, Score: matchessvc.Score{Final: []int{10, 7}},
-		SubmittedAt: submittedAt, EventID: uuid.New(), AutoValidateAt: now.Add(24 * time.Hour),
+		SubmittedAt: submittedAt.Add(time.Minute), EventID: uuid.New(), AutoValidateAt: now.Add(24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("MarkResultPending(disputed) error = %v", err)
 	}
@@ -733,6 +755,10 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	if loaded, err := matchesStore.GetMatch(ctx, disputedID); err != nil || loaded.State != matchessvc.StateDisputed {
 		t.Errorf("disputed auto-validate result = %+v, %v; want disputed", loaded, err)
 	}
+	if times, err := engagementStore.ListPlayerMatchTimes(ctx, ownerID); err != nil || len(times) != 2 ||
+		!times[0].Equal(submittedAt) || !times[1].Equal(submittedAt.Add(time.Minute)) {
+		t.Errorf("disputed match streak times = %v, %v; want %v and %v", times, err, submittedAt, submittedAt.Add(time.Minute))
+	}
 
 	// The auto-validation jobs are claimable and completable in due order.
 	claimedKinds := map[string]bool{}
@@ -745,7 +771,7 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 			break
 		}
 		claimedKinds[job.Kind] = true
-		if err := jobsStore.CompleteJob(ctx, job.ID, autoAt); err != nil {
+		if err := jobsStore.CompleteJob(ctx, job.ID, "worker", autoAt); err != nil {
 			t.Fatalf("CompleteJob(auto) error = %v", err)
 		}
 	}
@@ -760,8 +786,14 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 		VALUES ($1, 'match_expiry', '{"match_id":"lifecycle-stale"}'::jsonb, 'lifecycle-stale', $2)
 	`, staleID, autoAt.Add(-time.Minute))
 	staleJob, ok, err := jobsStore.ClaimJob(ctx, "worker", autoAt)
-	if err != nil || !ok || staleJob.ID != staleID {
+	if err != nil || !ok || staleJob.ID != staleID || staleJob.Attempts != 1 {
 		t.Fatalf("ClaimJob(stale) = %+v, %v, %v", staleJob, ok, err)
+	}
+	if err := jobsStore.CompleteJob(ctx, staleJob.ID, "worker2", autoAt); !errors.Is(err, scheduling.ErrJobLeaseLost) {
+		t.Errorf("CompleteJob(wrong worker) error = %v, want ErrJobLeaseLost", err)
+	}
+	if err := jobsStore.FailJob(ctx, staleJob.ID, "worker2", autoAt, nil, "wrong worker"); !errors.Is(err, scheduling.ErrJobLeaseLost) {
+		t.Errorf("FailJob(wrong worker) error = %v, want ErrJobLeaseLost", err)
 	}
 	if err := jobsStore.RequeueStale(ctx, autoAt.Add(10*time.Minute), 5*time.Minute, 10); err != nil {
 		t.Fatalf("RequeueStale() error = %v", err)
@@ -769,6 +801,32 @@ func TestMatchLifecycleAndJobsStore(t *testing.T) {
 	reclaimed, ok, err := jobsStore.ClaimJob(ctx, "worker2", autoAt.Add(10*time.Minute))
 	if err != nil || !ok || reclaimed.ID != staleJob.ID || reclaimed.Attempts != staleJob.Attempts+1 {
 		t.Errorf("reclaimed job = %+v, %v, %v; want id %v attempts %d", reclaimed, ok, err, staleJob.ID, staleJob.Attempts+1)
+	}
+	if err := jobsStore.CompleteJob(ctx, reclaimed.ID, "worker", autoAt.Add(10*time.Minute)); !errors.Is(err, scheduling.ErrJobLeaseLost) {
+		t.Errorf("CompleteJob(previous owner) error = %v, want ErrJobLeaseLost", err)
+	}
+	if err := jobsStore.CompleteJob(ctx, reclaimed.ID, "worker2", autoAt.Add(10*time.Minute)); err != nil {
+		t.Fatalf("CompleteJob(new owner) error = %v", err)
+	}
+
+	// Exhausted stale jobs fail permanently using the configured attempt limit.
+	exhaustedID := uuid.New()
+	execOK(t, pool, `
+		INSERT INTO jobs (id, kind, payload, dedupe_key, run_at)
+		VALUES ($1, 'match_expiry', '{"match_id":"lifecycle-exhausted"}'::jsonb, 'lifecycle-exhausted', $2)
+	`, exhaustedID, autoAt.Add(-2*time.Minute))
+	if _, ok, err := jobsStore.ClaimJob(ctx, "worker-exhausted", autoAt.Add(-time.Minute)); err != nil || !ok {
+		t.Fatalf("ClaimJob(exhausted) = %v, %v", ok, err)
+	}
+	if err := jobsStore.RequeueStale(ctx, autoAt.Add(10*time.Minute), 5*time.Minute, 1); err != nil {
+		t.Fatalf("RequeueStale(exhausted) error = %v", err)
+	}
+	var exhaustedStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM jobs WHERE id = $1`, exhaustedID).Scan(&exhaustedStatus); err != nil || exhaustedStatus != "failed" {
+		t.Errorf("exhausted job status = %q, %v; want failed", exhaustedStatus, err)
+	}
+	if err := jobsStore.FailJob(ctx, exhaustedID, "worker-exhausted", autoAt.Add(10*time.Minute), nil, "late"); !errors.Is(err, scheduling.ErrJobLeaseLost) {
+		t.Errorf("FailJob(exhausted) error = %v, want ErrJobLeaseLost", err)
 	}
 }
 

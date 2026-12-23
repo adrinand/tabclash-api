@@ -11,12 +11,11 @@ import (
 
 // Job is a claimed persisted background job.
 type Job struct {
-	ID          uuid.UUID
-	Kind        string
-	Payload     json.RawMessage
-	Attempts    int
-	MaxAttempts int
-	RunAt       time.Time
+	ID       uuid.UUID
+	Kind     string
+	Payload  json.RawMessage
+	Attempts int
+	RunAt    time.Time
 }
 
 // Config controls the poller loop and retry behavior.

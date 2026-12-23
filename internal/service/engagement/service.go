@@ -34,7 +34,7 @@ type Store interface {
 	SumXPEarnedBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) (int, error)
 	ListXPGains(ctx context.Context, userID uuid.UUID, limit int) ([]Gain, error)
 	ListOpponentMeetings(ctx context.Context, userID uuid.UUID, groupID *uuid.UUID, sport, format string) ([]OpponentMeeting, error)
-	ListPlayerValidMatchTimes(ctx context.Context, userID uuid.UUID) ([]time.Time, error)
+	ListPlayerMatchTimes(ctx context.Context, userID uuid.UUID) ([]time.Time, error)
 	ListPlayerMatchesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]PlayerMatch, error)
 	ListPlayerMatchRatingChangesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]MatchRatingDelta, error)
 	ListNotifications(ctx context.Context, userID uuid.UUID, limit int) ([]Notification, error)
@@ -381,7 +381,7 @@ func (s *Service) Streak(ctx context.Context, userID uuid.UUID) (Streak, error) 
 	if err != nil {
 		return Streak{}, err
 	}
-	times, err := s.store.ListPlayerValidMatchTimes(ctx, userID)
+	times, err := s.store.ListPlayerMatchTimes(ctx, userID)
 	if err != nil {
 		return Streak{}, err
 	}
@@ -478,10 +478,7 @@ func (s *Service) Recap(ctx context.Context, userID uuid.UUID, weekOf string) (R
 	if err != nil {
 		return Recap{}, err
 	}
-	if len(playerMatches) == 0 {
-		return recap, nil
-	}
-	recap.HasMatches = true
+	recap.HasMatches = len(playerMatches) > 0
 	recap.Matches = len(playerMatches)
 	for _, match := range playerMatches {
 		if sideWon(match.Side, match.Final) {
@@ -583,7 +580,7 @@ func (s *Service) Recap(ctx context.Context, userID uuid.UUID, weekOf string) (R
 			RatingDelta: delta,
 			Final:       match.Final,
 			Opponents:   opponents,
-			SubmittedAt: match.SubmittedAt,
+			ValidAt:     match.ValidAt,
 		}
 	}
 	recap.BestWin = bestWin
@@ -646,7 +643,7 @@ func filterMeetings(meetings []OpponentMeeting, groupID uuid.UUID, sport, format
 		if meeting.GroupID != groupID || meeting.Sport != sport || meeting.Format != format {
 			continue
 		}
-		if !meeting.SubmittedAt.Before(before) {
+		if !meeting.ValidAt.Before(before) {
 			continue
 		}
 		filtered = append(filtered, meeting)
@@ -713,7 +710,6 @@ func (s *Service) ProcessMatchValid(ctx context.Context, matchID uuid.UUID) erro
 	if match.ValidAt != nil {
 		at = match.ValidAt.UTC()
 	}
-	evalAt := s.now().UTC()
 	winnerSide := ""
 	if match.Final[0] > match.Final[1] {
 		winnerSide = "A"
@@ -730,7 +726,7 @@ func (s *Service) ProcessMatchValid(ctx context.Context, matchID uuid.UUID) erro
 				return err
 			}
 		}
-		if err := s.evaluateAchievements(ctx, participant.UserID, evalAt); err != nil {
+		if err := s.evaluateAchievements(ctx, participant.UserID, at); err != nil {
 			return err
 		}
 	}
@@ -768,7 +764,7 @@ func (s *Service) ProcessConfirmation(ctx context.Context, matchID, userID uuid.
 		match.MatchID.String(), at); err != nil {
 		return err
 	}
-	return s.evaluateAchievements(ctx, userID, s.now().UTC())
+	return s.evaluateAchievements(ctx, userID, at)
 }
 
 // Backfill awards missing historical XP and retroactively unlocks eligible

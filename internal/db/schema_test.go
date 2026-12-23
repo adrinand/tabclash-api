@@ -357,7 +357,6 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "jobs", column: "payload", dataType: "jsonb", nullable: "NO", defaultPart: "'{}'"},
 		{table: "jobs", column: "status", dataType: "text", nullable: "NO", defaultPart: "'queued'"},
 		{table: "jobs", column: "attempts", dataType: "integer", nullable: "NO", defaultPart: "0"},
-		{table: "jobs", column: "max_attempts", dataType: "integer", nullable: "NO", defaultPart: "10"},
 		{table: "jobs", column: "run_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 		{table: "jobs", column: "dedupe_key", dataType: "text", nullable: "YES"},
 		{table: "achievements", column: "code", dataType: "text", nullable: "NO"},

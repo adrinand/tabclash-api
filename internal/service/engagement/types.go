@@ -132,7 +132,7 @@ type BestWin struct {
 	RatingDelta int       `json:"rating_delta"`
 	Final       [2]int    `json:"final"`
 	Opponents   []string  `json:"opponents"`
-	SubmittedAt time.Time `json:"submitted_at"`
+	ValidAt     time.Time `json:"valid_at"`
 }
 
 // NemesisChange describes a nemesis change within a week for one context.
@@ -238,6 +238,7 @@ type OpponentMeeting struct {
 	Sport        string
 	Format       string
 	SubmittedAt  time.Time
+	ValidAt      time.Time
 	OpponentID   uuid.UUID
 	OpponentName string
 	Won          bool
@@ -250,7 +251,7 @@ type PlayerMatch struct {
 	GroupName     string
 	Sport         string
 	Format        string
-	SubmittedAt   time.Time
+	ValidAt       time.Time
 	Friendly      bool
 	Final         [2]int
 	Side          string
@@ -259,13 +260,13 @@ type PlayerMatch struct {
 
 // MatchRatingDelta is one player's rating change for a rated match.
 type MatchRatingDelta struct {
-	MatchID     uuid.UUID
-	GroupID     uuid.UUID
-	GroupName   string
-	Sport       string
-	Format      string
-	SubmittedAt time.Time
-	Delta       int
+	MatchID   uuid.UUID
+	GroupID   uuid.UUID
+	GroupName string
+	Sport     string
+	Format    string
+	ValidAt   time.Time
+	Delta     int
 }
 
 // MatchParticipant is one participant of a match for engagement processing.

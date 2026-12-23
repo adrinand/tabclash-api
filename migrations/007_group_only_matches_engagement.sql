@@ -113,8 +113,6 @@ CREATE TABLE jobs (
         CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
     attempts integer NOT NULL DEFAULT 0
         CONSTRAINT jobs_attempts_check CHECK (attempts >= 0),
-    max_attempts integer NOT NULL DEFAULT 10
-        CONSTRAINT jobs_max_attempts_check CHECK (max_attempts > 0),
     run_at timestamptz NOT NULL DEFAULT now(),
     locked_at timestamptz,
     locked_by text,

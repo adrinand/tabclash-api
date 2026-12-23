@@ -66,7 +66,7 @@ func (s *JobsStore) RequeueStale(ctx context.Context, now time.Time, lockTimeout
 			locked_at = NULL, locked_by = NULL,
 			last_error = COALESCE(last_error, 'worker lock timed out after max attempts')
 		WHERE status = 'running' AND locked_at < $1
-			AND attempts >= LEAST(max_attempts, $3)
+			AND attempts >= $3
 	`, cutoff, now.UTC(), maxAttempts); err != nil {
 		return err
 	}
@@ -88,13 +88,13 @@ func (s *JobsStore) ClaimJob(ctx context.Context, workerID string, now time.Time
 		var payload string
 		var runAt time.Time
 		err := db.QueryRow(ctx, `
-			SELECT id, kind, payload::text, attempts, max_attempts, run_at
+			SELECT id, kind, payload::text, attempts, run_at
 			FROM jobs
 			WHERE status = 'queued' AND run_at <= $1
 			ORDER BY run_at, id
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
-		`, now.UTC()).Scan(&job.ID, &job.Kind, &payload, &job.Attempts, &job.MaxAttempts, &runAt)
+		`, now.UTC()).Scan(&job.ID, &job.Kind, &payload, &job.Attempts, &runAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
@@ -128,39 +128,57 @@ func (s *JobsStore) ClaimJob(ctx context.Context, workerID string, now time.Time
 	return job, claimed, nil
 }
 
-// CompleteJob marks a claimed job succeeded.
-func (s *JobsStore) CompleteJob(ctx context.Context, jobID uuid.UUID, now time.Time) error {
-	_, err := s.db.Exec(ctx, `
+// CompleteJob marks a claimed job succeeded only while its worker still owns it.
+func (s *JobsStore) CompleteJob(ctx context.Context, jobID uuid.UUID, workerID string, now time.Time) error {
+	tag, err := s.db.Exec(ctx, `
 		UPDATE jobs
 		SET status = 'succeeded', completed_at = $2, updated_at = $2,
 			locked_at = NULL, locked_by = NULL, last_error = NULL
-		WHERE id = $1
-	`, jobID, now.UTC())
-	return err
+		WHERE id = $1 AND status = 'running' AND locked_by = $3
+	`, jobID, now.UTC(), workerID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return scheduling.ErrJobLeaseLost
+	}
+	return nil
 }
 
 // FailJob either requeues a failed job at retryAt or marks it permanently
-// failed when retryAt is nil.
-func (s *JobsStore) FailJob(ctx context.Context, jobID uuid.UUID, now time.Time, retryAt *time.Time, message string) error {
+// failed when retryAt is nil, only while its worker still owns it.
+func (s *JobsStore) FailJob(ctx context.Context, jobID uuid.UUID, workerID string, now time.Time, retryAt *time.Time, message string) error {
 	if len(message) > 2000 {
 		message = message[:2000]
 	}
 	if retryAt == nil {
-		_, err := s.db.Exec(ctx, `
+		tag, err := s.db.Exec(ctx, `
 			UPDATE jobs
 			SET status = 'failed', completed_at = $2, updated_at = $2,
 				locked_at = NULL, locked_by = NULL, last_error = $3
-			WHERE id = $1
-		`, jobID, now.UTC(), message)
-		return err
+			WHERE id = $1 AND status = 'running' AND locked_by = $4
+		`, jobID, now.UTC(), message, workerID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return scheduling.ErrJobLeaseLost
+		}
+		return nil
 	}
-	_, err := s.db.Exec(ctx, `
+	tag, err := s.db.Exec(ctx, `
 		UPDATE jobs
 		SET status = 'queued', run_at = $2, updated_at = $3,
 			locked_at = NULL, locked_by = NULL, last_error = $4
-		WHERE id = $1
-	`, jobID, retryAt.UTC(), now.UTC(), message)
-	return err
+		WHERE id = $1 AND status = 'running' AND locked_by = $5
+	`, jobID, retryAt.UTC(), now.UTC(), message, workerID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return scheduling.ErrJobLeaseLost
+	}
+	return nil
 }
 
 // nullableUUID converts a nullable UUID field into an any suitable for SQL.

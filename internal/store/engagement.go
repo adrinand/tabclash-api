@@ -356,13 +356,13 @@ func (s *EngagementStore) ListXPGains(ctx context.Context, userID uuid.UUID, lim
 // rivalries and head-to-head snippets.
 func (s *EngagementStore) ListOpponentMeetings(ctx context.Context, userID uuid.UUID, groupID *uuid.UUID, sport, format string) ([]engagement.OpponentMeeting, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT m.id, m.group_id, m.sport, m.format, m.submitted_at,
+		SELECT m.id, m.group_id, m.sport, m.format, m.submitted_at, m.valid_at,
 			opp.user_id, opp_user.name, me.side, COALESCE(m.score::text, '{}')
 		FROM matches m
 		JOIN match_participants me ON me.match_id = m.id AND me.user_id = $1
 		JOIN match_participants opp ON opp.match_id = m.id AND opp.side <> me.side
 		JOIN users opp_user ON opp_user.id = opp.user_id
-		WHERE m.state = 'valid' AND m.submitted_at IS NOT NULL
+		WHERE m.state = 'valid' AND m.submitted_at IS NOT NULL AND m.valid_at IS NOT NULL
 			AND NOT EXISTS (
 				SELECT 1 FROM match_disputes d
 				WHERE d.match_id = m.id AND d.status = 'open'
@@ -370,7 +370,7 @@ func (s *EngagementStore) ListOpponentMeetings(ctx context.Context, userID uuid.
 			AND ($2::uuid IS NULL OR m.group_id = $2)
 			AND ($3::text = '' OR m.sport = $3)
 			AND ($4::text = '' OR m.format = $4)
-		ORDER BY m.submitted_at, m.id, opp.user_id
+		ORDER BY m.valid_at, m.id, opp.user_id
 	`, userID, nullableUUID(groupID), sport, format)
 	if err != nil {
 		return nil, err
@@ -381,14 +381,16 @@ func (s *EngagementStore) ListOpponentMeetings(ctx context.Context, userID uuid.
 		var (
 			meeting     engagement.OpponentMeeting
 			submittedAt time.Time
+			validAt     time.Time
 			side        string
 			scoreText   string
 		)
 		if err := rows.Scan(&meeting.MatchID, &meeting.GroupID, &meeting.Sport, &meeting.Format,
-			&submittedAt, &meeting.OpponentID, &meeting.OpponentName, &side, &scoreText); err != nil {
+			&submittedAt, &validAt, &meeting.OpponentID, &meeting.OpponentName, &side, &scoreText); err != nil {
 			return nil, err
 		}
 		meeting.SubmittedAt = submittedAt.UTC()
+		meeting.ValidAt = validAt.UTC()
 		meeting.Won = sideWon(side, parseFinalScore(scoreText))
 		meetings = append(meetings, meeting)
 	}
@@ -398,18 +400,15 @@ func (s *EngagementStore) ListOpponentMeetings(ctx context.Context, userID uuid.
 	return meetings, nil
 }
 
-// ListPlayerValidMatchTimes returns submitted_at of valid non-disputed matches
-// for weekly streak calculations.
-func (s *EngagementStore) ListPlayerValidMatchTimes(ctx context.Context, userID uuid.UUID) ([]time.Time, error) {
+// ListPlayerMatchTimes returns submitted_at of every non-voided match for
+// weekly streak calculations.
+func (s *EngagementStore) ListPlayerMatchTimes(ctx context.Context, userID uuid.UUID) ([]time.Time, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT DISTINCT m.submitted_at
 		FROM matches m
 		JOIN match_participants me ON me.match_id = m.id AND me.user_id = $1
-		WHERE m.state = 'valid' AND m.submitted_at IS NOT NULL
-			AND NOT EXISTS (
-				SELECT 1 FROM match_disputes d
-				WHERE d.match_id = m.id AND d.status = 'open'
-			)
+		WHERE m.submitted_at IS NOT NULL
+			AND m.state IN ('pending', 'disputed', 'valid')
 		ORDER BY m.submitted_at
 	`, userID)
 	if err != nil {
@@ -430,10 +429,10 @@ func (s *EngagementStore) ListPlayerValidMatchTimes(ctx context.Context, userID 
 	return times, nil
 }
 
-// ListPlayerMatchesBetween returns player match details in a time window.
+// ListPlayerMatchesBetween returns player match details in a valid_at window.
 func (s *EngagementStore) ListPlayerMatchesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]engagement.PlayerMatch, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT m.id, m.group_id, g.name, m.sport, m.format, m.submitted_at,
+		SELECT m.id, m.group_id, g.name, m.sport, m.format, m.valid_at,
 			m.friendly, COALESCE(m.score::text, '{}'), me.side,
 			COALESCE(array_agg(pu.name ORDER BY pu.name) FILTER (WHERE p.user_id <> $1), '{}'::text[])
 		FROM matches m
@@ -441,13 +440,13 @@ func (s *EngagementStore) ListPlayerMatchesBetween(ctx context.Context, userID u
 		JOIN match_participants me ON me.match_id = m.id AND me.user_id = $1
 		JOIN match_participants p ON p.match_id = m.id
 		JOIN users pu ON pu.id = p.user_id
-		WHERE m.state = 'valid' AND m.submitted_at >= $2 AND m.submitted_at < $3
+		WHERE m.state = 'valid' AND m.valid_at >= $2 AND m.valid_at < $3
 			AND NOT EXISTS (
 				SELECT 1 FROM match_disputes d
 				WHERE d.match_id = m.id AND d.status = 'open'
 			)
 		GROUP BY m.id, g.name, me.side
-		ORDER BY m.submitted_at, m.id
+		ORDER BY m.valid_at, m.id
 	`, userID, from.UTC(), to.UTC())
 	if err != nil {
 		return nil, err
@@ -456,16 +455,16 @@ func (s *EngagementStore) ListPlayerMatchesBetween(ctx context.Context, userID u
 	result := make([]engagement.PlayerMatch, 0)
 	for rows.Next() {
 		var (
-			match       engagement.PlayerMatch
-			submittedAt time.Time
-			scoreText   string
+			match     engagement.PlayerMatch
+			validAt   time.Time
+			scoreText string
 		)
 		if err := rows.Scan(&match.MatchID, &match.GroupID, &match.GroupName,
-			&match.Sport, &match.Format, &submittedAt, &match.Friendly,
+			&match.Sport, &match.Format, &validAt, &match.Friendly,
 			&scoreText, &match.Side, &match.OpponentNames); err != nil {
 			return nil, err
 		}
-		match.SubmittedAt = submittedAt.UTC()
+		match.ValidAt = validAt.UTC()
 		match.Final = parseFinalScore(scoreText)
 		result = append(result, match)
 	}
@@ -476,21 +475,21 @@ func (s *EngagementStore) ListPlayerMatchesBetween(ctx context.Context, userID u
 }
 
 // ListPlayerMatchRatingChangesBetween returns per-match rating deltas for a
-// player within a time window.
+// player within a valid_at window.
 func (s *EngagementStore) ListPlayerMatchRatingChangesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]engagement.MatchRatingDelta, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT m.id, m.group_id, g.name, m.sport, m.format, m.submitted_at,
+		SELECT m.id, m.group_id, g.name, m.sport, m.format, m.valid_at,
 			(rc.after - rc.before)::int
 		FROM rating_changes rc
 		JOIN matches m ON m.id = rc.match_id
 		JOIN groups g ON g.id = m.group_id
 		WHERE rc.user_id = $1 AND m.state = 'valid' AND NOT m.friendly
-			AND m.submitted_at >= $2 AND m.submitted_at < $3
+			AND m.valid_at >= $2 AND m.valid_at < $3
 			AND NOT EXISTS (
 				SELECT 1 FROM match_disputes d
 				WHERE d.match_id = m.id AND d.status = 'open'
 			)
-		ORDER BY m.submitted_at, m.id
+		ORDER BY m.valid_at, m.id
 	`, userID, from.UTC(), to.UTC())
 	if err != nil {
 		return nil, err
@@ -499,14 +498,14 @@ func (s *EngagementStore) ListPlayerMatchRatingChangesBetween(ctx context.Contex
 	result := make([]engagement.MatchRatingDelta, 0)
 	for rows.Next() {
 		var (
-			row         engagement.MatchRatingDelta
-			submittedAt time.Time
+			row     engagement.MatchRatingDelta
+			validAt time.Time
 		)
 		if err := rows.Scan(&row.MatchID, &row.GroupID, &row.GroupName, &row.Sport,
-			&row.Format, &submittedAt, &row.Delta); err != nil {
+			&row.Format, &validAt, &row.Delta); err != nil {
 			return nil, err
 		}
-		row.SubmittedAt = submittedAt.UTC()
+		row.ValidAt = validAt.UTC()
 		result = append(result, row)
 	}
 	if err := rows.Err(); err != nil {
