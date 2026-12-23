@@ -8,7 +8,16 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
+
+// Store is the persistence surface needed by the rating service.
+type Store interface {
+	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
+	GetRatingApplyBatch(ctx context.Context, matchID uuid.UUID) (RatingBatch, error)
+	CommitRatingBatch(ctx context.Context, batch RatingBatch, snapshots []Snapshot, changes []Change) (bool, error)
+	ListLeaderboardSnapshots(ctx context.Context, groupID uuid.UUID, sport, format string) ([]SnapshotRow, error)
+}
 
 // Service applies agreed match results to group rating snapshots and serves
 // group leaderboards.
