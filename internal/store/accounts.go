@@ -257,11 +257,8 @@ func (s *AccountsStore) CreateMergeToken(ctx context.Context, id uuid.UUID, toke
 	return err
 }
 
-// ConfirmMerge atomically validates and consumes a pending merge token,
-// attaches the bound identity to the target account exactly once, and creates
-// the session. Used tokens, expired tokens, deleted targets, and identities
-// already attached to another account are rejected; any session insert
-// failure rolls back the identity and token changes.
+// ConfirmMerge atomically consumes a pending merge token, attaches the bound
+// identity once, and creates the session; failures roll back all changes.
 func (s *AccountsStore) ConfirmMerge(ctx context.Context, tokenHash []byte, identityID uuid.UUID, now time.Time, sessionID []byte, sessionExpiresAt time.Time) (uuid.UUID, error) {
 	var targetUserID uuid.UUID
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
@@ -363,16 +360,12 @@ func (s *AccountsStore) DeclineMerge(ctx context.Context, tokenHash []byte, now 
 	return nil
 }
 
-// DeleteAccount anonymizes a user, purges identities, sessions and pending
-// merge tokens, and records an audit event atomically. Matches, participants,
-// rating data, and group history are left untouched.
+// DeleteAccount anonymizes a user, purges credentials and sessions, and records
+// an audit event atomically without touching match history.
 func (s *AccountsStore) DeleteAccount(ctx context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
-		// Purge merge tokens before locking the user row. Merge confirmation
-		// locks the token before the user; matching that order avoids a
-		// deadlock when deletion and confirmation race. Missing or already
-		// deleted users still return ErrUnauthenticated and roll back this
-		// delete.
+		// Lock merge tokens before the user row to match confirmation's lock order
+		// and avoid a race deadlock.
 		if _, err := db.Exec(ctx, `DELETE FROM merge_tokens WHERE target_user_id = $1`, userID); err != nil {
 			return err
 		}

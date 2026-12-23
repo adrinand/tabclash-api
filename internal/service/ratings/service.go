@@ -21,9 +21,8 @@ func NewService(store Store) *Service {
 	return &Service{store: store}
 }
 
-// Apply applies the match and any other unapplied agreed matches in its group
-// chain to the persisted snapshots. Application is idempotent through the
-// store's match applied marker.
+// Apply applies agreed matches in the match's group chain to persisted
+// snapshots idempotently through the store's applied marker.
 func (s *Service) Apply(ctx context.Context, matchID uuid.UUID) error {
 	if matchID == uuid.Nil {
 		return fmt.Errorf("%w: match id is required", service.ErrValidation)

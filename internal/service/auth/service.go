@@ -80,9 +80,8 @@ func (s *Service) CreateSession(ctx context.Context, userID uuid.UUID) (string, 
 	return rawToken, expiresAt, nil
 }
 
-// PrepareSession generates a raw session token, its stored hash, and expiry
-// without persisting the session. OIDC merge confirmation uses it to create the
-// session row in the same store transaction as the merge.
+// PrepareSession generates a raw session token, its hash, and expiry without
+// persisting the session.
 func (s *Service) PrepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error) {
 	rawToken, err = generateRawToken(s.random)
 	if err != nil {
@@ -167,10 +166,8 @@ func (s *Service) UpdateTimezone(ctx context.Context, userID uuid.UUID, timezone
 	return s.Me(ctx, userID)
 }
 
-// DeleteAccount anonymizes the user's own account after a fresh
-// re-authentication check. The explicit confirmation step lives in the client
-// UI, matching the no-body DELETE contract. The session must have been created
-// by a recent sign-in.
+// DeleteAccount anonymizes the account after a fresh re-authentication check;
+// the session must have been created by a recent sign-in.
 func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error {
 	if err := service.PolicyError(s.policy.CanDeleteOwnAccount(userID, userID)); err != nil {
 		return err

@@ -1,14 +1,6 @@
 -- Group-only matches and ratings, friendly matches, dispute resolution,
 -- immutable agreed results, and persisted engagement/XP/achievement jobs.
 
--- General matches and general ratings are removed. Any legacy disputed row is
--- normalized to valid before the new terminal lifecycle constraints apply.
-DELETE FROM matches WHERE group_id IS NULL;
-UPDATE matches
-SET state = 'valid', valid_at = COALESCE(valid_at, now())
-WHERE state = 'disputed';
-DELETE FROM match_events WHERE type IN ('general_excluded', 'general_reinstated');
-
 -- Users: remove general-board/platform fields and add local timezone.
 ALTER TABLE users
     DROP COLUMN leaderboard_opt_in,
@@ -17,8 +9,7 @@ ALTER TABLE users
     ADD COLUMN timezone text NOT NULL DEFAULT 'UTC'
         CONSTRAINT users_timezone_nonempty_check CHECK (char_length(timezone) > 0);
 
--- Matches: required group, friendly flag, explicit confirmation fields, group-only
--- state machine.
+-- Matches: required group, friendly flag, confirmation fields, final lifecycle.
 ALTER TABLE matches
     ALTER COLUMN group_id SET NOT NULL,
     DROP COLUMN general_excluded,
@@ -40,12 +31,9 @@ CREATE INDEX matches_rating_unapplied_idx
     ON matches (group_id, sport, format, valid_at, id)
     WHERE state = 'valid' AND NOT friendly AND rating_applied_at IS NULL;
 
--- General-match fraud flags are removed.
 DROP TABLE fraud_flags;
 
 -- Group-only rating tables.
-DELETE FROM rating_snapshots WHERE scope_type = 'general';
-DELETE FROM rating_changes WHERE scope_type = 'general';
 DROP INDEX rating_snapshots_general_unique;
 DROP INDEX rating_snapshots_general_leaderboard_idx;
 DROP INDEX rating_snapshots_group_unique;
@@ -77,8 +65,7 @@ ALTER TABLE rating_changes ALTER COLUMN group_id SET NOT NULL;
 CREATE INDEX rating_changes_user_scope_idx
     ON rating_changes (user_id, group_id, sport, format, created_at);
 
--- Disputes move a pending match into the unsettled disputed state until an
--- owner/admin agrees the score (valid) or voids it.
+-- Disputed results wait for owner/admin agreement or void resolution.
 CREATE TABLE match_disputes (
     id uuid PRIMARY KEY,
     match_id uuid NOT NULL REFERENCES matches (id) ON DELETE CASCADE,
@@ -107,7 +94,7 @@ CREATE INDEX match_disputes_match_id_created_at_idx
 CREATE INDEX match_disputes_status_created_at_idx
     ON match_disputes (status, created_at);
 
--- Persisted Postgres job queue (ADRs 0033/0034).
+-- Persisted Postgres job queue.
 CREATE TABLE jobs (
     id uuid PRIMARY KEY,
     kind text NOT NULL
@@ -196,19 +183,18 @@ CREATE TABLE xp_ledger (
 );
 CREATE INDEX xp_ledger_user_id_created_at_idx ON xp_ledger (user_id, created_at DESC);
 
--- In-app notifications carry structured payloads (for example the achievement
--- code unlocked by an engagement job).
+-- Structured in-app notification payloads.
 ALTER TABLE notifications
     ADD COLUMN data jsonb NOT NULL DEFAULT '{}'::jsonb
         CONSTRAINT notifications_data_object_check
         CHECK (jsonb_typeof(data) = 'object');
 
--- Admin match resolutions/edits are audited alongside account deletion.
+-- Account and unsettled-result admin actions are audited.
 ALTER TABLE audit_events DROP CONSTRAINT audit_events_type_check;
 ALTER TABLE audit_events ADD CONSTRAINT audit_events_type_check
     CHECK (type IN ('account_deleted', 'match_voided', 'match_resolved', 'match_edited'));
 
--- Evaluate existing history for the initial catalog once after deployment.
+-- Initial achievement backfill job.
 INSERT INTO jobs (id, kind, payload, dedupe_key, run_at)
 VALUES ('01900000-0000-7000-8000-000000000777', 'achievement_backfill', '{}'::jsonb, 'achievement_backfill:initial', now())
 ON CONFLICT DO NOTHING;

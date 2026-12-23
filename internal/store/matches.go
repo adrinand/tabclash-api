@@ -69,9 +69,8 @@ func (s *MatchesStore) GetMembership(ctx context.Context, groupID, userID uuid.U
 	return queryMembership(ctx, s.db, groupID, userID)
 }
 
-// CreateMatch inserts the match, its creator on Team A, and the created event
-// atomically, captures the creator's immutable rating seed for rated matches,
-// and schedules open-match reminder/expiry jobs.
+// CreateMatch inserts the match, creator, event, seed, and reminder/expiry jobs
+// atomically.
 func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, creator matches.Participant, event matches.Event) error {
 	data := string(event.Data)
 	if data == "" {
@@ -376,10 +375,8 @@ func (s *MatchesStore) RotateShareToken(ctx context.Context, matchID uuid.UUID, 
 	return oldToken, nil
 }
 
-// JoinMatch claims an open slot atomically. An existing participant is a no-op;
-// a full side or non-open match is a conflict. Current live membership is
-// rechecked inside the transaction and the rating seed is captured for a rated
-// match.
+// JoinMatch atomically claims an open slot, rechecking membership and capturing
+// the rating seed for a rated match.
 func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var state, format, sport string
@@ -490,9 +487,8 @@ func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.Resu
 	})
 }
 
-// ConfirmResult moves a pending match to valid, records explicit confirmer
-// metadata, and enqueues incremental rating application plus engagement jobs in
-// the same transaction.
+// ConfirmResult moves a pending match to valid and enqueues rating-apply and
+// engagement jobs atomically.
 func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmTransition) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var state string
@@ -613,9 +609,8 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 	return result, nil
 }
 
-// ResolveMatch agrees or voids a disputed match, closes its open dispute,
-// records a match event and audit event, and enqueues rating application plus
-// engagement when the agreed result is valid. Agreed matches are terminal.
+// ResolveMatch agrees or voids a disputed match, closes its dispute, audits it,
+// and enqueues jobs when the result becomes valid.
 func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTransition) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var state string
@@ -699,9 +694,8 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 	})
 }
 
-// EditMatch lets a group owner/admin correct or finalize a pending/disputed
-// match and score. It never modifies an agreed match. Finalizing as valid or
-// voided closes any open dispute and triggers the same jobs as resolution.
+// EditMatch edits or finalizes a pending/disputed match; agreed matches are
+// immutable and finalizing triggers resolution jobs.
 func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransition) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var (

@@ -29,9 +29,8 @@ func NewRatingsStore(pool *pgxpool.Pool) *RatingsStore {
 	return &RatingsStore{db: pool, tx: NewTxRunner(pool)}
 }
 
-// captureRatingSeed captures the immutable group rating seed for a player's
-// first rated participation in a group, sport and format. Existing seeds are
-// left untouched.
+// captureRatingSeed stores the immutable first-participation seed for a player
+// in a group, sport, and format.
 func captureRatingSeed(ctx context.Context, db DBTX, userID, groupID uuid.UUID, sport, format string) error {
 	var exists bool
 	if err := db.QueryRow(ctx, `
@@ -72,10 +71,8 @@ func (s *RatingsStore) GetMembership(ctx context.Context, groupID, userID uuid.U
 	return queryMembership(ctx, s.db, groupID, userID)
 }
 
-// ApplyPendingRatings applies the match and every earlier unapplied agreed
-// match in its group chain to the persisted snapshots, writes rating changes,
-// and marks the matches as rating-applied. The chain advisory lock serializes
-// concurrent applications and the applied marker makes retries idempotent.
+// ApplyPendingRatings incrementally applies unapplied agreed matches in the
+// chain under an advisory lock and marks them rating-applied.
 func (s *RatingsStore) ApplyPendingRatings(ctx context.Context, matchID uuid.UUID, apply ratings.ApplyFunc) error {
 	now := time.Now().UTC()
 	return s.tx.WithTx(ctx, func(db DBTX) error {
@@ -276,9 +273,8 @@ func parseFinalScore(scoreText string) [2]int {
 	return final
 }
 
-// ListLeaderboardSnapshots returns persisted snapshots for current group
-// members who have reached the leaderboard match minimum, ordered by the
-// tiebreak rules.
+// ListLeaderboardSnapshots returns qualifying current-member snapshots ordered
+// by the leaderboard tiebreak rules.
 func (s *RatingsStore) ListLeaderboardSnapshots(ctx context.Context, groupID uuid.UUID, sport, format string) ([]ratings.SnapshotRow, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT s.user_id, u.name, u.avatar, s.rating, s.matches_played, s.wins, s.recent_form

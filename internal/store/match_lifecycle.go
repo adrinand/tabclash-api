@@ -113,10 +113,8 @@ func (s *MatchesStore) ExpireMatch(ctx context.Context, matchID uuid.UUID, now t
 	})
 }
 
-// AutoValidateMatch moves a pending result to valid after the 24-hour default,
-// leaving confirmed_by nil so verifier credit is never fabricated, and enqueues
-// incremental rating application for rated matches plus the engagement job.
-// Disputed matches are not auto-validated.
+// AutoValidateMatch moves a pending undisputed result to valid after 24 hours
+// and enqueues rating-apply plus engagement jobs.
 func (s *MatchesStore) AutoValidateMatch(ctx context.Context, matchID uuid.UUID, now time.Time) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var (

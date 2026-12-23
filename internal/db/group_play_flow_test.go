@@ -497,9 +497,8 @@ func TestGroupSeedingUsesExistingGroupRatings(t *testing.T) {
 			($1, $2, 'owner'), ($1, $3, 'owner'), ($1, $4, 'owner')
 	`, userID, oldGroup, otherGroup, newGroup)
 
-	// Match-weighted reference across two existing group ratings for the same
-	// sport/format: (1200*1 + 1100*3) / 4 = 1125;
-	// seed = round(1000 + 0.75 * (1125 - 1000)) = round(1093.75) = 1094.
+	// Match-weighted reference is (1200*1 + 1100*3)/4 = 1125;
+	// seed = round(1000 + 0.75*(1125-1000)) = 1094.
 	execOK(t, pool, `
 		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating, matches_played) VALUES
 			($1, $2, $3, 'foosball', 'singles', 1200, 1),

@@ -760,9 +760,8 @@ func (s *Service) ProcessConfirmation(ctx context.Context, matchID, userID uuid.
 	return s.evaluateAchievements(ctx, userID, s.now().UTC())
 }
 
-// Backfill evaluates existing history for all players and unlocks any newly
-// eligible achievements retroactively, while also ensuring historical match
-// and confirmation XP exists.
+// Backfill awards missing historical XP and retroactively unlocks eligible
+// achievements for all players.
 func (s *Service) Backfill(ctx context.Context) error {
 	matchIDs, err := s.store.ListValidMatchIDs(ctx)
 	if err != nil {

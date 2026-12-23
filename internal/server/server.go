@@ -232,9 +232,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, healthResponse{Status: "ok"})
 }
 
-// routeMatch returns the matched route template and a path safe to log.
-// Parameterized routes log their template so path variables (such as invite
-// tokens) never reach the logs; unmatched requests are logged without a path.
+// routeMatch returns the matched route template and a path safe to log;
+// parameterized routes never log path variables.
 func (s *Server) routeMatch(r *http.Request) (route, logPath string) {
 	var match mux.RouteMatch
 	if s.router.Match(r, &match) && match.Route != nil {

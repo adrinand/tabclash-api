@@ -395,10 +395,8 @@ func (s *Service) Join(ctx context.Context, actorID uuid.UUID, token, side strin
 	return detail, nil
 }
 
-// SubmitResult validates and records a result, moving the match from open to
-// pending. Any participant may submit; the score determines the winner. The
-// submission is blocked until the global minimum duration elapsed since the
-// latest lobby join.
+// SubmitResult validates a result from any participant, enforcing the global
+// minimum duration since the latest join before moving the match to pending.
 func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, input ResultInput) (ResultResponse, error) {
 	if actorID == uuid.Nil {
 		return ResultResponse{}, service.ErrUnauthenticated
@@ -633,9 +631,8 @@ func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input
 	return ResultResponse{Match: ResultMatch{ID: match.ID, State: targetState}}, nil
 }
 
-// Edit lets a group owner/admin correct a pending or disputed result and
-// optionally finalize it as valid/agreed or voided. Agreed matches are
-// immutable.
+// Edit lets a group owner/admin correct a pending/disputed result and optionally
+// finalize it; agreed matches are immutable.
 func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input EditInput) (MatchDetail, error) {
 	if actorID == uuid.Nil {
 		return MatchDetail{}, service.ErrUnauthenticated

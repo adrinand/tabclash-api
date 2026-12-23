@@ -1,6 +1,5 @@
-// Package matches implements group match lobbies, share links, joining,
-// result submission, confirmation, disputes, and admin resolution.
-// Authorization decisions come from the shared policy service.
+// Package matches implements group match lobbies, verification, disputes, and
+// admin resolution using the shared policy service.
 package matches
 
 import (
@@ -47,9 +46,8 @@ const (
 	DisputeResolutionVoided  = "voided"
 )
 
-// Score is a match result. Final is the points for best-of-1 matches, and the
-// games won per side for longer series. Games holds per-game points only for
-// best-of-N series with best_of > 1.
+// Score is a match result: Final contains games won per side and Games holds
+// per-game points when best_of > 1.
 type Score struct {
 	Final []int   `json:"final"`
 	Games [][]int `json:"games,omitempty"`
@@ -137,9 +135,8 @@ type RivalryOpponent struct {
 	Losses   int       `json:"losses"`
 }
 
-// HeadToHeadSnippet is the signed-in participant's own-perspective rivalry
-// summary for a match's group, sport and format. It is never included for
-// group members who did not participate.
+// HeadToHeadSnippet is the participant's private rivalry summary for a match's
+// group, sport, and format.
 type HeadToHeadSnippet struct {
 	GroupID   uuid.UUID         `json:"group_id"`
 	Sport     string            `json:"sport"`
@@ -279,9 +276,8 @@ const (
 	UpdateStatusScoreSubmitted = "score_submitted"
 )
 
-// Update is a lightweight realtime signal published for a match. It carries
-// only the match id, state, and optional terminal status; clients refetch the
-// REST detail or preview.
+// Update is a realtime signal carrying only match id, state, and optional
+// terminal status; clients refetch detail or preview.
 type Update struct {
 	MatchID uuid.UUID `json:"match_id"`
 	State   string    `json:"state"`
@@ -371,9 +367,8 @@ type Store interface {
 	EditMatch(ctx context.Context, input EditTransition) error
 }
 
-// HeadToHeadProvider supplies the signed-in participant's private match
-// snippet. It is optional so match-only tests can construct the service
-// without the engagement stack.
+// HeadToHeadProvider supplies the participant's private match rivalry snippet
+// when the engagement stack is wired in.
 type HeadToHeadProvider interface {
 	MatchHeadToHead(ctx context.Context, actorID, matchID uuid.UUID) (*HeadToHeadSnippet, error)
 }
