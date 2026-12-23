@@ -3,13 +3,10 @@
 package engagement
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
 // XP amounts and level constants (ADR 0039).
@@ -296,32 +293,4 @@ type MatchEngagementContext struct {
 type ConfirmationRef struct {
 	MatchID uuid.UUID
 	UserID  uuid.UUID
-}
-
-// Store is the persistence surface needed by engagement services and jobs.
-type Store interface {
-	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
-	GetUserTimezone(ctx context.Context, userID uuid.UUID) (string, error)
-	GetProfileCard(ctx context.Context, userID uuid.UUID) (Profile, error)
-	CanViewProfile(ctx context.Context, viewerID, targetID uuid.UUID) (bool, error)
-	ListAchievements(ctx context.Context) ([]CatalogEntry, error)
-	ListUserAchievements(ctx context.Context, userID uuid.UUID) (map[string]time.Time, error)
-	ListAchievementsBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]AchievementUnlock, error)
-	RecordAchievementUnlock(ctx context.Context, userID uuid.UUID, code string, now time.Time) (bool, error)
-	ListAccountMatches(ctx context.Context, userID uuid.UUID) ([]AccountMatch, error)
-	AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error)
-	SumXP(ctx context.Context, userID uuid.UUID) (int, error)
-	SumXPEarnedBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) (int, error)
-	ListXPGains(ctx context.Context, userID uuid.UUID, limit int) ([]Gain, error)
-	ListOpponentMeetings(ctx context.Context, userID uuid.UUID, groupID *uuid.UUID, sport, format string) ([]OpponentMeeting, error)
-	ListPlayerValidMatchTimes(ctx context.Context, userID uuid.UUID) ([]time.Time, error)
-	ListPlayerMatchesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]PlayerMatch, error)
-	ListPlayerMatchRatingChangesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]MatchRatingDelta, error)
-	ListNotifications(ctx context.Context, userID uuid.UUID, limit int) ([]Notification, error)
-	MarkNotificationRead(ctx context.Context, userID, notificationID uuid.UUID, now time.Time) error
-	GetMatchEngagementContext(ctx context.Context, matchID uuid.UUID) (MatchEngagementContext, error)
-	GetMatchRivalryContext(ctx context.Context, matchID, userID uuid.UUID) (groupID uuid.UUID, sport, format string, participant bool, err error)
-	ListValidMatchIDs(ctx context.Context) ([]uuid.UUID, error)
-	ListExplicitConfirmations(ctx context.Context) ([]ConfirmationRef, error)
-	ListActiveUserIDs(ctx context.Context) ([]uuid.UUID, error)
 }

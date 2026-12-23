@@ -3,14 +3,12 @@
 package matches
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service/groups"
-	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
 const (
@@ -351,52 +349,4 @@ type EditTransition struct {
 	EventID  uuid.UUID
 	AuditID  uuid.UUID
 	Friendly bool
-}
-
-// Store persists matches, participants, disputes, events, and transactional
-// job enqueues.
-type Store interface {
-	GetGroupContext(ctx context.Context, groupID uuid.UUID) (GroupContext, error)
-	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
-	CreateMatch(ctx context.Context, match Match, creator Participant, event Event) error
-	GetMatch(ctx context.Context, matchID uuid.UUID) (Match, error)
-	GetMatchByShareToken(ctx context.Context, shareToken string) (Match, error)
-	ListParticipants(ctx context.Context, matchIDs []uuid.UUID) (map[uuid.UUID][]Participant, error)
-	ListEvents(ctx context.Context, matchID uuid.UUID) ([]Event, error)
-	ListDisputes(ctx context.Context, matchID uuid.UUID) ([]Dispute, error)
-	ListGroupMatches(ctx context.Context, groupID uuid.UUID, query ListQuery) ([]Match, error)
-	ListUserMatches(ctx context.Context, userID uuid.UUID, query ListQuery) ([]Match, error)
-	RotateShareToken(ctx context.Context, matchID uuid.UUID, token string) (string, error)
-	JoinMatch(ctx context.Context, input JoinInput) error
-	MarkResultPending(ctx context.Context, input ResultTransition) error
-	ConfirmResult(ctx context.Context, input ConfirmTransition) error
-	CreateDispute(ctx context.Context, input DisputeTransition) (Dispute, error)
-	ResolveMatch(ctx context.Context, input ResolveTransition) error
-	EditMatch(ctx context.Context, input EditTransition) error
-}
-
-// HeadToHeadProvider supplies the participant's private match rivalry snippet
-// when the engagement stack is wired in.
-type HeadToHeadProvider interface {
-	MatchHeadToHead(ctx context.Context, actorID, matchID uuid.UUID) (*HeadToHeadSnippet, error)
-}
-
-// PolicyService is the authorization behavior consumed by match services.
-type PolicyService interface {
-	CanCreateMatch(actorID, groupID uuid.UUID, membership *policy.Membership, creationPolicy policy.MatchCreationPolicy) policy.Decision
-	CanViewGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
-	CanViewMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
-	CanShareMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
-	CanJoinSharedMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
-	CanSubmitResult(actorID uuid.UUID, match policy.Match) policy.Decision
-	CanConfirmResult(actorID uuid.UUID, match policy.Match) policy.Decision
-	CanDisputeResult(actorID uuid.UUID, match policy.Match) policy.Decision
-	CanResolveMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
-	CanEditMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
-}
-
-// GroupRules is the group-settings behavior consumed by match creation.
-type GroupRules interface {
-	NormalizeSettings(settings groups.GroupSettings) groups.GroupSettings
-	ValidateBestOf(sport string, value int) error
 }

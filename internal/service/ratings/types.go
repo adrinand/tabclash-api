@@ -2,12 +2,9 @@
 package ratings
 
 import (
-	"context"
 	"time"
 
 	"github.com/google/uuid"
-
-	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
 const (
@@ -108,17 +105,4 @@ type SnapshotRow struct {
 	MatchesPlayed int
 	Wins          int
 	RecentForm    string
-}
-
-// Store is the persistence surface needed by the rating service.
-type Store interface {
-	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
-	GetRatingApplyBatch(ctx context.Context, matchID uuid.UUID) (RatingBatch, error)
-	CommitRatingBatch(ctx context.Context, batch RatingBatch, snapshots []Snapshot, changes []Change) (bool, error)
-	ListLeaderboardSnapshots(ctx context.Context, groupID uuid.UUID, sport, format string) ([]SnapshotRow, error)
-}
-
-// GroupMembershipReader is the subset needed by leaderboard and rivalry reads.
-type GroupMembershipReader interface {
-	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
 }
