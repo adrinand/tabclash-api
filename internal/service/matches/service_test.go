@@ -445,7 +445,7 @@ func newFixture(t *testing.T) *fixture {
 		f.admin:  {UserID: f.admin, GroupID: f.group, Role: policy.RoleAdmin},
 		f.member: {UserID: f.member, GroupID: f.group, Role: policy.RoleMember},
 	}
-	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), newMatchUpdateBroker(), "https://tabclash.party/")
+	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), newMatchUpdateBroker(), "https://tabclash.party/", Timings{}, nil)
 	f.svc.now = func() time.Time { return f.clock }
 	return f
 }

@@ -66,7 +66,7 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 
 	policyService := policy.NewPolicyService()
 	matchesStore := store.NewMatchesStore(pool)
-	matchesService := matchessvc.NewService(matchesStore, policyService, groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party")
+	matchesService := matchessvc.NewService(matchesStore, policyService, groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party", matchessvc.Timings{}, nil)
 	ratingsStore := store.NewRatingsStore(pool)
 	ratingsService := ratingssvc.NewService(ratingsStore)
 	engagementStore := store.NewEngagementStore(pool)
@@ -358,7 +358,7 @@ func TestDisputeResolutionAndImmutableResults(t *testing.T) {
 		return count
 	}
 	matchesStore := store.NewMatchesStore(pool)
-	matchesService := matchessvc.NewService(matchesStore, policy.NewPolicyService(), groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party")
+	matchesService := matchessvc.NewService(matchesStore, policy.NewPolicyService(), groups.NewRules(), matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party", matchessvc.Timings{}, nil)
 	ratingsService := ratingssvc.NewService(store.NewRatingsStore(pool))
 
 	pendingMatch := func(sport, format string) matchessvc.MatchDetail {
@@ -507,7 +507,7 @@ func TestGroupSeedingUsesExistingGroupRatings(t *testing.T) {
 
 	matchesService := matchessvc.NewService(
 		store.NewMatchesStore(pool), policy.NewPolicyService(), groups.NewRules(),
-		matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party",
+		matchessvc.NewMemoryUpdateBroker(), "https://tabclash.party", matchessvc.Timings{}, nil,
 	)
 	if _, err := matchesService.CreateGroupMatch(ctx, userID, newGroup, matchessvc.CreateInput{
 		Sport: matchessvc.SportFoosball, Format: matchessvc.FormatSingles,

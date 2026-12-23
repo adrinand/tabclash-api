@@ -46,6 +46,14 @@ const (
 	DisputeResolutionVoided  = "voided"
 )
 
+// Timings configures open-match reminder/expiry and pending auto-validation
+// deadlines. Non-positive durations use the defaults.
+type Timings struct {
+	ReminderAfter     time.Duration
+	ExpiryAfter       time.Duration
+	AutoValidateAfter time.Duration
+}
+
 // Score is a match result: Final contains games won per side and Games holds
 // per-game points when best_of > 1.
 type Score struct {

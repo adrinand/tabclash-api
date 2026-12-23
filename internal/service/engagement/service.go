@@ -23,27 +23,9 @@ type Service struct {
 	now   func() time.Time
 }
 
-// Option configures optional Service behavior.
-type Option func(*Service)
-
-// WithNow overrides the clock (used by tests).
-func WithNow(now func() time.Time) Option {
-	return func(s *Service) {
-		if now != nil {
-			s.now = now
-		}
-	}
-}
-
 // NewService constructs an engagement Service.
-func NewService(store Store, opts ...Option) *Service {
-	s := &Service{store: store, now: time.Now}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	return s
+func NewService(store Store) *Service {
+	return &Service{store: store, now: time.Now}
 }
 
 // XP returns the private XP summary and recent gains for the player.

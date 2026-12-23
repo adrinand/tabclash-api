@@ -30,51 +30,30 @@ type Service struct {
 	headToHead     HeadToHeadProvider
 }
 
-// Option customizes optional Service collaborators and timing.
-type Option func(*Service)
-
-// WithTimings configures open-match reminder/expiry and pending auto-validation
-// deadlines. Non-positive durations leave the defaults in place.
-func WithTimings(reminderAfter, expiryAfter, autoValidateAfter time.Duration) Option {
-	return func(s *Service) {
-		if reminderAfter > 0 {
-			s.reminderAfter = reminderAfter
-		}
-		if expiryAfter > 0 {
-			s.expiryAfter = expiryAfter
-		}
-		if autoValidateAfter > 0 {
-			s.autoValidAfter = autoValidateAfter
-		}
-	}
-}
-
-// WithHeadToHead configures the private participant-only head-to-head snippet
-// included in match detail.
-func WithHeadToHead(provider HeadToHeadProvider) Option {
-	return func(s *Service) { s.headToHead = provider }
-}
-
 // NewService constructs a Service with its dependencies and the share-link base
 // URL.
-func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string, opts ...Option) *Service {
-	s := &Service{
+func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string, timings Timings, headToHead HeadToHeadProvider) *Service {
+	if timings.ReminderAfter <= 0 {
+		timings.ReminderAfter = DefaultReminderAfter
+	}
+	if timings.ExpiryAfter <= 0 {
+		timings.ExpiryAfter = DefaultExpiryAfter
+	}
+	if timings.AutoValidateAfter <= 0 {
+		timings.AutoValidateAfter = DefaultAutoValidateAfter
+	}
+	return &Service{
 		store:          store,
 		policy:         policyService,
 		groupRules:     groupRules,
 		broker:         broker,
 		publicAppURL:   strings.TrimRight(strings.TrimSpace(publicAppURL), "/"),
 		now:            time.Now,
-		reminderAfter:  DefaultReminderAfter,
-		expiryAfter:    DefaultExpiryAfter,
-		autoValidAfter: DefaultAutoValidateAfter,
+		reminderAfter:  timings.ReminderAfter,
+		expiryAfter:    timings.ExpiryAfter,
+		autoValidAfter: timings.AutoValidateAfter,
+		headToHead:     headToHead,
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	return s
 }
 
 // CreateGroupMatch creates an open lobby in a group with the creator on Team A.

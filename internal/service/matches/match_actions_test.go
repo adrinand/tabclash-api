@@ -359,7 +359,7 @@ func TestMatchDetailHeadToHeadOnlyForParticipants(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	provider := &fakeHeadToHead{}
-	f.svc = NewService(f.store, f.svc.policy, f.svc.groupRules, newMatchUpdateBroker(), "https://tabclash.party/", WithHeadToHead(provider))
+	f.svc = NewService(f.store, f.svc.policy, f.svc.groupRules, newMatchUpdateBroker(), "https://tabclash.party/", Timings{}, provider)
 	f.svc.now = func() time.Time { return f.clock }
 
 	detail, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatSingles})

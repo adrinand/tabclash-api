@@ -100,8 +100,12 @@ func run() int {
 		groupsservice.NewRules(),
 		matchesservice.NewMemoryUpdateBroker(),
 		cfg.PublicAppURL,
-		matchesservice.WithTimings(cfg.MatchReminderAfter, cfg.MatchExpiryAfter, cfg.ResultAutoValidateAfter),
-		matchesservice.WithHeadToHead(engagementService),
+		matchesservice.Timings{
+			ReminderAfter:     cfg.MatchReminderAfter,
+			ExpiryAfter:       cfg.MatchExpiryAfter,
+			AutoValidateAfter: cfg.ResultAutoValidateAfter,
+		},
+		engagementService,
 	)
 	jobRunner := schedulingservice.NewRunner(
 		jobsStore,

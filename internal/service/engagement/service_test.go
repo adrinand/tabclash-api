@@ -384,7 +384,8 @@ func TestProcessMatchValidAndConfirmationAreIdempotent(t *testing.T) {
 	store.history[alice] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: true}}
 	store.history[bob] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: false, ConfirmedOpposing: true}}
 	store.now = validAt
-	svc := NewService(store, WithNow(func() time.Time { return store.now }))
+	svc := NewService(store)
+	svc.now = func() time.Time { return store.now }
 	ctx := context.Background()
 
 	if err := svc.ProcessMatchValid(ctx, matchID); err != nil {
@@ -559,7 +560,8 @@ func TestStreakUsesUserLocalMondayWeeks(t *testing.T) {
 		time.Date(2026, 12, 20, 23, 30, 0, 0, time.UTC), // Mon 2026-12-21 local week
 		time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC),  // current local week (2026-12-28)
 	}
-	svc := NewService(store, WithNow(func() time.Time { return now }))
+	svc := NewService(store)
+	svc.now = func() time.Time { return now }
 	streak, err := svc.Streak(context.Background(), userID)
 	if err != nil {
 		t.Fatalf("Streak() error = %v", err)
@@ -632,7 +634,8 @@ func TestRecapIncludesWeekDetailsAndExcludesFriendliesFromRatings(t *testing.T) 
 		{MatchID: uuid.New(), GroupID: groupID, Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(48 * time.Hour), OpponentID: nOpponent, OpponentName: "Bob", Won: false},
 		{MatchID: uuid.New(), GroupID: groupID, Sport: "foosball", Format: "singles", SubmittedAt: weekStart.Add(72 * time.Hour), OpponentID: nOpponent, OpponentName: "Bob", Won: false},
 	}
-	svc := NewService(store, WithNow(func() time.Time { return weekStart.Add(96 * time.Hour) }))
+	svc := NewService(store)
+	svc.now = func() time.Time { return weekStart.Add(96 * time.Hour) }
 
 	recap, err := svc.Recap(context.Background(), userID, "2026-12-21")
 	if err != nil {
@@ -716,7 +719,8 @@ func TestBackfillAwardsHistoricalProgress(t *testing.T) {
 	store.activeUsers = []uuid.UUID{userID}
 	store.history[userID] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: true}}
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	svc := NewService(store, WithNow(func() time.Time { return now }))
+	svc := NewService(store)
+	svc.now = func() time.Time { return now }
 
 	if err := svc.Backfill(context.Background()); err != nil {
 		t.Fatalf("Backfill() error = %v", err)
