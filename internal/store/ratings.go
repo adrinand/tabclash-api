@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"time"
 
@@ -71,23 +72,22 @@ func (s *RatingsStore) GetMembership(ctx context.Context, groupID, userID uuid.U
 	return queryMembership(ctx, s.db, groupID, userID)
 }
 
-// ApplyPendingRatings incrementally applies unapplied agreed matches in the
-// chain under an advisory lock and marks them rating-applied.
-func (s *RatingsStore) ApplyPendingRatings(ctx context.Context, matchID uuid.UUID, apply ratings.ApplyFunc) error {
-	now := time.Now().UTC()
-	return s.tx.WithTx(ctx, func(db DBTX) error {
-		var (
-			groupID  uuid.UUID
-			sport    string
-			format   string
-			state    string
-			friendly bool
-			applied  pgtype.Timestamptz
-		)
+// GetRatingApplyBatch loads unapplied agreed matches and current rating state
+// for the match's group chain without invoking rating logic in the store.
+func (s *RatingsStore) GetRatingApplyBatch(ctx context.Context, matchID uuid.UUID) (ratings.RatingBatch, error) {
+	batch := ratings.RatingBatch{
+		Matches: []ratings.RatedMatch{},
+		Current: map[uuid.UUID]ratings.Snapshot{},
+		Seeds:   map[uuid.UUID]int{},
+	}
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
+		var state string
+		var friendly bool
+		var applied pgtype.Timestamptz
 		if err := db.QueryRow(ctx, `
 			SELECT group_id, sport, format, state, friendly, rating_applied_at
 			FROM matches WHERE id = $1
-		`, matchID).Scan(&groupID, &sport, &format, &state, &friendly, &applied); err != nil {
+		`, matchID).Scan(&batch.GroupID, &batch.Sport, &batch.Format, &state, &friendly, &applied); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
 			}
@@ -96,114 +96,57 @@ func (s *RatingsStore) ApplyPendingRatings(ctx context.Context, matchID uuid.UUI
 		if state != "valid" || friendly || applied.Valid {
 			return nil
 		}
-		if _, err := db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`,
-			groupID.String()+":"+sport+":"+format); err != nil {
-			return err
-		}
-
-		rows, err := db.Query(ctx, `
-			SELECT m.id, COALESCE(m.submitted_at, m.valid_at, m.created_at), m.valid_at,
-				COALESCE(m.score::text, '{}'), p.user_id, p.side
-			FROM matches m
-			JOIN match_participants p ON p.match_id = m.id
-			WHERE m.group_id = $1 AND m.sport = $2 AND m.format = $3
-				AND m.state = 'valid' AND NOT m.friendly AND m.rating_applied_at IS NULL
-			ORDER BY COALESCE(m.valid_at, m.submitted_at, m.created_at), m.id, p.user_id
-		`, groupID, sport, format)
+		var err error
+		batch.Matches, err = loadUnappliedRatedMatches(ctx, db, batch.GroupID, batch.Sport, batch.Format)
 		if err != nil {
 			return err
 		}
-		matches := make([]ratings.RatedMatch, 0)
-		index := make(map[uuid.UUID]int)
-		for rows.Next() {
-			var (
-				id        uuid.UUID
-				submitted time.Time
-				validAt   pgtype.Timestamptz
-				scoreText string
-				userID    uuid.UUID
-				side      string
-			)
-			if err := rows.Scan(&id, &submitted, &validAt, &scoreText, &userID, &side); err != nil {
-				rows.Close()
-				return err
-			}
-			position, ok := index[id]
-			if !ok {
-				position = len(matches)
-				index[id] = position
-				matches = append(matches, ratings.RatedMatch{
-					ID:          id,
-					SubmittedAt: submitted.UTC(),
-					ValidAt:     timePtr(validAt),
-					Final:       parseFinalScore(scoreText),
-				})
-			}
-			matches[position].Participants = append(matches[position].Participants, ratings.RatedParticipant{
-				UserID: userID,
-				Side:   side,
-			})
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
+		batch.Current, err = loadChainSnapshots(ctx, db, batch.GroupID, batch.Sport, batch.Format)
+		if err != nil {
 			return err
 		}
-		rows.Close()
-		if len(matches) == 0 {
+		batch.Seeds, err = loadChainSeeds(ctx, db, batch.GroupID, batch.Sport, batch.Format)
+		return err
+	})
+	if err != nil {
+		return ratings.RatingBatch{}, err
+	}
+	return batch, nil
+}
+
+// CommitRatingBatch persists computed changes only if the chain's pending
+// matches, snapshots, and seeds still match the inputs read by the service.
+func (s *RatingsStore) CommitRatingBatch(ctx context.Context, batch ratings.RatingBatch, snapshots []ratings.Snapshot, changes []ratings.Change) (bool, error) {
+	if len(batch.Matches) == 0 {
+		return false, nil
+	}
+	now := time.Now().UTC()
+	committed := false
+	err := s.tx.WithTx(ctx, func(db DBTX) error {
+		if _, err := db.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`,
+			batch.GroupID.String()+":"+batch.Sport+":"+batch.Format); err != nil {
+			return err
+		}
+		pending, err := loadUnappliedRatedMatches(ctx, db, batch.GroupID, batch.Sport, batch.Format)
+		if err != nil {
+			return err
+		}
+		if !sameMatchIDs(pending, batch.Matches) {
 			return nil
 		}
-
-		current := make(map[uuid.UUID]ratings.Snapshot)
-		snapshotRows, err := db.Query(ctx, `
-			SELECT user_id, rating, matches_played, wins, recent_form
-			FROM rating_snapshots
-			WHERE group_id = $1 AND sport = $2 AND format = $3
-		`, groupID, sport, format)
+		current, err := loadChainSnapshots(ctx, db, batch.GroupID, batch.Sport, batch.Format)
 		if err != nil {
 			return err
 		}
-		for snapshotRows.Next() {
-			var snapshot ratings.Snapshot
-			if err := snapshotRows.Scan(&snapshot.UserID, &snapshot.Rating, &snapshot.MatchesPlayed,
-				&snapshot.Wins, &snapshot.RecentForm); err != nil {
-				snapshotRows.Close()
-				return err
-			}
-			current[snapshot.UserID] = snapshot
+		if !maps.Equal(current, batch.Current) {
+			return nil
 		}
-		if err := snapshotRows.Err(); err != nil {
-			snapshotRows.Close()
-			return err
-		}
-		snapshotRows.Close()
-
-		seeds := make(map[uuid.UUID]int)
-		seedRows, err := db.Query(ctx, `
-			SELECT user_id, seed
-			FROM group_rating_seeds
-			WHERE group_id = $1 AND sport = $2 AND format = $3
-		`, groupID, sport, format)
+		seeds, err := loadChainSeeds(ctx, db, batch.GroupID, batch.Sport, batch.Format)
 		if err != nil {
 			return err
 		}
-		for seedRows.Next() {
-			var userID uuid.UUID
-			var seed int
-			if err := seedRows.Scan(&userID, &seed); err != nil {
-				seedRows.Close()
-				return err
-			}
-			seeds[userID] = seed
-		}
-		if err := seedRows.Err(); err != nil {
-			seedRows.Close()
-			return err
-		}
-		seedRows.Close()
-
-		snapshots, changes, err := apply(matches, current, seeds)
-		if err != nil {
-			return err
+		if !maps.Equal(seeds, batch.Seeds) {
+			return nil
 		}
 		for _, snapshot := range snapshots {
 			id, err := uuid.NewV7()
@@ -222,7 +165,7 @@ func (s *RatingsStore) ApplyPendingRatings(ctx context.Context, matchID uuid.UUI
 					wins = EXCLUDED.wins,
 					recent_form = EXCLUDED.recent_form,
 					updated_at = EXCLUDED.updated_at
-			`, id, snapshot.UserID, groupID, sport, format, snapshot.Rating,
+			`, id, snapshot.UserID, batch.GroupID, batch.Sport, batch.Format, snapshot.Rating,
 				snapshot.MatchesPlayed, snapshot.Wins, snapshot.RecentForm, now); err != nil {
 				return err
 			}
@@ -242,13 +185,13 @@ func (s *RatingsStore) ApplyPendingRatings(ctx context.Context, matchID uuid.UUI
 					before, after, created_at
 				)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-			`, id, change.MatchID, change.UserID, groupID, sport, format,
+			`, id, change.MatchID, change.UserID, batch.GroupID, batch.Sport, batch.Format,
 				change.Before, change.After, createdAt.UTC()); err != nil {
 				return err
 			}
 		}
-		ids := make([]string, len(matches))
-		for i, match := range matches {
+		ids := make([]string, len(batch.Matches))
+		for i, match := range batch.Matches {
 			ids[i] = match.ID.String()
 		}
 		_, err = db.Exec(ctx, `
@@ -256,8 +199,123 @@ func (s *RatingsStore) ApplyPendingRatings(ctx context.Context, matchID uuid.UUI
 			SET rating_applied_at = $2
 			WHERE id = ANY($1::uuid[]) AND rating_applied_at IS NULL
 		`, ids, now)
-		return err
+		if err != nil {
+			return err
+		}
+		committed = true
+		return nil
 	})
+	if err != nil {
+		return false, err
+	}
+	return committed, nil
+}
+
+func loadUnappliedRatedMatches(ctx context.Context, db DBTX, groupID uuid.UUID, sport, format string) ([]ratings.RatedMatch, error) {
+	rows, err := db.Query(ctx, `
+		SELECT m.id, COALESCE(m.submitted_at, m.valid_at, m.created_at), m.valid_at,
+			COALESCE(m.score::text, '{}'), p.user_id, p.side
+		FROM matches m
+		JOIN match_participants p ON p.match_id = m.id
+		WHERE m.group_id = $1 AND m.sport = $2 AND m.format = $3
+			AND m.state = 'valid' AND NOT m.friendly AND m.rating_applied_at IS NULL
+		ORDER BY COALESCE(m.valid_at, m.submitted_at, m.created_at), m.id, p.user_id
+	`, groupID, sport, format)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	matches := make([]ratings.RatedMatch, 0)
+	index := make(map[uuid.UUID]int)
+	for rows.Next() {
+		var (
+			id        uuid.UUID
+			submitted time.Time
+			validAt   pgtype.Timestamptz
+			scoreText string
+			userID    uuid.UUID
+			side      string
+		)
+		if err := rows.Scan(&id, &submitted, &validAt, &scoreText, &userID, &side); err != nil {
+			return nil, err
+		}
+		position, ok := index[id]
+		if !ok {
+			position = len(matches)
+			index[id] = position
+			matches = append(matches, ratings.RatedMatch{
+				ID: id, SubmittedAt: submitted.UTC(), ValidAt: timePtr(validAt),
+				Final: parseFinalScore(scoreText),
+			})
+		}
+		matches[position].Participants = append(matches[position].Participants, ratings.RatedParticipant{
+			UserID: userID, Side: side,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return matches, nil
+}
+
+func loadChainSnapshots(ctx context.Context, db DBTX, groupID uuid.UUID, sport, format string) (map[uuid.UUID]ratings.Snapshot, error) {
+	rows, err := db.Query(ctx, `
+		SELECT user_id, rating, matches_played, wins, recent_form
+		FROM rating_snapshots
+		WHERE group_id = $1 AND sport = $2 AND format = $3
+	`, groupID, sport, format)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	snapshots := make(map[uuid.UUID]ratings.Snapshot)
+	for rows.Next() {
+		var snapshot ratings.Snapshot
+		if err := rows.Scan(&snapshot.UserID, &snapshot.Rating, &snapshot.MatchesPlayed, &snapshot.Wins, &snapshot.RecentForm); err != nil {
+			return nil, err
+		}
+		snapshots[snapshot.UserID] = snapshot
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+func loadChainSeeds(ctx context.Context, db DBTX, groupID uuid.UUID, sport, format string) (map[uuid.UUID]int, error) {
+	rows, err := db.Query(ctx, `
+		SELECT user_id, seed FROM group_rating_seeds
+		WHERE group_id = $1 AND sport = $2 AND format = $3
+	`, groupID, sport, format)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seeds := make(map[uuid.UUID]int)
+	for rows.Next() {
+		var userID uuid.UUID
+		var seed int
+		if err := rows.Scan(&userID, &seed); err != nil {
+			return nil, err
+		}
+		seeds[userID] = seed
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return seeds, nil
+}
+
+func sameMatchIDs(left, right []ratings.RatedMatch) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i].ID != right[i].ID {
+			return false
+		}
+	}
+	return true
 }
 
 func parseFinalScore(scoreText string) [2]int {

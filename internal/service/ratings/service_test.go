@@ -14,13 +14,15 @@ import (
 )
 
 type fakeStore struct {
-	membership map[uuid.UUID]bool
-	pending    []RatedMatch
-	applied    map[uuid.UUID]bool
-	snapshots  map[uuid.UUID]Snapshot
-	seeds      map[uuid.UUID]int
-	changes    []Change
-	rows       []SnapshotRow
+	membership    map[uuid.UUID]bool
+	pending       []RatedMatch
+	applied       map[uuid.UUID]bool
+	snapshots     map[uuid.UUID]Snapshot
+	seeds         map[uuid.UUID]int
+	changes       []Change
+	rows          []SnapshotRow
+	commitCalls   int
+	commitRetries int
 }
 
 func (f *fakeStore) GetMembership(_ context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error) {
@@ -30,26 +32,31 @@ func (f *fakeStore) GetMembership(_ context.Context, groupID, userID uuid.UUID) 
 	return policy.Membership{}, false, nil
 }
 
-func (f *fakeStore) ApplyPendingRatings(_ context.Context, matchID uuid.UUID, apply ApplyFunc) error {
-	if f.applied[matchID] {
-		return nil
-	}
+func (f *fakeStore) GetRatingApplyBatch(_ context.Context, matchID uuid.UUID) (RatingBatch, error) {
 	unapplied := make([]RatedMatch, 0)
-	for _, match := range f.pending {
-		if !f.applied[match.ID] {
-			unapplied = append(unapplied, match)
+	if !f.applied[matchID] {
+		for _, match := range f.pending {
+			if !f.applied[match.ID] {
+				unapplied = append(unapplied, match)
+			}
 		}
-	}
-	if len(unapplied) == 0 {
-		return nil
 	}
 	current := make(map[uuid.UUID]Snapshot, len(f.snapshots))
 	for id, snapshot := range f.snapshots {
 		current[id] = snapshot
 	}
-	snapshots, changes, err := apply(unapplied, current, f.seeds)
-	if err != nil {
-		return err
+	seeds := make(map[uuid.UUID]int, len(f.seeds))
+	for id, seed := range f.seeds {
+		seeds[id] = seed
+	}
+	return RatingBatch{Matches: unapplied, Current: current, Seeds: seeds}, nil
+}
+
+func (f *fakeStore) CommitRatingBatch(_ context.Context, batch RatingBatch, snapshots []Snapshot, changes []Change) (bool, error) {
+	f.commitCalls++
+	if f.commitRetries > 0 {
+		f.commitRetries--
+		return false, nil
 	}
 	if f.snapshots == nil {
 		f.snapshots = map[uuid.UUID]Snapshot{}
@@ -61,10 +68,10 @@ func (f *fakeStore) ApplyPendingRatings(_ context.Context, matchID uuid.UUID, ap
 	if f.applied == nil {
 		f.applied = map[uuid.UUID]bool{}
 	}
-	for _, match := range unapplied {
+	for _, match := range batch.Matches {
 		f.applied[match.ID] = true
 	}
-	return nil
+	return true, nil
 }
 
 func (f *fakeStore) ListLeaderboardSnapshots(context.Context, uuid.UUID, string, string) ([]SnapshotRow, error) {
@@ -199,6 +206,31 @@ func TestApplyUsesExistingSnapshotAndUpdatesForm(t *testing.T) {
 	}
 	if bobAfter := store.snapshots[bob]; bobAfter.MatchesPlayed != 6 || bobAfter.Wins != 1 || bobAfter.RecentForm != "LLLW" {
 		t.Errorf("bob snapshot = %+v, want matches 6 wins 1 form LLLW", bobAfter)
+	}
+}
+
+func TestApplyRetriesWhenCommitSeesConcurrentChange(t *testing.T) {
+	alice, bob := uuid.New(), uuid.New()
+	store := &fakeStore{
+		seeds:         map[uuid.UUID]int{alice: 1000, bob: 1000},
+		commitRetries: 1,
+		pending: []RatedMatch{{
+			ID:          uuid.New(),
+			SubmittedAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC),
+			Final:       [2]int{10, 7},
+			Participants: []RatedParticipant{
+				{UserID: alice, Side: "A"}, {UserID: bob, Side: "B"},
+			},
+		}},
+	}
+	if err := NewService(store).Apply(context.Background(), store.pending[0].ID); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	if store.commitCalls != 2 || len(store.changes) != 2 {
+		t.Errorf("commit calls = %d changes = %d, want 2 calls and 2 persisted changes", store.commitCalls, len(store.changes))
+	}
+	if store.snapshots[alice].Rating != 1020 || store.snapshots[bob].Rating != 980 {
+		t.Errorf("snapshots after retry = %+v, %+v", store.snapshots[alice], store.snapshots[bob])
 	}
 }
 

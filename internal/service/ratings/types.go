@@ -61,9 +61,22 @@ type Change struct {
 	CreatedAt time.Time
 }
 
-// ApplyFunc applies one batch of unapplied agreed matches to the current
-// snapshots and seeds, returning updated snapshots and rating changes.
-type ApplyFunc func(matches []RatedMatch, current map[uuid.UUID]Snapshot, seeds map[uuid.UUID]int) ([]Snapshot, []Change, error)
+// RatingBatch is the store state needed to compute one incremental rating update.
+type RatingBatch struct {
+	GroupID uuid.UUID
+	Sport   string
+	Format  string
+	Matches []RatedMatch
+	Current map[uuid.UUID]Snapshot
+	Seeds   map[uuid.UUID]int
+}
+
+type participantUpdate struct {
+	userID uuid.UUID
+	side   string
+	before int
+	after  int
+}
 
 // LeaderboardEntry is one ranked player on a group leaderboard.
 type LeaderboardEntry struct {
@@ -100,7 +113,8 @@ type SnapshotRow struct {
 // Store is the persistence surface needed by the rating service.
 type Store interface {
 	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
-	ApplyPendingRatings(ctx context.Context, matchID uuid.UUID, apply ApplyFunc) error
+	GetRatingApplyBatch(ctx context.Context, matchID uuid.UUID) (RatingBatch, error)
+	CommitRatingBatch(ctx context.Context, batch RatingBatch, snapshots []Snapshot, changes []Change) (bool, error)
 	ListLeaderboardSnapshots(ctx context.Context, groupID uuid.UUID, sport, format string) ([]SnapshotRow, error)
 }
 
