@@ -72,10 +72,11 @@ func TestGroupOnlyMatchPolicies(t *testing.T) {
 	}
 }
 
-func TestDisputeIsAllowedOnPendingAndValidWithoutTimeWindow(t *testing.T) {
+func TestDisputeRequiresOpposingPlayer(t *testing.T) {
 	policy := NewPolicyService()
 	submitter := id(1)
 	opponent := id(2)
+	outsider := id(3)
 	match := Match{
 		ID:          id(0x20),
 		GroupID:     id(0x10),
@@ -87,18 +88,13 @@ func TestDisputeIsAllowedOnPendingAndValidWithoutTimeWindow(t *testing.T) {
 		},
 	}
 	if !policy.CanDisputeResult(opponent, match).Allowed() {
-		t.Fatal("opponent denied pending dispute")
-	}
-	match.State = MatchStateValid
-	if !policy.CanDisputeResult(opponent, match).Allowed() {
-		t.Fatal("opponent denied valid dispute")
+		t.Fatal("opponent denied dispute")
 	}
 	if policy.CanDisputeResult(submitter, match).Allowed() {
 		t.Fatal("submitter disputed own result")
 	}
-	match.State = MatchStateVoided
-	if policy.CanDisputeResult(opponent, match).Allowed() {
-		t.Fatal("dispute allowed on voided match")
+	if policy.CanDisputeResult(outsider, match).Allowed() {
+		t.Fatal("outsider disputed result")
 	}
 }
 

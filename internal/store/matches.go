@@ -69,9 +69,8 @@ func (s *MatchesStore) GetMembership(ctx context.Context, groupID, userID uuid.U
 	return queryMembership(ctx, s.db, groupID, userID)
 }
 
-// CreateMatch inserts the match, its creator on Team A, and the created event
-// atomically, captures the creator's immutable rating seed for rated matches,
-// and schedules open-match reminder/expiry jobs.
+// CreateMatch inserts the match, creator, event, seed, and reminder/expiry jobs
+// atomically.
 func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, creator matches.Participant, event matches.Event) error {
 	data := string(event.Data)
 	if data == "" {
@@ -376,10 +375,8 @@ func (s *MatchesStore) RotateShareToken(ctx context.Context, matchID uuid.UUID, 
 	return oldToken, nil
 }
 
-// JoinMatch claims an open slot atomically. An existing participant is a no-op;
-// a full side or non-open match is a conflict. Current live membership is
-// rechecked inside the transaction and the rating seed is captured for a rated
-// match.
+// JoinMatch atomically claims an open slot, rechecking membership and capturing
+// the rating seed for a rated match.
 func (s *MatchesStore) JoinMatch(ctx context.Context, input matches.JoinInput) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var state, format, sport string
@@ -490,22 +487,16 @@ func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.Resu
 	})
 }
 
-// ConfirmResult moves a pending match to valid, records explicit confirmer
-// metadata, and enqueues rating recomputation plus engagement jobs in the same
-// transaction.
+// ConfirmResult moves a pending match to valid and enqueues rating-apply and
+// engagement jobs atomically.
 func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmTransition) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
-		var (
-			state    string
-			friendly bool
-			groupID  uuid.UUID
-			sport    string
-			format   string
-		)
+		var state string
+		var friendly bool
 		err := db.QueryRow(ctx, `
-			SELECT state, friendly, group_id, sport, format
+			SELECT state, friendly
 			FROM matches WHERE id = $1 FOR UPDATE
-		`, input.MatchID).Scan(&state, &friendly, &groupID, &sport, &format)
+		`, input.MatchID).Scan(&state, &friendly)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
@@ -528,11 +519,10 @@ func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmT
 		`, input.EventID, input.MatchID, input.UserID, input.ConfirmedAt); err != nil {
 			return err
 		}
-		if !friendly && !input.Friendly {
-			if err := enqueueJob(ctx, db, "rating_recompute",
-				"rating_recompute:"+input.MatchID.String()+":"+input.EventID.String(),
-				map[string]any{"match_id": input.MatchID, "group_id": groupID, "sport": sport, "format": format},
-				input.ConfirmedAt); err != nil {
+		if !friendly {
+			if err := enqueueJob(ctx, db, "rating_apply",
+				"rating_apply:"+input.MatchID.String(),
+				map[string]any{"match_id": input.MatchID}, input.ConfirmedAt); err != nil {
 				return err
 			}
 		}
@@ -547,9 +537,8 @@ func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmT
 	})
 }
 
-// CreateDispute inserts an open review flag and a disputed event without
-// changing match state. Repeated identical flags by the same opener are
-// idempotent.
+// CreateDispute moves a pending match into the disputed state and inserts its
+// open dispute record and disputed event in the same transaction.
 func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeTransition) (matches.Dispute, error) {
 	var result matches.Dispute
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
@@ -561,7 +550,7 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 			}
 			return err
 		}
-		if state != matches.StatePending && state != matches.StateValid {
+		if state != matches.StatePending {
 			return service.ErrConflict
 		}
 		existing, err := scanDispute(db.QueryRow(ctx, `
@@ -587,6 +576,11 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 			if isUniqueViolation(err) {
 				return service.ErrConflict
 			}
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			UPDATE matches SET state = 'disputed' WHERE id = $1 AND state = 'pending'
+		`, input.MatchID); err != nil {
 			return err
 		}
 		eventData, err := json.Marshal(map[string]any{"dispute_id": input.DisputeID, "reason": input.Reason})
@@ -615,46 +609,27 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 	return result, nil
 }
 
-// ResolveMatch voids or reinstates a match, closes any open dispute, records a
-// match event and audit event, and enqueues recomputation/engagement jobs.
+// ResolveMatch agrees or voids a disputed match, closes its dispute, audits it,
+// and enqueues jobs when the result becomes valid.
 func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTransition) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
-		var (
-			state    string
-			friendly bool
-			groupID  uuid.UUID
-			sport    string
-			format   string
-		)
+		var state string
+		var friendly bool
 		err := db.QueryRow(ctx, `
-			SELECT state, friendly, group_id, sport, format
-			FROM matches WHERE id = $1 FOR UPDATE
-		`, input.MatchID).Scan(&state, &friendly, &groupID, &sport, &format)
+			SELECT state, friendly FROM matches WHERE id = $1 FOR UPDATE
+		`, input.MatchID).Scan(&state, &friendly)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
 			}
 			return err
 		}
-		if state == matches.StateOpen || state == matches.StateExpired {
+		if state != matches.StateDisputed {
 			return service.ErrConflict
 		}
 		targetState := matches.StateVoided
-		eventType := "voided"
-		auditType := "match_voided"
-		if input.Resolution == matches.DisputeResolutionReinstated {
+		if input.Resolution == matches.DisputeResolutionValid {
 			targetState = matches.StateValid
-			eventType = "reinstated"
-			auditType = "match_reinstated"
-		}
-		var openDisputes int
-		if err := db.QueryRow(ctx, `
-			SELECT count(*) FROM match_disputes WHERE match_id = $1 AND status = 'open'
-		`, input.MatchID).Scan(&openDisputes); err != nil {
-			return err
-		}
-		if state == targetState && openDisputes == 0 {
-			return nil
 		}
 		if targetState == matches.StateVoided {
 			_, err = db.Exec(ctx, `UPDATE matches SET state = 'voided' WHERE id = $1`, input.MatchID)
@@ -674,11 +649,19 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 		`, input.MatchID, input.Resolution, input.ActorID, input.Now); err != nil {
 			return err
 		}
+		eventData, err := json.Marshal(map[string]any{"resolution": input.Resolution})
+		if err != nil {
+			return err
+		}
 		if _, err := db.Exec(ctx, `
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
-			VALUES ($1, $2, $3, $4, '{}'::jsonb, $5)
-		`, input.EventID, input.MatchID, input.ActorID, eventType, input.Now); err != nil {
+			VALUES ($1, $2, $3, 'resolved', $4::jsonb, $5)
+		`, input.EventID, input.MatchID, input.ActorID, string(eventData), input.Now); err != nil {
 			return err
+		}
+		auditType := "match_resolved"
+		if targetState == matches.StateVoided {
+			auditType = "match_voided"
 		}
 		auditData, err := json.Marshal(map[string]any{
 			"match_id":   input.MatchID,
@@ -693,15 +676,14 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 		`, input.AuditID, input.ActorID, auditType, string(auditData), input.Now); err != nil {
 			return err
 		}
-		if !friendly && !input.Friendly {
-			if err := enqueueJob(ctx, db, "rating_recompute",
-				"rating_recompute:"+input.MatchID.String()+":"+input.EventID.String(),
-				map[string]any{"match_id": input.MatchID, "group_id": groupID, "sport": sport, "format": format},
-				input.Now); err != nil {
-				return err
-			}
-		}
 		if targetState == matches.StateValid {
+			if !friendly {
+				if err := enqueueJob(ctx, db, "rating_apply",
+					"rating_apply:"+input.MatchID.String(),
+					map[string]any{"match_id": input.MatchID}, input.Now); err != nil {
+					return err
+				}
+			}
 			if err := enqueueJob(ctx, db, "engagement_match_valid",
 				"engagement_match_valid:"+input.MatchID.String(),
 				map[string]any{"match_id": input.MatchID}, input.Now); err != nil {
@@ -712,41 +694,43 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 	})
 }
 
-// EditMatch lets a group admin edit a result score and/or state, closes any
-// open dispute as edited, records event/audit rows, and enqueues recompute.
+// EditMatch edits or finalizes a pending/disputed match; agreed matches are
+// immutable and finalizing triggers resolution jobs.
 func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransition) error {
 	return s.tx.WithTx(ctx, func(db DBTX) error {
 		var (
 			state       string
 			friendly    bool
-			groupID     uuid.UUID
-			sport       string
-			format      string
 			scoreText   pgtype.Text
 			submittedAt pgtype.Timestamptz
 			validAt     pgtype.Timestamptz
 		)
 		err := db.QueryRow(ctx, `
-			SELECT state, friendly, group_id, sport, format, score::text, submitted_at, valid_at
+			SELECT state, friendly, score::text, submitted_at, valid_at
 			FROM matches WHERE id = $1 FOR UPDATE
-		`, input.MatchID).Scan(&state, &friendly, &groupID, &sport, &format, &scoreText, &submittedAt, &validAt)
+		`, input.MatchID).Scan(&state, &friendly, &scoreText, &submittedAt, &validAt)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return service.ErrNotFound
 			}
 			return err
 		}
-		if state == matches.StateOpen || state == matches.StateExpired {
+		if state != matches.StatePending && state != matches.StateDisputed {
 			return service.ErrConflict
 		}
 		newState := state
 		if input.State != nil {
 			newState = *input.State
 		}
-		if newState == matches.StatePending || newState == matches.StateValid {
-			if input.Score == nil && !scoreText.Valid {
-				return service.ErrConflict
-			}
+		if newState == matches.StatePending && state != matches.StatePending {
+			return service.ErrConflict
+		}
+		if newState != matches.StatePending && newState != matches.StateDisputed &&
+			newState != matches.StateValid && newState != matches.StateVoided {
+			return service.ErrConflict
+		}
+		if newState != matches.StateVoided && input.Score == nil && !scoreText.Valid {
+			return service.ErrConflict
 		}
 		effectiveScore := ""
 		if input.Score != nil {
@@ -775,16 +759,22 @@ func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransiti
 		if err != nil {
 			return err
 		}
-		if _, err := db.Exec(ctx, `
-			UPDATE match_disputes
-			SET status = 'resolved', resolution = 'edited', resolved_by = $2, resolved_at = $3
-			WHERE match_id = $1 AND status = 'open'
-		`, input.MatchID, input.ActorID, input.Now); err != nil {
-			return err
+		if newState == matches.StateValid || newState == matches.StateVoided {
+			if _, err := db.Exec(ctx, `
+				UPDATE match_disputes
+				SET status = 'resolved', resolution = $2, resolved_by = $3, resolved_at = $4
+				WHERE match_id = $1 AND status = 'open'
+			`, input.MatchID, newState, input.ActorID, input.Now); err != nil {
+				return err
+			}
+		}
+		scoreJSON := json.RawMessage("null")
+		if effectiveScore != "" {
+			scoreJSON = json.RawMessage(effectiveScore)
 		}
 		eventData, err := json.Marshal(map[string]any{
 			"state": newState,
-			"score": json.RawMessage(effectiveScore),
+			"score": scoreJSON,
 		})
 		if err != nil {
 			return err
@@ -808,15 +798,14 @@ func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransiti
 		`, input.AuditID, input.ActorID, string(auditData), input.Now); err != nil {
 			return err
 		}
-		if !friendly && !input.Friendly {
-			if err := enqueueJob(ctx, db, "rating_recompute",
-				"rating_recompute:"+input.MatchID.String()+":"+input.EventID.String(),
-				map[string]any{"match_id": input.MatchID, "group_id": groupID, "sport": sport, "format": format},
-				input.Now); err != nil {
-				return err
-			}
-		}
 		if newState == matches.StateValid {
+			if !friendly {
+				if err := enqueueJob(ctx, db, "rating_apply",
+					"rating_apply:"+input.MatchID.String(),
+					map[string]any{"match_id": input.MatchID}, input.Now); err != nil {
+					return err
+				}
+			}
 			if err := enqueueJob(ctx, db, "engagement_match_valid",
 				"engagement_match_valid:"+input.MatchID.String(),
 				map[string]any{"match_id": input.MatchID}, input.Now); err != nil {

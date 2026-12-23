@@ -1,9 +1,5 @@
-// Package policy implements Tabclash's authorization policy as a service.
-//
-// Other services resolve the actor and the relevant memberships, matches, and
-// relationships, then call PolicyService. Predicates return a Decision with a
-// domain denial reason; calling services map reasons to shared service errors
-// without leaking groups, matches, profiles, or platform routes.
+// Package policy implements Tabclash's authorization policy as a service;
+// callers map domain denial decisions to shared service errors.
 package policy
 
 import (
@@ -18,9 +14,8 @@ type DenyReason uint8
 const (
 	// DenyUnauthenticated means there is no authenticated actor.
 	DenyUnauthenticated DenyReason = iota + 1
-	// DenyNotFound means the resource must appear absent: non-members of a
-	// group, outsiders to a match or profile, or non-platform-owners on
-	// platform actions.
+	// DenyNotFound means the resource must appear absent to the actor: for
+	// example non-members, match outsiders, or non-members of a profile.
 	DenyNotFound
 	// DenyForbidden means the actor may see the resource but may not perform
 	// this action.
@@ -107,11 +102,12 @@ func (s Side) valid() bool { return s == SideA || s == SideB }
 type MatchState string
 
 const (
-	MatchStateOpen    MatchState = "open"
-	MatchStateExpired MatchState = "expired"
-	MatchStatePending MatchState = "pending"
-	MatchStateValid   MatchState = "valid"
-	MatchStateVoided  MatchState = "voided"
+	MatchStateOpen     MatchState = "open"
+	MatchStateExpired  MatchState = "expired"
+	MatchStatePending  MatchState = "pending"
+	MatchStateDisputed MatchState = "disputed"
+	MatchStateValid    MatchState = "valid"
+	MatchStateVoided   MatchState = "voided"
 )
 
 // Participant is a player in a match.
@@ -350,22 +346,14 @@ func (p *PolicyService) CanConfirmResult(actorID uuid.UUID, match Match) Decisio
 	return Allow()
 }
 
-// CanDisputeResult allows an opposing player to open a dispute flag on a
-// pending or valid result. A dispute never changes the match state or ratings.
+// CanDisputeResult allows an opposing player to dispute a result. The match
+// service enforces that only pending, unagreed results can enter a dispute.
 func (p *PolicyService) CanDisputeResult(actorID uuid.UUID, match Match) Decision {
-	if decision := p.CanConfirmResult(actorID, match); !decision.Allowed() {
-		return decision
-	}
-	switch match.State {
-	case MatchStatePending, MatchStateValid:
-		return Allow()
-	default:
-		return Deny(DenyForbidden)
-	}
+	return p.CanConfirmResult(actorID, match)
 }
 
 // CanResolveGroupMatch allows an admin or owner of the match's owning group to
-// resolve, void, reinstate, or edit the group match.
+// resolve or edit an unsettled group match.
 func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membership *Membership) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
@@ -402,9 +390,8 @@ func (p *PolicyService) CanManageGroup(actorID, groupID uuid.UUID, membership *M
 	return Allow()
 }
 
-// CanManageMember allows an admin or owner to remove another non-owner member
-// of the same group. Managing the owner is forbidden; ownership only changes
-// through CanTransferOwnership.
+// CanManageMember allows an admin or owner to remove another non-owner member;
+// changing ownership only happens through CanTransferOwnership.
 func (p *PolicyService) CanManageMember(actorID, groupID uuid.UUID, membership, target *Membership) Decision {
 	if decision := p.CanManageGroup(actorID, groupID, membership); !decision.Allowed() {
 		return decision
@@ -418,9 +405,8 @@ func (p *PolicyService) CanManageMember(actorID, groupID uuid.UUID, membership, 
 	return Allow()
 }
 
-// CanViewInvite allows the owner and admins to see the group's invite link, and
-// any member when the group's invite policy is members. Managing the link stays
-// restricted to CanManageGroup.
+// CanViewInvite allows the owner/admin or any member when invite policy is
+// members; managing the link stays restricted to CanManageGroup.
 func (p *PolicyService) CanViewInvite(actorID, groupID uuid.UUID, membership *Membership, invitePolicy InvitePolicy) Decision {
 	if decision := p.CanViewGroup(actorID, groupID, membership); !decision.Allowed() {
 		return decision
@@ -484,10 +470,8 @@ func (p *PolicyService) CanTransferOwnership(actorID, groupID uuid.UUID, members
 	return Allow()
 }
 
-// CanViewProfile allows the player, members of a shared group, or co-players in
-// any match to view the profile. Outsiders get 404. Use
-// CanViewProfileGroupStats before exposing per-group data to co-players who do
-// not share a group.
+// CanViewProfile allows the player, shared-group members, or co-players to view
+// a profile; use CanViewProfileGroupStats before exposing per-group data.
 func (p *PolicyService) CanViewProfile(actorID, targetID uuid.UUID, memberships []Membership, matches []Match) Decision {
 	if actorID == uuid.Nil {
 		return Deny(DenyUnauthenticated)
@@ -502,9 +486,8 @@ func (p *PolicyService) CanViewProfile(actorID, targetID uuid.UUID, memberships 
 	return Deny(DenyNotFound)
 }
 
-// CanViewProfileGroupStats allows the player or a member of a shared group to
-// view per-group profile stats. Co-player-only relationships get 404 because
-// co-players may see only name, avatar, head-to-head, and a placed rating.
+// CanViewProfileGroupStats allows the player or a shared-group member; co-players
+// alone cannot view per-group stats.
 func (p *PolicyService) CanViewProfileGroupStats(actorID, targetID uuid.UUID, memberships []Membership) Decision {
 	if actorID == uuid.Nil {
 		return Deny(DenyUnauthenticated)

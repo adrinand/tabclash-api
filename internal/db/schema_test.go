@@ -330,6 +330,7 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "matches", column: "friendly", dataType: "boolean", nullable: "NO", defaultPart: "false"},
 		{table: "matches", column: "confirmed_by", dataType: "uuid", nullable: "YES"},
 		{table: "matches", column: "confirmed_at", dataType: "timestamp with time zone", nullable: "YES"},
+		{table: "matches", column: "rating_applied_at", dataType: "timestamp with time zone", nullable: "YES"},
 		{table: "matches", column: "share_token", dataType: "text", nullable: "NO"},
 		{table: "match_participants", column: "group_member_at_play", dataType: "boolean", nullable: "NO"},
 		{table: "matches", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
@@ -347,6 +348,8 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "match_disputes", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 		{table: "group_rating_seeds", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 		{table: "rating_snapshots", column: "matches_played", dataType: "integer", nullable: "NO", defaultPart: "0"},
+		{table: "rating_snapshots", column: "wins", dataType: "integer", nullable: "NO", defaultPart: "0"},
+		{table: "rating_snapshots", column: "recent_form", dataType: "text", nullable: "NO", defaultPart: "''"},
 		{table: "rating_snapshots", column: "group_id", dataType: "uuid", nullable: "NO"},
 		{table: "rating_snapshots", column: "updated_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
 		{table: "rating_changes", column: "created_at", dataType: "timestamp with time zone", nullable: "NO", defaultPart: "now()"},
@@ -362,6 +365,7 @@ func assertSchemaDefaults(t *testing.T, pool *pgxpool.Pool) {
 		{table: "achievements", column: "threshold", dataType: "integer", nullable: "NO"},
 		{table: "achievements", column: "active", dataType: "boolean", nullable: "NO", defaultPart: "true"},
 		{table: "user_achievements", column: "unlocked_at", dataType: "timestamp with time zone", nullable: "NO"},
+		{table: "xp_ledger", column: "user_id", dataType: "uuid", nullable: "NO"},
 		{table: "xp_ledger", column: "amount", dataType: "integer", nullable: "NO"},
 		{table: "xp_ledger", column: "source_type", dataType: "text", nullable: "NO"},
 		{table: "xp_ledger", column: "source_key", dataType: "text", nullable: "NO"},
@@ -411,7 +415,7 @@ func assertSchemaIndexes(t *testing.T, pool *pgxpool.Pool) {
 		"matches_state_submitted_at_idx",
 		"matches_state_valid_at_idx",
 		"matches_share_token_key",
-		"matches_group_rating_idx",
+		"matches_rating_unapplied_idx",
 		"match_participants_user_id_idx",
 		"match_events_match_id_created_at_idx",
 		"match_disputes_one_open_per_match",
@@ -497,7 +501,8 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 1, 'schema-share-1')`, uuid.NewString(), groupID, user1)
 	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'pingpong', 'singles', 1, 'schema-share-2')`, uuid.NewString(), groupID, user1)
 	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'triples', 1, 'schema-share-3')`, uuid.NewString(), groupID, user1)
-	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 'disputed', 1, 'schema-share-4')`, uuid.NewString(), groupID, user1)
+	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 'cancelled', 1, 'schema-share-4')`, uuid.NewString(), groupID, user1)
+	execOK(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, state, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 'disputed', 1, 'schema-share-disputed')`, uuid.NewString(), groupID, user1)
 	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 0, 'schema-share-5')`, uuid.NewString(), groupID, user1)
 	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', 2, 'schema-share-6')`, uuid.NewString(), groupID, user1)
 	execFails(t, pool, `INSERT INTO matches (id, group_id, created_by, sport, format, best_of, share_token) VALUES ($1, $2, $3, 'foosball', 'singles', -1, 'schema-share-7')`, uuid.NewString(), groupID, user1)
@@ -564,6 +569,13 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 		INSERT INTO match_events (id, match_id, actor_id, type, data)
 		VALUES ($1, $2, NULL, 'expired', '{}'::jsonb)
 	`, uuid.NewString(), matchID)
+	execOK(t, pool, `
+		INSERT INTO match_events (id, match_id, actor_id, type, data)
+		VALUES ($1, $2, $3, 'resolved', '{"resolution":"valid"}'::jsonb)
+	`, uuid.NewString(), matchID, user1)
+	execFails(t, pool, `
+		INSERT INTO match_events (id, match_id, type) VALUES ($1, $2, 'reinstated')
+	`, uuid.NewString(), matchID)
 
 	// Dispute flags are separate from match state and allow one open dispute.
 	disputeID := uuid.NewString()
@@ -593,6 +605,10 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 		INSERT INTO match_disputes (id, match_id, opened_by, status, resolution)
 		VALUES ($1, $2, $3, 'resolved', 'voided')
 	`, uuid.NewString(), matchID, user1)
+	execFails(t, pool, `
+		INSERT INTO match_disputes (id, match_id, opened_by, status, resolution, resolved_by, resolved_at)
+		VALUES ($1, $2, $3, 'resolved', 'reinstated', $3, now())
+	`, uuid.NewString(), matchID, user1)
 	execOK(t, pool, `
 		UPDATE match_disputes
 		SET status = 'resolved', resolution = 'voided', resolved_by = $2, resolved_at = now()
@@ -618,16 +634,29 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating)
 		VALUES ($1, $2, $3, 'foosball', 'singles', 1000)
 	`, snapshotID, user1, groupID)
-	var matchesPlayed int
+	var matchesPlayed, wins int
+	var recentForm string
 	var snapshotHasUpdatedAt bool
 	if err := pool.QueryRow(ctx, `
-		SELECT matches_played, updated_at IS NOT NULL FROM rating_snapshots WHERE id = $1
-	`, snapshotID).Scan(&matchesPlayed, &snapshotHasUpdatedAt); err != nil {
+		SELECT matches_played, wins, recent_form, updated_at IS NOT NULL FROM rating_snapshots WHERE id = $1
+	`, snapshotID).Scan(&matchesPlayed, &wins, &recentForm, &snapshotHasUpdatedAt); err != nil {
 		t.Fatalf("query rating snapshot defaults: %v", err)
 	}
-	if matchesPlayed != 0 || !snapshotHasUpdatedAt {
-		t.Errorf("rating snapshot defaults = matches_played %d has_updated_at %v", matchesPlayed, snapshotHasUpdatedAt)
+	if matchesPlayed != 0 || wins != 0 || recentForm != "" || !snapshotHasUpdatedAt {
+		t.Errorf("rating snapshot defaults = matches %d wins %d form %q has_updated_at %v", matchesPlayed, wins, recentForm, snapshotHasUpdatedAt)
 	}
+	execOK(t, pool, `
+		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating, matches_played, wins, recent_form)
+		VALUES ($1, $2, $3, 'foosball', 'doubles', 1000, 5, 4, 'WLWWL')
+	`, uuid.NewString(), user1, groupID)
+	execFails(t, pool, `
+		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating, recent_form)
+		VALUES ($1, $2, $3, 'foosball', 'singles', 1000, 'W1')
+	`, uuid.NewString(), user2, groupID)
+	execFails(t, pool, `
+		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating, wins)
+		VALUES ($1, $2, $3, 'table_tennis', 'doubles', 1000, -1)
+	`, uuid.NewString(), user2, groupID)
 	execFails(t, pool, `
 		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating)
 		VALUES ($1, $2, $3, 'foosball', 'singles', 1010)
@@ -671,11 +700,11 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 	jobID := uuid.NewString()
 	execOK(t, pool, `
 		INSERT INTO jobs (id, kind, payload, dedupe_key, run_at)
-		VALUES ($1, 'rating_recompute', '{"group_id":"x"}'::jsonb, 'schema-job-1', now())
+		VALUES ($1, 'rating_apply', '{"group_id":"x"}'::jsonb, 'schema-job-1', now())
 	`, jobID)
 	execFails(t, pool, `
 		INSERT INTO jobs (id, kind, payload, dedupe_key, run_at)
-		VALUES ($1, 'rating_recompute', '{}'::jsonb, 'schema-job-1', now())
+		VALUES ($1, 'rating_apply', '{}'::jsonb, 'schema-job-1', now())
 	`, uuid.NewString())
 	execFails(t, pool, `
 		INSERT INTO jobs (id, kind, payload)
@@ -707,27 +736,27 @@ func assertMatchesRatingsNotificationsConstraints(t *testing.T, pool *pgxpool.Po
 		VALUES ($1, 'missing_code', now())
 	`, user1)
 
-	// XP ledger is append-only with idempotent unique source keys.
+	// XP ledger is append-only with idempotent source keys and compact rows.
 	execOK(t, pool, `
-		INSERT INTO xp_ledger (id, user_id, amount, source_type, source_key, match_id)
-		VALUES ($1, $2, 10, 'valid_match', $3, $4)
-	`, uuid.NewString(), user1, matchID, matchID)
+		INSERT INTO xp_ledger (user_id, amount, source_type, source_key)
+		VALUES ($1, 10, 'valid_match', $2)
+	`, user1, matchID)
 	execFails(t, pool, `
-		INSERT INTO xp_ledger (id, user_id, amount, source_type, source_key, match_id)
-		VALUES ($1, $2, 10, 'valid_match', $3, $4)
-	`, uuid.NewString(), user1, matchID, matchID)
+		INSERT INTO xp_ledger (user_id, amount, source_type, source_key)
+		VALUES ($1, 10, 'valid_match', $2)
+	`, user1, matchID)
 	execFails(t, pool, `
-		INSERT INTO xp_ledger (id, user_id, amount, source_type, source_key)
-		VALUES ($1, $2, 0, 'valid_match', 'zero')
-	`, uuid.NewString(), user1)
+		INSERT INTO xp_ledger (user_id, amount, source_type, source_key)
+		VALUES ($1, 0, 'valid_match', 'zero')
+	`, user1)
 	execFails(t, pool, `
-		INSERT INTO xp_ledger (id, user_id, amount, source_type, source_key, achievement_code)
-		VALUES ($1, $2, 25, 'achievement_unlocked', 'first_match', NULL)
-	`, uuid.NewString(), user1)
+		INSERT INTO xp_ledger (user_id, amount, source_type, source_key)
+		VALUES ($1, 10, 'invalid_source', 'x')
+	`, user1)
 	execOK(t, pool, `
-		INSERT INTO xp_ledger (id, user_id, amount, source_type, source_key, achievement_code)
-		VALUES ($1, $2, 25, 'achievement_unlocked', 'first_match', 'first_match')
-	`, uuid.NewString(), user1)
+		INSERT INTO xp_ledger (user_id, amount, source_type, source_key)
+		VALUES ($1, 25, 'achievement_unlocked', 'first_match')
+	`, user1)
 
 	execOK(t, pool, `
 		INSERT INTO slack_connections (id, group_id, workspace_id, channel_id, tokens)
@@ -819,7 +848,7 @@ func assertAuditEventConstraints(t *testing.T, pool *pgxpool.Pool) {
 	`, uuid.NewString(), userID)
 	execOK(t, pool, `
 		INSERT INTO audit_events (id, user_id, type, data)
-		VALUES ($1, $2, 'match_reinstated', '{"match_id":"x"}'::jsonb)
+		VALUES ($1, $2, 'match_resolved', '{"match_id":"x"}'::jsonb)
 	`, uuid.NewString(), userID)
 	execOK(t, pool, `
 		INSERT INTO audit_events (id, user_id, type, data)

@@ -63,7 +63,7 @@ func validateListFilters(params ListParams) error {
 		return fmt.Errorf("%w: unknown format %q", service.ErrValidation, params.Format)
 	}
 	switch params.State {
-	case "", StateOpen, StateExpired, StatePending, StateValid, StateVoided:
+	case "", StateOpen, StateExpired, StatePending, StateDisputed, StateValid, StateVoided:
 	default:
 		return fmt.Errorf("%w: unknown state %q", service.ErrValidation, params.State)
 	}

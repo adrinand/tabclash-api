@@ -1,6 +1,5 @@
-// Package matches implements group match lobbies, share links, joining,
-// result submission, confirmation, disputes, and admin resolution.
-// Authorization decisions come from the shared policy service.
+// Package matches implements group match lobbies, verification, disputes, and
+// admin resolution using the shared policy service.
 package matches
 
 import (
@@ -21,11 +20,12 @@ const (
 	FormatSingles = "singles"
 	FormatDoubles = "doubles"
 
-	StateOpen    = "open"
-	StateExpired = "expired"
-	StatePending = "pending"
-	StateValid   = "valid"
-	StateVoided  = "voided"
+	StateOpen     = "open"
+	StateExpired  = "expired"
+	StatePending  = "pending"
+	StateDisputed = "disputed"
+	StateValid    = "valid"
+	StateVoided   = "voided"
 
 	SideA = "A"
 	SideB = "B"
@@ -37,19 +37,25 @@ const (
 	MinFoosballDuration    = 60 * time.Second
 	MinTableTennisDuration = 120 * time.Second
 
-	DefaultReminderAfter        = 6 * time.Hour
-	DefaultExpiryAfter          = 72 * time.Hour
-	DefaultAutoValidateAfter    = 24 * time.Hour
-	DisputeStatusOpen           = "open"
-	DisputeStatusResolved       = "resolved"
-	DisputeResolutionVoided     = "voided"
-	DisputeResolutionReinstated = "reinstated"
-	DisputeResolutionEdited     = "edited"
+	DefaultReminderAfter     = 6 * time.Hour
+	DefaultExpiryAfter       = 72 * time.Hour
+	DefaultAutoValidateAfter = 24 * time.Hour
+	DisputeStatusOpen        = "open"
+	DisputeStatusResolved    = "resolved"
+	DisputeResolutionValid   = "valid"
+	DisputeResolutionVoided  = "voided"
 )
 
-// Score is a match result. Final is the points for best-of-1 matches, and the
-// games won per side for longer series. Games holds per-game points only for
-// best-of-N series with best_of > 1.
+// Timings configures open-match reminder/expiry and pending auto-validation
+// deadlines. Non-positive durations use the defaults.
+type Timings struct {
+	ReminderAfter     time.Duration
+	ExpiryAfter       time.Duration
+	AutoValidateAfter time.Duration
+}
+
+// Score is a match result: Final contains games won per side and Games holds
+// per-game points when best_of > 1.
 type Score struct {
 	Final []int   `json:"final"`
 	Games [][]int `json:"games,omitempty"`
@@ -100,8 +106,8 @@ type Event struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
-// Dispute is a review flag attached to a match. It never changes match state
-// or ratings by itself.
+// Dispute records why a pending result entered the disputed state and how the
+// group owner/admin resolved it.
 type Dispute struct {
 	ID         uuid.UUID  `json:"id"`
 	MatchID    uuid.UUID  `json:"match_id"`
@@ -137,9 +143,8 @@ type RivalryOpponent struct {
 	Losses   int       `json:"losses"`
 }
 
-// HeadToHeadSnippet is the signed-in participant's own-perspective rivalry
-// summary for a match's group, sport and format. It is never included for
-// group members who did not participate.
+// HeadToHeadSnippet is the participant's private rivalry summary for a match's
+// group, sport, and format.
 type HeadToHeadSnippet struct {
 	GroupID   uuid.UUID         `json:"group_id"`
 	Sport     string            `json:"sport"`
@@ -242,8 +247,8 @@ type DisputeResponse struct {
 	Dispute Dispute     `json:"dispute"`
 }
 
-// ResolveInput is the resolve endpoint body. Resolution is `voided` or
-// `reinstated` (also accepting `void`/`reinstate`).
+// ResolveInput is the resolve endpoint body. Resolution is `valid` or
+// `voided` (also accepting common aliases).
 type ResolveInput struct {
 	Resolution string `json:"resolution"`
 }
@@ -279,9 +284,8 @@ const (
 	UpdateStatusScoreSubmitted = "score_submitted"
 )
 
-// Update is a lightweight realtime signal published for a match. It carries
-// only the match id, state, and optional terminal status; clients refetch the
-// REST detail or preview.
+// Update is a realtime signal carrying only match id, state, and optional
+// terminal status; clients refetch detail or preview.
 type Update struct {
 	MatchID uuid.UUID `json:"match_id"`
 	State   string    `json:"state"`
@@ -326,7 +330,7 @@ type DisputeTransition struct {
 	DisputeID uuid.UUID
 }
 
-// ResolveTransition is the atomic admin void/reinstate passed to the store.
+// ResolveTransition is the atomic admin dispute resolution passed to the store.
 type ResolveTransition struct {
 	MatchID    uuid.UUID
 	ActorID    uuid.UUID
@@ -371,9 +375,8 @@ type Store interface {
 	EditMatch(ctx context.Context, input EditTransition) error
 }
 
-// HeadToHeadProvider supplies the signed-in participant's private match
-// snippet. It is optional so match-only tests can construct the service
-// without the engagement stack.
+// HeadToHeadProvider supplies the participant's private match rivalry snippet
+// when the engagement stack is wired in.
 type HeadToHeadProvider interface {
 	MatchHeadToHead(ctx context.Context, actorID, matchID uuid.UUID) (*HeadToHeadSnippet, error)
 }

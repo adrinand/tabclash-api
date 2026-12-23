@@ -146,6 +146,10 @@ func newMatchesTestServer(t *testing.T, matchesService MatchService) (*Server, a
 }
 
 func newMatchesTestServerWithTimeout(t *testing.T, matchesService MatchService, requestTimeout time.Duration) (*Server, auth.AuthState) {
+	return newMatchesTestServerWithServices(t, matchesService, nil, nil, requestTimeout)
+}
+
+func newMatchesTestServerWithServices(t *testing.T, matchesService MatchService, ratingsService RatingsService, engagementService EngagementService, requestTimeout time.Duration) (*Server, auth.AuthState) {
 	t.Helper()
 	_, _, state := sampleAuthState()
 	var logs bytes.Buffer
@@ -159,7 +163,7 @@ func newMatchesTestServerWithTimeout(t *testing.T, matchesService MatchService, 
 		SessionTTL:             720 * time.Hour,
 		SessionRefreshInterval: time.Hour,
 	}
-	srv := New(cfg, logger, &fakeAccounts{state: state}, nil, nil, matchesService)
+	srv := New(cfg, logger, &fakeAccounts{state: state}, nil, nil, matchesService, ratingsService, engagementService)
 	return srv, state
 }
 
@@ -173,6 +177,8 @@ func TestMatchRoutesRequireAuth(t *testing.T) {
 	}{
 		{name: "create group match", method: http.MethodPost, path: "/api/groups/" + groupID + "/matches"},
 		{name: "list group matches", method: http.MethodGet, path: "/api/groups/" + groupID + "/matches"},
+		{name: "group leaderboards", method: http.MethodGet, path: "/api/groups/" + groupID + "/leaderboards"},
+		{name: "group rivalries", method: http.MethodGet, path: "/api/groups/" + groupID + "/rivalries"},
 		{name: "list my matches", method: http.MethodGet, path: "/api/me/matches"},
 		{name: "get match", method: http.MethodGet, path: "/api/matches/" + matchID},
 		{name: "stream match", method: http.MethodGet, path: "/api/matches/" + matchID + "/stream"},

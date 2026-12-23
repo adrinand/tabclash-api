@@ -12,11 +12,14 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/db"
+	schedulingservice "github.com/adrinand/tabclash-api/internal/scheduling"
 	"github.com/adrinand/tabclash-api/internal/server"
 	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
+	engagementservice "github.com/adrinand/tabclash-api/internal/service/engagement"
 	groupsservice "github.com/adrinand/tabclash-api/internal/service/groups"
 	matchesservice "github.com/adrinand/tabclash-api/internal/service/matches"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
+	ratingsservice "github.com/adrinand/tabclash-api/internal/service/ratings"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -80,21 +83,46 @@ func run() int {
 	cancelStartup()
 
 	accountsStore := store.NewAccountsStore(pool)
+	ratingsStore := store.NewRatingsStore(pool)
 	groupsStore := store.NewGroupsStore(pool)
 	matchesStore := store.NewMatchesStore(pool)
+	jobsStore := store.NewJobsStore(pool)
+	engagementStore := store.NewEngagementStore(pool)
 	policyService := policy.NewPolicyService()
 	authService := authservice.NewService(accountsStore, policyService, cfg.SessionTTL, cfg.SessionRefreshInterval)
 	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
 	groupsService := groupsservice.NewService(groupsStore, policyService)
+	ratingsService := ratingsservice.NewService(ratingsStore)
+	engagementService := engagementservice.NewService(engagementStore)
 	matchesService := matchesservice.NewService(
 		matchesStore,
 		policyService,
 		groupsservice.NewRules(),
 		matchesservice.NewMemoryUpdateBroker(),
 		cfg.PublicAppURL,
-		matchesservice.WithTimings(cfg.MatchReminderAfter, cfg.MatchExpiryAfter, cfg.ResultAutoValidateAfter),
+		matchesservice.Timings{
+			ReminderAfter:     cfg.MatchReminderAfter,
+			ExpiryAfter:       cfg.MatchExpiryAfter,
+			AutoValidateAfter: cfg.ResultAutoValidateAfter,
+		},
+		engagementService,
 	)
-	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService)
+	jobRunner := schedulingservice.NewRunner(
+		jobsStore,
+		ratingsService,
+		engagementService,
+		matchesStore,
+		schedulingservice.Config{
+			PollInterval: cfg.JobPollInterval,
+			LockTimeout:  cfg.JobLockTimeout,
+			MaxAttempts:  cfg.JobMaxAttempts,
+			RetryBackoff: cfg.JobRetryBackoff,
+		},
+		logger,
+	)
+	go jobRunner.Run(ctx)
+	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService,
+		ratingsService, engagementService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),

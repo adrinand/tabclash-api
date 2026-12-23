@@ -16,8 +16,10 @@ import (
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service/auth"
+	"github.com/adrinand/tabclash-api/internal/service/engagement"
 	"github.com/adrinand/tabclash-api/internal/service/groups"
 	"github.com/adrinand/tabclash-api/internal/service/matches"
+	"github.com/adrinand/tabclash-api/internal/service/ratings"
 )
 
 // AuthService is the session/account behavior consumed by HTTP handlers.
@@ -74,14 +76,33 @@ type MatchService interface {
 	SubscribeShare(ctx context.Context, token string) (<-chan matches.Update, func(), error)
 }
 
+// RatingsService is the group leaderboard behavior consumed by HTTP handlers.
+type RatingsService interface {
+	Leaderboard(ctx context.Context, actorID, groupID uuid.UUID, sport, format string) (ratings.Leaderboard, error)
+}
+
+// EngagementService is the engagement read behavior consumed by HTTP handlers.
+type EngagementService interface {
+	XP(ctx context.Context, userID uuid.UUID) (engagement.Progress, error)
+	Achievements(ctx context.Context, userID uuid.UUID) (engagement.AchievementList, error)
+	Streak(ctx context.Context, userID uuid.UUID) (engagement.Streak, error)
+	Recap(ctx context.Context, userID uuid.UUID, weekOf string) (engagement.Recap, error)
+	Rivalries(ctx context.Context, actorID, groupID uuid.UUID, sport, format string) (engagement.Rivalries, error)
+	Profile(ctx context.Context, viewerID, targetID uuid.UUID) (engagement.Profile, error)
+	ListNotifications(ctx context.Context, userID uuid.UUID, limit int) ([]engagement.Notification, error)
+	MarkNotificationRead(ctx context.Context, userID, notificationID uuid.UUID) error
+}
+
 // Server wires the HTTP router, middleware chain, and metrics registry.
 type Server struct {
-	cfg     config.Config
-	logger  *slog.Logger
-	auth    AuthService
-	oidc    OIDCService
-	groups  GroupService
-	matches MatchService
+	cfg        config.Config
+	logger     *slog.Logger
+	auth       AuthService
+	oidc       OIDCService
+	groups     GroupService
+	matches    MatchService
+	ratings    RatingsService
+	engagement EngagementService
 
 	router *mux.Router
 
@@ -94,8 +115,8 @@ type Server struct {
 
 // New constructs a Server with the health endpoint, account/OIDC routes,
 // metrics endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService) *Server {
-	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups, matches: matches}
+func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService, ratings RatingsService, engagement EngagementService) *Server {
+	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups, matches: matches, ratings: ratings, engagement: engagement}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(
@@ -129,6 +150,13 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/me", s.timed(s.requireAuthMiddleware(s.handleMe))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/me", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleDeleteMe)))).Methods(http.MethodDelete)
 	s.router.HandleFunc("/api/me/timezone", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleUpdateTimezone)))).Methods(http.MethodPut)
+	s.router.HandleFunc("/api/me/xp", s.timed(s.requireAuthMiddleware(s.handleGetXP))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me/achievements", s.timed(s.requireAuthMiddleware(s.handleGetAchievements))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me/streak", s.timed(s.requireAuthMiddleware(s.handleGetStreak))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/me/recap", s.timed(s.requireAuthMiddleware(s.handleGetRecap))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/users/{id}/profile", s.timed(s.requireAuthMiddleware(s.handleGetProfile))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/notifications", s.timed(s.requireAuthMiddleware(s.handleListNotifications))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/notifications/{id}/read", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleReadNotification)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/groups", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroup)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/groups", s.timed(s.requireAuthMiddleware(s.handleListGroups))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/groups/{id}", s.timed(s.requireAuthMiddleware(s.handleGetGroup))).Methods(http.MethodGet)
@@ -143,6 +171,8 @@ func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCServ
 	s.router.HandleFunc("/api/groups/{id}/transfer", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleTransferOwnership)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/groups/{id}/matches", s.timed(s.requireAuthMiddleware(httpx.RequireJSONRequest(s.handleCreateGroupMatch)))).Methods(http.MethodPost)
 	s.router.HandleFunc("/api/groups/{id}/matches", s.timed(s.requireAuthMiddleware(s.handleListGroupMatches))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}/leaderboards", s.timed(s.requireAuthMiddleware(s.handleGetLeaderboard))).Methods(http.MethodGet)
+	s.router.HandleFunc("/api/groups/{id}/rivalries", s.timed(s.requireAuthMiddleware(s.handleGetRivalries))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/me/matches", s.timed(s.requireAuthMiddleware(s.handleListMyMatches))).Methods(http.MethodGet)
 	s.router.HandleFunc("/api/matches/{id}", s.timed(s.requireAuthMiddleware(s.handleGetMatch))).Methods(http.MethodGet)
 	s.router.HandleFunc(matchStreamRoute, s.requireAuthMiddleware(s.handleMatchStream)).Methods(http.MethodGet)
@@ -184,9 +214,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, healthResponse{Status: "ok"})
 }
 
-// routeMatch returns the matched route template and a path safe to log.
-// Parameterized routes log their template so path variables (such as invite
-// tokens) never reach the logs; unmatched requests are logged without a path.
+// routeMatch returns the matched route template and a path safe to log;
+// parameterized routes never log path variables.
 func (s *Server) routeMatch(r *http.Request) (route, logPath string) {
 	var match mux.RouteMatch
 	if s.router.Match(r, &match) && match.Route != nil {

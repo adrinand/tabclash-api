@@ -30,51 +30,30 @@ type Service struct {
 	headToHead     HeadToHeadProvider
 }
 
-// Option customizes optional Service collaborators and timing.
-type Option func(*Service)
-
-// WithTimings configures open-match reminder/expiry and pending auto-validation
-// deadlines. Non-positive durations leave the defaults in place.
-func WithTimings(reminderAfter, expiryAfter, autoValidateAfter time.Duration) Option {
-	return func(s *Service) {
-		if reminderAfter > 0 {
-			s.reminderAfter = reminderAfter
-		}
-		if expiryAfter > 0 {
-			s.expiryAfter = expiryAfter
-		}
-		if autoValidateAfter > 0 {
-			s.autoValidAfter = autoValidateAfter
-		}
-	}
-}
-
-// WithHeadToHead configures the private participant-only head-to-head snippet
-// included in match detail.
-func WithHeadToHead(provider HeadToHeadProvider) Option {
-	return func(s *Service) { s.headToHead = provider }
-}
-
 // NewService constructs a Service with its dependencies and the share-link base
 // URL.
-func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string, opts ...Option) *Service {
-	s := &Service{
+func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string, timings Timings, headToHead HeadToHeadProvider) *Service {
+	if timings.ReminderAfter <= 0 {
+		timings.ReminderAfter = DefaultReminderAfter
+	}
+	if timings.ExpiryAfter <= 0 {
+		timings.ExpiryAfter = DefaultExpiryAfter
+	}
+	if timings.AutoValidateAfter <= 0 {
+		timings.AutoValidateAfter = DefaultAutoValidateAfter
+	}
+	return &Service{
 		store:          store,
 		policy:         policyService,
 		groupRules:     groupRules,
 		broker:         broker,
 		publicAppURL:   strings.TrimRight(strings.TrimSpace(publicAppURL), "/"),
 		now:            time.Now,
-		reminderAfter:  DefaultReminderAfter,
-		expiryAfter:    DefaultExpiryAfter,
-		autoValidAfter: DefaultAutoValidateAfter,
+		reminderAfter:  timings.ReminderAfter,
+		expiryAfter:    timings.ExpiryAfter,
+		autoValidAfter: timings.AutoValidateAfter,
+		headToHead:     headToHead,
 	}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
-	return s
 }
 
 // CreateGroupMatch creates an open lobby in a group with the creator on Team A.
@@ -395,10 +374,8 @@ func (s *Service) Join(ctx context.Context, actorID uuid.UUID, token, side strin
 	return detail, nil
 }
 
-// SubmitResult validates and records a result, moving the match from open to
-// pending. Any participant may submit; the score determines the winner. The
-// submission is blocked until the global minimum duration elapsed since the
-// latest lobby join.
+// SubmitResult validates a result from any participant, enforcing the global
+// minimum duration since the latest join before moving the match to pending.
 func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, input ResultInput) (ResultResponse, error) {
 	if actorID == uuid.Nil {
 		return ResultResponse{}, service.ErrUnauthenticated
@@ -523,7 +500,8 @@ func (s *Service) Confirm(ctx context.Context, actorID, matchID uuid.UUID) (Resu
 	return ResultResponse{Match: ResultMatch{ID: match.ID, State: StateValid}}, nil
 }
 
-// Dispute opens a review flag without changing match state or ratings.
+// Dispute moves a pending result into the disputed state so a group
+// owner/admin can resolve the score or void it. Agreed results are immutable.
 func (s *Service) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input DisputeInput) (DisputeResponse, error) {
 	if actorID == uuid.Nil {
 		return DisputeResponse{}, service.ErrUnauthenticated
@@ -536,8 +514,26 @@ func (s *Service) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input
 	if err != nil {
 		return DisputeResponse{}, err
 	}
+	if match.State == StateDisputed {
+		disputes, err := s.store.ListDisputes(ctx, match.ID)
+		if err != nil {
+			return DisputeResponse{}, err
+		}
+		for _, dispute := range disputes {
+			if dispute.Status == DisputeStatusOpen && dispute.OpenedBy == actorID {
+				return DisputeResponse{
+					Match:   ResultMatch{ID: match.ID, State: StateDisputed},
+					Dispute: dispute,
+				}, nil
+			}
+		}
+		return DisputeResponse{}, service.ErrConflict
+	}
 	if err := service.PolicyError(s.policy.CanDisputeResult(actorID, toPolicyMatch(match))); err != nil {
 		return DisputeResponse{}, err
+	}
+	if match.State != StatePending {
+		return DisputeResponse{}, service.ErrConflict
 	}
 	disputeID, err := uuid.NewV7()
 	if err != nil {
@@ -559,13 +555,13 @@ func (s *Service) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input
 		return DisputeResponse{}, err
 	}
 	return DisputeResponse{
-		Match:   ResultMatch{ID: match.ID, State: match.State},
+		Match:   ResultMatch{ID: match.ID, State: StateDisputed},
 		Dispute: dispute,
 	}, nil
 }
 
-// Resolve voids or reinstates a match and closes any open dispute. Only a
-// group owner/admin may resolve; a resolution is what changes ratings.
+// Resolve agrees or voids a disputed match and closes its open dispute. Only
+// the group owner/admin may resolve; the resolved match is immutable.
 func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input ResolveInput) (ResultResponse, error) {
 	if actorID == uuid.Nil {
 		return ResultResponse{}, service.ErrUnauthenticated
@@ -582,10 +578,10 @@ func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input
 		return ResultResponse{}, err
 	}
 	resolution := normalizeResolution(input.Resolution)
-	if resolution != DisputeResolutionVoided && resolution != DisputeResolutionReinstated {
-		return ResultResponse{}, fmt.Errorf("%w: resolution must be voided or reinstated", service.ErrValidation)
+	if resolution != DisputeResolutionValid && resolution != DisputeResolutionVoided {
+		return ResultResponse{}, fmt.Errorf("%w: resolution must be valid or voided", service.ErrValidation)
 	}
-	if match.State == StateOpen || match.State == StateExpired {
+	if match.State != StateDisputed {
 		return ResultResponse{}, service.ErrConflict
 	}
 	eventID, err := uuid.NewV7()
@@ -608,15 +604,14 @@ func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input
 		return ResultResponse{}, err
 	}
 	targetState := StateVoided
-	if resolution == DisputeResolutionReinstated {
+	if resolution == DisputeResolutionValid {
 		targetState = StateValid
 	}
 	return ResultResponse{Match: ResultMatch{ID: match.ID, State: targetState}}, nil
 }
 
-// Edit lets a group owner/admin edit a result score and/or state without
-// touching participants. An edit closes any open dispute and triggers rating
-// recomputation.
+// Edit lets a group owner/admin correct a pending/disputed result and optionally
+// finalize it; agreed matches are immutable.
 func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input EditInput) (MatchDetail, error) {
 	if actorID == uuid.Nil {
 		return MatchDetail{}, service.ErrUnauthenticated
@@ -635,7 +630,7 @@ func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input Ed
 	if input.Score == nil && input.State == nil {
 		return MatchDetail{}, fmt.Errorf("%w: score or state is required", service.ErrValidation)
 	}
-	if match.State == StateOpen || match.State == StateExpired {
+	if match.State != StatePending && match.State != StateDisputed {
 		return MatchDetail{}, service.ErrConflict
 	}
 	var editedScore *Score
@@ -649,12 +644,16 @@ func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input Ed
 	var editedState *string
 	if input.State != nil {
 		switch *input.State {
-		case StatePending, StateValid, StateVoided:
-			value := *input.State
-			editedState = &value
+		case StatePending:
+			if match.State != StatePending {
+				return MatchDetail{}, service.ErrConflict
+			}
+		case StateValid, StateVoided:
 		default:
 			return MatchDetail{}, fmt.Errorf("%w: state must be pending, valid or voided", service.ErrValidation)
 		}
+		value := *input.State
+		editedState = &value
 	}
 	eventID, err := uuid.NewV7()
 	if err != nil {
@@ -681,12 +680,10 @@ func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input Ed
 
 func normalizeResolution(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "valid", "agree", "agreed", "confirm", "confirmed":
+		return DisputeResolutionValid
 	case "void", "voided":
 		return DisputeResolutionVoided
-	case "reinstate", "reinstated":
-		return DisputeResolutionReinstated
-	case "edit", "edited":
-		return DisputeResolutionEdited
 	default:
 		return strings.ToLower(strings.TrimSpace(value))
 	}

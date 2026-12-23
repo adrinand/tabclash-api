@@ -269,14 +269,14 @@ func (f *fakeStore) ConfirmResult(_ context.Context, input ConfirmTransition) er
 	})
 	f.jobs = append(f.jobs, "engagement_confirmation")
 	if !match.Friendly && !input.Friendly {
-		f.jobs = append(f.jobs, "rating_recompute")
+		f.jobs = append(f.jobs, "rating_apply")
 	}
 	return nil
 }
 
 func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (Dispute, error) {
 	match, ok := f.matches[input.MatchID]
-	if !ok || (match.State != StatePending && match.State != StateValid) {
+	if !ok || match.State != StatePending {
 		return Dispute{}, service.ErrConflict
 	}
 	for _, existing := range f.disputes[input.MatchID] {
@@ -296,6 +296,7 @@ func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (D
 		CreatedAt: input.CreatedAt,
 	}
 	f.disputes[input.MatchID] = append([]Dispute{dispute}, f.disputes[input.MatchID]...)
+	match.State = StateDisputed
 	match.HasOpenDispute = true
 	f.matches[input.MatchID] = match
 	actor := input.UserID
@@ -314,13 +315,11 @@ func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) err
 	if !ok {
 		return service.ErrNotFound
 	}
-	if match.State == StateOpen || match.State == StateExpired {
+	if match.State != StateDisputed {
 		return service.ErrConflict
 	}
-	open := 0
 	for index := range f.disputes[input.MatchID] {
 		if f.disputes[input.MatchID][index].Status == DisputeStatusOpen {
-			open++
 			resolution := input.Resolution
 			actor := input.ActorID
 			now := input.Now
@@ -331,11 +330,8 @@ func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) err
 		}
 	}
 	target := StateVoided
-	if input.Resolution == DisputeResolutionReinstated {
+	if input.Resolution == DisputeResolutionValid {
 		target = StateValid
-	}
-	if match.State == target && open == 0 {
-		return nil
 	}
 	match.State = target
 	if target == StateValid && match.ValidAt == nil {
@@ -344,10 +340,10 @@ func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) err
 	}
 	match.HasOpenDispute = false
 	f.matches[input.MatchID] = match
-	if !match.Friendly && !input.Friendly {
-		f.jobs = append(f.jobs, "rating_recompute")
-	}
 	if target == StateValid {
+		if !match.Friendly && !input.Friendly {
+			f.jobs = append(f.jobs, "rating_apply")
+		}
 		f.jobs = append(f.jobs, "engagement_match_valid")
 	}
 	return nil
@@ -358,14 +354,20 @@ func (f *fakeStore) EditMatch(_ context.Context, input EditTransition) error {
 	if !ok {
 		return service.ErrNotFound
 	}
-	if match.State == StateOpen || match.State == StateExpired {
+	if match.State != StatePending && match.State != StateDisputed {
 		return service.ErrConflict
 	}
 	newState := match.State
 	if input.State != nil {
 		newState = *input.State
 	}
-	if (newState == StatePending || newState == StateValid) && input.Score == nil && match.Score == nil {
+	if newState == StatePending && match.State != StatePending {
+		return service.ErrConflict
+	}
+	if newState != StatePending && newState != StateValid && newState != StateVoided {
+		return service.ErrConflict
+	}
+	if newState != StateVoided && input.Score == nil && match.Score == nil {
 		return service.ErrConflict
 	}
 	if input.Score != nil {
@@ -381,23 +383,25 @@ func (f *fakeStore) EditMatch(_ context.Context, input EditTransition) error {
 		submittedAt := input.Now
 		match.SubmittedAt = &submittedAt
 	}
-	for index := range f.disputes[input.MatchID] {
-		if f.disputes[input.MatchID][index].Status == DisputeStatusOpen {
-			resolution := DisputeResolutionEdited
-			actor := input.ActorID
-			now := input.Now
-			f.disputes[input.MatchID][index].Status = DisputeStatusResolved
-			f.disputes[input.MatchID][index].Resolution = &resolution
-			f.disputes[input.MatchID][index].ResolvedBy = &actor
-			f.disputes[input.MatchID][index].ResolvedAt = &now
+	if newState == StateValid || newState == StateVoided {
+		for index := range f.disputes[input.MatchID] {
+			if f.disputes[input.MatchID][index].Status == DisputeStatusOpen {
+				resolution := newState
+				actor := input.ActorID
+				now := input.Now
+				f.disputes[input.MatchID][index].Status = DisputeStatusResolved
+				f.disputes[input.MatchID][index].Resolution = &resolution
+				f.disputes[input.MatchID][index].ResolvedBy = &actor
+				f.disputes[input.MatchID][index].ResolvedAt = &now
+			}
 		}
+		match.HasOpenDispute = false
 	}
-	match.HasOpenDispute = false
 	f.matches[input.MatchID] = match
-	if !match.Friendly && !input.Friendly {
-		f.jobs = append(f.jobs, "rating_recompute")
-	}
 	if newState == StateValid {
+		if !match.Friendly && !input.Friendly {
+			f.jobs = append(f.jobs, "rating_apply")
+		}
 		f.jobs = append(f.jobs, "engagement_match_valid")
 	}
 	return nil
@@ -441,7 +445,7 @@ func newFixture(t *testing.T) *fixture {
 		f.admin:  {UserID: f.admin, GroupID: f.group, Role: policy.RoleAdmin},
 		f.member: {UserID: f.member, GroupID: f.group, Role: policy.RoleMember},
 	}
-	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), newMatchUpdateBroker(), "https://tabclash.party/")
+	f.svc = NewService(store, policy.NewPolicyService(), groups.NewRules(), newMatchUpdateBroker(), "https://tabclash.party/", Timings{}, nil)
 	f.svc.now = func() time.Time { return f.clock }
 	return f
 }
