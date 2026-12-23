@@ -105,14 +105,7 @@ func (f *fakeEngagementService) MarkNotificationRead(_ context.Context, userID, 
 
 func newEngagementTestServer(t *testing.T, ratingsService RatingsService, engagementService EngagementService) (*Server, authStateForTest) {
 	t.Helper()
-	srv, state := newMatchesTestServer(t, &fakeMatchService{})
-	// Rebuild with optional services attached while keeping the same config and auth.
-	if ratingsService != nil {
-		WithRatings(ratingsService)(srv)
-	}
-	if engagementService != nil {
-		WithEngagement(engagementService)(srv)
-	}
+	srv, state := newMatchesTestServerWithServices(t, &fakeMatchService{}, ratingsService, engagementService, time.Second)
 	return srv, authStateForTest{userID: state.User.ID}
 }
 

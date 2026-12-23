@@ -113,28 +113,10 @@ type Server struct {
 	handler http.Handler
 }
 
-// Option configures optional server services.
-type Option func(*Server)
-
-// WithRatings attaches the group leaderboard service.
-func WithRatings(service RatingsService) Option {
-	return func(s *Server) { s.ratings = service }
-}
-
-// WithEngagement attaches the engagement/achievements/profile service.
-func WithEngagement(service EngagementService) Option {
-	return func(s *Server) { s.engagement = service }
-}
-
 // New constructs a Server with the health endpoint, account/OIDC routes,
 // metrics endpoint, and middleware chain.
-func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService, opts ...Option) *Server {
-	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups, matches: matches}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(s)
-		}
-	}
+func New(cfg config.Config, logger *slog.Logger, auth AuthService, oidc OIDCService, groups GroupService, matches MatchService, ratings RatingsService, engagement EngagementService) *Server {
+	s := &Server{cfg: cfg, logger: logger, auth: auth, oidc: oidc, groups: groups, matches: matches, ratings: ratings, engagement: engagement}
 
 	s.registry = prometheus.NewRegistry()
 	s.registry.MustRegister(

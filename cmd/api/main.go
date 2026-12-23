@@ -118,9 +118,7 @@ func run() int {
 	)
 	go jobRunner.Run(ctx)
 	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService,
-		server.WithRatings(ratingsService),
-		server.WithEngagement(engagementService),
-	)
+		ratingsService, engagementService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),
