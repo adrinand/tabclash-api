@@ -227,6 +227,7 @@ func (s CriteriaSnapshot) ProgressFor(entry CatalogEntry) int {
 type AccountMatch struct {
 	MatchID           uuid.UUID
 	SubmittedAt       time.Time
+	ValidAt           time.Time
 	Won               bool
 	ConfirmedOpposing bool
 }

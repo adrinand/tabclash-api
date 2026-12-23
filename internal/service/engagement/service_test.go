@@ -33,7 +33,6 @@ type fakeStore struct {
 	memberships   map[uuid.UUID]map[uuid.UUID]bool
 	validMatchIDs []uuid.UUID
 	confirmations []ConfirmationRef
-	activeUsers   []uuid.UUID
 	now           time.Time
 }
 
@@ -134,6 +133,17 @@ func (f *fakeStore) RecordAchievementUnlock(_ context.Context, userID uuid.UUID,
 
 func (f *fakeStore) ListAccountMatches(_ context.Context, userID uuid.UUID) ([]AccountMatch, error) {
 	return f.history[userID], nil
+}
+
+func (f *fakeStore) ListAccountMatchesUntil(_ context.Context, userID uuid.UUID, until time.Time) ([]AccountMatch, error) {
+	result := make([]AccountMatch, 0)
+	for _, match := range f.history[userID] {
+		if match.ValidAt.After(until) {
+			continue
+		}
+		result = append(result, match)
+	}
+	return result, nil
 }
 
 func (f *fakeStore) AwardXP(_ context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error) {
@@ -269,10 +279,6 @@ func (f *fakeStore) ListExplicitConfirmations(context.Context) ([]ConfirmationRe
 	return f.confirmations, nil
 }
 
-func (f *fakeStore) ListActiveUserIDs(context.Context) ([]uuid.UUID, error) {
-	return f.activeUsers, nil
-}
-
 func TestXPLevelsAndProgress(t *testing.T) {
 	userID := uuid.New()
 	store := newFakeStore()
@@ -381,8 +387,8 @@ func TestProcessMatchValidAndConfirmationAreIdempotent(t *testing.T) {
 		Final:        [2]int{10, 7},
 		Participants: []MatchParticipant{{UserID: alice, Side: "A"}, {UserID: bob, Side: "B"}},
 	}
-	store.history[alice] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: true}}
-	store.history[bob] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: false, ConfirmedOpposing: true}}
+	store.history[alice] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, ValidAt: validAt, Won: true}}
+	store.history[bob] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, ValidAt: validAt, Won: false, ConfirmedOpposing: true}}
 	store.now = validAt.Add(48 * time.Hour)
 	svc := NewService(store)
 	svc.now = func() time.Time { return store.now }
@@ -402,6 +408,15 @@ func TestProcessMatchValidAndConfirmationAreIdempotent(t *testing.T) {
 	}
 	if !store.unlocked[alice]["first_match"].Equal(validAt) || !store.unlocked[bob]["first_match"].Equal(validAt) {
 		t.Errorf("unlock timestamps alice=%v bob=%v, want %v", store.unlocked[alice]["first_match"], store.unlocked[bob]["first_match"], validAt)
+	}
+	for _, check := range []struct {
+		user uuid.UUID
+		kind string
+	}{{alice, "valid_match"}, {alice, "match_win"}, {bob, "valid_match"}, {alice, "achievement_unlocked"}, {bob, "achievement_unlocked"}} {
+		gain, ok := findGain(store.gains[check.user], check.kind)
+		if !ok || !gain.CreatedAt.Equal(validAt) {
+			t.Errorf("gain %s for %v = %+v, %v; want created_at %v", check.kind, check.user, gain, ok, validAt)
+		}
 	}
 	// Replay is idempotent: same XP totals and no duplicate notifications.
 	notificationsBefore := len(store.notifications[alice]) + len(store.notifications[bob])
@@ -427,6 +442,9 @@ func TestProcessMatchValidAndConfirmationAreIdempotent(t *testing.T) {
 	}
 	if store.xp[bob] != XPValidMatch+XPAchievement+XPExplicitConfirmation {
 		t.Errorf("bob xp = %d, want explicit confirmation XP", store.xp[bob])
+	}
+	if gain, ok := findGain(store.gains[bob], "explicit_confirmation"); !ok || !gain.CreatedAt.Equal(validAt) {
+		t.Errorf("confirmation gain = %+v, %v; want created_at %v", gain, ok, validAt)
 	}
 	if err := svc.ProcessConfirmation(ctx, matchID, bob); err != nil {
 		t.Fatalf("ProcessConfirmation(replay) error = %v", err)
@@ -754,18 +772,26 @@ func TestNotificationsListAndRead(t *testing.T) {
 
 func TestBackfillAwardsHistoricalProgress(t *testing.T) {
 	userID := uuid.New()
-	matchID := uuid.New()
 	store := newFakeStore()
 	store.catalog = sampleCatalog()
-	validAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	store.matches[matchID] = MatchEngagementContext{
-		MatchID: matchID, Sport: "foosball", Format: "singles", State: "valid", ValidAt: &validAt,
-		Final:        [2]int{10, 5},
-		Participants: []MatchParticipant{{UserID: userID, Side: "A"}},
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	matchIDs := make([]uuid.UUID, 0, 5)
+	validAts := make([]time.Time, 0, 5)
+	for i := 0; i < 5; i++ {
+		matchID := uuid.New()
+		validAt := base.Add(time.Duration(i) * time.Hour)
+		matchIDs = append(matchIDs, matchID)
+		validAts = append(validAts, validAt)
+		store.matches[matchID] = MatchEngagementContext{
+			MatchID: matchID, Sport: "foosball", Format: "singles", State: "valid", ValidAt: &validAt,
+			Final:        [2]int{10, 5},
+			Participants: []MatchParticipant{{UserID: userID, Side: "A"}},
+		}
+		store.history[userID] = append(store.history[userID], AccountMatch{
+			MatchID: matchID, SubmittedAt: validAt, ValidAt: validAt, Won: true,
+		})
 	}
-	store.validMatchIDs = []uuid.UUID{matchID}
-	store.activeUsers = []uuid.UUID{userID}
-	store.history[userID] = []AccountMatch{{MatchID: matchID, SubmittedAt: validAt, Won: true}}
+	store.validMatchIDs = matchIDs
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
 	svc := NewService(store)
 	svc.now = func() time.Time { return now }
@@ -773,13 +799,28 @@ func TestBackfillAwardsHistoricalProgress(t *testing.T) {
 	if err := svc.Backfill(context.Background()); err != nil {
 		t.Fatalf("Backfill() error = %v", err)
 	}
-	if store.xp[userID] != XPValidMatch+XPWin+2*XPAchievement {
-		t.Errorf("xp = %d, want match, win, and two achievement awards", store.xp[userID])
+	if store.xp[userID] != 5*(XPValidMatch+XPWin)+3*XPAchievement {
+		t.Errorf("xp = %d, want match/win and three achievement awards", store.xp[userID])
 	}
-	if store.unlocked[userID]["first_match"].IsZero() || store.unlocked[userID]["first_win"].IsZero() {
-		t.Errorf("unlocks = %v", store.unlocked[userID])
+	if at := store.unlocked[userID]["first_match"]; !at.Equal(validAts[0]) {
+		t.Errorf("first_match unlock timestamp = %v, want %v", at, validAts[0])
 	}
-	if at := store.unlocked[userID]["first_match"]; !at.Equal(validAt) {
-		t.Errorf("backfill unlock timestamp = %v, want valid_at %v", at, validAt)
+	if at := store.unlocked[userID]["first_win"]; !at.Equal(validAts[0]) {
+		t.Errorf("first_win unlock timestamp = %v, want %v", at, validAts[0])
 	}
+	if at := store.unlocked[userID]["on_fire"]; !at.Equal(validAts[4]) {
+		t.Errorf("on_fire unlock timestamp = %v, want %v", at, validAts[4])
+	}
+	if _, ok := store.unlocked[userID]["regular"]; ok {
+		t.Errorf("regular unlocked with only 5 matches")
+	}
+}
+
+func findGain(gains []Gain, sourceType string) (Gain, bool) {
+	for _, gain := range gains {
+		if gain.SourceType == sourceType {
+			return gain, true
+		}
+	}
+	return Gain{}, false
 }

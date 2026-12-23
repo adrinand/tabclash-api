@@ -29,6 +29,7 @@ type Store interface {
 	ListAchievementsBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]AchievementUnlock, error)
 	RecordAchievementUnlock(ctx context.Context, userID uuid.UUID, code string, now time.Time) (bool, error)
 	ListAccountMatches(ctx context.Context, userID uuid.UUID) ([]AccountMatch, error)
+	ListAccountMatchesUntil(ctx context.Context, userID uuid.UUID, until time.Time) ([]AccountMatch, error)
 	AwardXP(ctx context.Context, userID uuid.UUID, amount int, sourceType, sourceKey string, createdAt time.Time) (bool, error)
 	SumXP(ctx context.Context, userID uuid.UUID) (int, error)
 	SumXPEarnedBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) (int, error)
@@ -43,7 +44,6 @@ type Store interface {
 	GetMatchRivalryContext(ctx context.Context, matchID, userID uuid.UUID) (groupID uuid.UUID, sport, format string, participant bool, err error)
 	ListValidMatchIDs(ctx context.Context) ([]uuid.UUID, error)
 	ListExplicitConfirmations(ctx context.Context) ([]ConfirmationRef, error)
-	ListActiveUserIDs(ctx context.Context) ([]uuid.UUID, error)
 }
 
 // Service implements engagement reads and job-driven unlocks.
@@ -788,16 +788,6 @@ func (s *Service) Backfill(ctx context.Context) error {
 			return err
 		}
 	}
-	users, err := s.store.ListActiveUserIDs(ctx)
-	if err != nil {
-		return err
-	}
-	at := s.now().UTC()
-	for _, userID := range users {
-		if err := s.evaluateAchievements(ctx, userID, at); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -810,7 +800,7 @@ func (s *Service) evaluateAchievements(ctx context.Context, userID uuid.UUID, at
 	if err != nil {
 		return err
 	}
-	history, err := s.store.ListAccountMatches(ctx, userID)
+	history, err := s.store.ListAccountMatchesUntil(ctx, userID, at)
 	if err != nil {
 		return err
 	}

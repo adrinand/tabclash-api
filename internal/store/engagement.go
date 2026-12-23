@@ -230,8 +230,19 @@ func (s *EngagementStore) RecordAchievementUnlock(ctx context.Context, userID uu
 // ListAccountMatches returns the player's valid matches in canonical
 // submitted_at order with win and explicit-confirmation information.
 func (s *EngagementStore) ListAccountMatches(ctx context.Context, userID uuid.UUID) ([]engagement.AccountMatch, error) {
+	return s.listAccountMatches(ctx, userID, nil)
+}
+
+// ListAccountMatchesUntil returns valid matches agreed no later than until in
+// canonical submitted_at order.
+func (s *EngagementStore) ListAccountMatchesUntil(ctx context.Context, userID uuid.UUID, until time.Time) ([]engagement.AccountMatch, error) {
+	return s.listAccountMatches(ctx, userID, &until)
+}
+
+func (s *EngagementStore) listAccountMatches(ctx context.Context, userID uuid.UUID, until *time.Time) ([]engagement.AccountMatch, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT m.id, COALESCE(m.submitted_at, m.valid_at, m.created_at),
+			COALESCE(m.valid_at, m.created_at),
 			COALESCE(m.score::text, '{}'), me.side, m.confirmed_by,
 			EXISTS (
 				SELECT 1 FROM match_participants sub
@@ -241,8 +252,9 @@ func (s *EngagementStore) ListAccountMatches(ctx context.Context, userID uuid.UU
 		FROM matches m
 		JOIN match_participants me ON me.match_id = m.id AND me.user_id = $1
 		WHERE m.state = 'valid'
+			AND ($2::timestamptz IS NULL OR COALESCE(m.valid_at, m.created_at) <= $2)
 		ORDER BY COALESCE(m.submitted_at, m.valid_at, m.created_at), m.id
-	`, userID)
+	`, userID, nullableTime(until))
 	if err != nil {
 		return nil, err
 	}
@@ -256,12 +268,14 @@ func (s *EngagementStore) ListAccountMatches(ctx context.Context, userID uuid.UU
 			confirmedBy       pgtype.UUID
 			opposingSubmitter bool
 			submittedAt       time.Time
+			validAt           time.Time
 		)
-		if err := rows.Scan(&row.MatchID, &submittedAt, &scoreText, &side, &confirmedBy, &opposingSubmitter); err != nil {
+		if err := rows.Scan(&row.MatchID, &submittedAt, &validAt, &scoreText, &side, &confirmedBy, &opposingSubmitter); err != nil {
 			return nil, err
 		}
 		final := parseFinalScore(scoreText)
 		row.SubmittedAt = submittedAt.UTC()
+		row.ValidAt = validAt.UTC()
 		row.Won = sideWon(side, final)
 		row.ConfirmedOpposing = confirmedBy.Valid && uuid.UUID(confirmedBy.Bytes) == userID && opposingSubmitter
 		result = append(result, row)
@@ -647,11 +661,12 @@ func (s *EngagementStore) GetMatchRivalryContext(ctx context.Context, matchID, u
 	return groupID, sport, format, participant, nil
 }
 
-// ListValidMatchIDs lists all valid matches for backfill processing.
+// ListValidMatchIDs lists all valid matches for backfill processing in
+// agreement order.
 func (s *EngagementStore) ListValidMatchIDs(ctx context.Context) ([]uuid.UUID, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id FROM matches WHERE state = 'valid'
-		ORDER BY COALESCE(submitted_at, valid_at, created_at), id
+		ORDER BY COALESCE(valid_at, created_at), id
 	`)
 	if err != nil {
 		return nil, err
@@ -669,13 +684,13 @@ func (s *EngagementStore) ListValidMatchIDs(ctx context.Context) ([]uuid.UUID, e
 }
 
 // ListExplicitConfirmations lists explicit opposing confirmations on valid
-// matches for backfill processing.
+// matches for backfill processing in agreement order.
 func (s *EngagementStore) ListExplicitConfirmations(ctx context.Context) ([]engagement.ConfirmationRef, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT id, confirmed_by
 		FROM matches
 		WHERE state = 'valid' AND confirmed_by IS NOT NULL
-		ORDER BY COALESCE(submitted_at, valid_at, created_at), id
+		ORDER BY COALESCE(valid_at, created_at), id
 	`)
 	if err != nil {
 		return nil, err
@@ -690,24 +705,4 @@ func (s *EngagementStore) ListExplicitConfirmations(ctx context.Context) ([]enga
 		refs = append(refs, ref)
 	}
 	return refs, rows.Err()
-}
-
-// ListActiveUserIDs lists all non-deleted users for achievement backfill.
-func (s *EngagementStore) ListActiveUserIDs(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := s.db.Query(ctx, `
-		SELECT id FROM users WHERE deleted_at IS NULL ORDER BY id
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	ids := make([]uuid.UUID, 0)
-	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
 }
