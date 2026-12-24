@@ -1,17 +1,14 @@
-// Package matches implements match lobbies, share links, joining, listing, and
-// result submission. Authorization decisions come from the shared policy
-// service.
+// Package matches implements group match lobbies, verification, disputes, and
+// admin resolution using the shared policy service.
 package matches
 
 import (
-	"context"
 	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service/groups"
-	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
 const (
@@ -24,8 +21,8 @@ const (
 	StateOpen     = "open"
 	StateExpired  = "expired"
 	StatePending  = "pending"
-	StateValid    = "valid"
 	StateDisputed = "disputed"
+	StateValid    = "valid"
 	StateVoided   = "voided"
 
 	SideA = "A"
@@ -33,11 +30,30 @@ const (
 
 	DefaultListLimit = 20
 	MaxListLimit     = 100
+
+	// Global minimum durations measured from the latest lobby join.
+	MinFoosballDuration    = 60 * time.Second
+	MinTableTennisDuration = 120 * time.Second
+
+	DefaultReminderAfter     = 6 * time.Hour
+	DefaultExpiryAfter       = 72 * time.Hour
+	DefaultAutoValidateAfter = 24 * time.Hour
+	DisputeStatusOpen        = "open"
+	DisputeStatusResolved    = "resolved"
+	DisputeResolutionValid   = "valid"
+	DisputeResolutionVoided  = "voided"
 )
 
-// Score is a match result. Final is the points for best-of-1 matches, and the
-// games won per side for longer series. Games holds per-game points only for
-// best-of-N series with best_of > 1.
+// Timings configures open-match reminder/expiry and pending auto-validation
+// deadlines. Non-positive durations use the defaults.
+type Timings struct {
+	ReminderAfter     time.Duration
+	ExpiryAfter       time.Duration
+	AutoValidateAfter time.Duration
+}
+
+// Score is a match result: Final contains games won per side and Games holds
+// per-game points when best_of > 1.
 type Score struct {
 	Final []int   `json:"final"`
 	Games [][]int `json:"games,omitempty"`
@@ -53,24 +69,31 @@ type Participant struct {
 	GroupMemberAtPlay bool       `json:"-"`
 }
 
-// Match is the list-item view of a match. Detail adds share state and events.
+// Match is the match view shared by list items, detail, and realtime
+// snapshots. Detail adds events, dispute state and an optional private
+// head-to-head snippet.
 type Match struct {
-	ID              uuid.UUID     `json:"id"`
-	GroupID         *uuid.UUID    `json:"group_id"`
-	CreatedBy       uuid.UUID     `json:"created_by"`
-	SubmittedBy     *uuid.UUID    `json:"-"`
-	Sport           string        `json:"sport"`
-	Format          string        `json:"format"`
-	State           string        `json:"state"`
-	BestOf          int           `json:"best_of"`
-	Score           *Score        `json:"score"`
-	GeneralExcluded bool          `json:"general_excluded"`
-	CreatedAt       time.Time     `json:"created_at"`
-	SubmittedAt     *time.Time    `json:"submitted_at"`
-	ValidAt         *time.Time    `json:"valid_at"`
-	ShareToken      string        `json:"-"`
-	Participants    []Participant `json:"participants"`
-	OpenSlots       []string      `json:"open_slots"`
+	ID             uuid.UUID     `json:"id"`
+	GroupID        uuid.UUID     `json:"group_id"`
+	CreatedBy      uuid.UUID     `json:"created_by"`
+	SubmittedBy    *uuid.UUID    `json:"submitted_by"`
+	Sport          string        `json:"sport"`
+	Format         string        `json:"format"`
+	State          string        `json:"state"`
+	BestOf         int           `json:"best_of"`
+	Score          *Score        `json:"score"`
+	Friendly       bool          `json:"friendly"`
+	ConfirmedBy    *uuid.UUID    `json:"confirmed_by,omitempty"`
+	ConfirmedAt    *time.Time    `json:"confirmed_at,omitempty"`
+	HasOpenDispute bool          `json:"has_open_dispute"`
+	Revision       int64         `json:"revision"`
+	CreatedAt      time.Time     `json:"created_at"`
+	SubmittedAt    *time.Time    `json:"submitted_at"`
+	ValidAt        *time.Time    `json:"valid_at"`
+	ReminderAt     time.Time     `json:"-"`
+	ExpiryAt       time.Time     `json:"-"`
+	Participants   []Participant `json:"participants"`
+	OpenSlots      []string      `json:"open_slots"`
 }
 
 // Event is one entry in a match's timeline.
@@ -82,49 +105,106 @@ type Event struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
-// Share is a match's share link state.
-type Share struct {
-	Token string `json:"token"`
-	URL   string `json:"url"`
+// Dispute records why a pending result entered the disputed state and how the
+// group owner/admin resolved it.
+type Dispute struct {
+	ID         uuid.UUID  `json:"id"`
+	MatchID    uuid.UUID  `json:"match_id"`
+	OpenedBy   uuid.UUID  `json:"opened_by"`
+	Reason     string     `json:"reason"`
+	Status     string     `json:"status"`
+	Resolution *string    `json:"resolution"`
+	ResolvedBy *uuid.UUID `json:"resolved_by"`
+	ResolvedAt *time.Time `json:"resolved_at"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
-// ShareResponse is returned by the share endpoint.
-type ShareResponse struct {
-	Token     string   `json:"token"`
-	URL       string   `json:"url"`
-	OpenSlots []string `json:"open_slots"`
+// RivalryOpponent is one opponent line in a match's private head-to-head
+// snippet.
+type RivalryOpponent struct {
+	UserID   uuid.UUID `json:"user_id"`
+	Name     string    `json:"name"`
+	Meetings int       `json:"meetings"`
+	Wins     int       `json:"wins"`
+	Losses   int       `json:"losses"`
 }
 
-// MatchDetail is a match with its share link and event timeline.
+// HeadToHeadSnippet is the participant's private rivalry summary for a match's
+// group, sport, and format.
+type HeadToHeadSnippet struct {
+	GroupID   uuid.UUID         `json:"group_id"`
+	Sport     string            `json:"sport"`
+	Format    string            `json:"format"`
+	Opponents []RivalryOpponent `json:"opponents"`
+}
+
+// MatchDetail is a match with its event timeline and optional private or
+// dispute state.
 type MatchDetail struct {
 	Match
-	Share  Share   `json:"share"`
-	Events []Event `json:"events"`
+	Events      []Event            `json:"events"`
+	OpenDispute *Dispute           `json:"open_dispute"`
+	HeadToHead  *HeadToHeadSnippet `json:"head_to_head,omitempty"`
 }
 
-// GroupPreview is the group shown on a public match preview.
-type GroupPreview struct {
-	ID   uuid.UUID `json:"id"`
-	Name string    `json:"name"`
+// MutationResult reports whether a store transaction changed match detail and
+// the resulting revision and state.
+type MutationResult struct {
+	Changed  bool
+	Revision int64
+	State    string
 }
 
-// PreviewParticipant is one participant on a public match preview.
-type PreviewParticipant struct {
+// Snapshot is the shared compact live match payload pushed over SSE and
+// Valkey. Match is null when the post-commit snapshot could not be built and
+// clients should refetch once.
+type Snapshot struct {
+	MatchID  uuid.UUID     `json:"match_id"`
+	State    string        `json:"state"`
+	Revision int64         `json:"revision"`
+	Match    *CompactMatch `json:"match"`
+}
+
+// CompactMatch is the viewer-independent live subset of a match detail.
+type CompactMatch struct {
+	Score          *Score               `json:"score"`
+	SubmittedBy    *uuid.UUID           `json:"submitted_by"`
+	SubmittedAt    *time.Time           `json:"submitted_at"`
+	Participants   []CompactParticipant `json:"participants"`
+	OpenSlots      []string             `json:"open_slots"`
+	HasOpenDispute bool                 `json:"has_open_dispute"`
+	Events         []CompactEvent       `json:"events"`
+}
+
+// CompactParticipant is a live participant without avatar or acceptance time.
+type CompactParticipant struct {
 	UserID uuid.UUID `json:"user_id"`
 	Name   string    `json:"name"`
-	Avatar *string   `json:"avatar"`
 	Side   string    `json:"side"`
 }
 
-// Preview is the public view of a shared match.
-type Preview struct {
-	Sport        string               `json:"sport"`
-	Format       string               `json:"format"`
-	BestOf       int                  `json:"best_of"`
-	State        string               `json:"state"`
-	Group        *GroupPreview        `json:"group"`
-	Participants []PreviewParticipant `json:"participants"`
-	OpenSlots    []string             `json:"open_slots"`
+// CompactEvent is a live timeline event without payload data.
+type CompactEvent struct {
+	ID        uuid.UUID  `json:"id"`
+	Type      string     `json:"type"`
+	ActorID   *uuid.UUID `json:"actor_id"`
+	CreatedAt time.Time  `json:"created_at"`
+}
+
+// StreamUpdate is one SSE-ready snapshot with shared serialized JSON so each
+// API replica serializes a snapshot once for all local subscribers.
+type StreamUpdate struct {
+	State    string
+	Revision int64
+	JSON     []byte
+}
+
+// MatchStream is one accepted authenticated match subscription. Initial is
+// sent before any Updates.
+type MatchStream struct {
+	Initial     StreamUpdate
+	Updates     <-chan StreamUpdate
+	Unsubscribe func()
 }
 
 // MatchPage is a cursor-paginated match list.
@@ -135,9 +215,10 @@ type MatchPage struct {
 
 // CreateInput is the create-match request body.
 type CreateInput struct {
-	Sport  string `json:"sport"`
-	Format string `json:"format"`
-	BestOf *int   `json:"best_of"`
+	Sport    string `json:"sport"`
+	Format   string `json:"format"`
+	BestOf   *int   `json:"best_of"`
+	Friendly bool   `json:"friendly"`
 }
 
 // ListParams holds pagination and group-list filters.
@@ -158,7 +239,7 @@ type ResultInput struct {
 	GamesPresent bool
 }
 
-// ResultMatch is the compact match state returned after result submission.
+// ResultMatch is the compact match state returned after result actions.
 type ResultMatch struct {
 	ID    uuid.UUID `json:"id"`
 	State string    `json:"state"`
@@ -168,10 +249,34 @@ type ResultMatch struct {
 // rating engine; until then responses carry null for this field.
 type ResultPreview struct{}
 
-// ResultResponse is returned by the result submission endpoint.
+// ResultResponse is returned by result submission and verification actions.
 type ResultResponse struct {
 	Match   ResultMatch    `json:"match"`
 	Preview *ResultPreview `json:"preview"`
+}
+
+// DisputeInput is the optional body of a dispute action.
+type DisputeInput struct {
+	Reason string `json:"reason"`
+}
+
+// DisputeResponse is returned when opening a dispute flag.
+type DisputeResponse struct {
+	Match   ResultMatch `json:"match"`
+	Dispute Dispute     `json:"dispute"`
+}
+
+// ResolveInput is the resolve endpoint body. Resolution is `valid` or
+// `voided` (also accepting common aliases).
+type ResolveInput struct {
+	Resolution string `json:"resolution"`
+}
+
+// EditInput is the admin edit endpoint body. At least one of score or state
+// must be set. Score uses the same shape as result submission.
+type EditInput struct {
+	Score *ResultInput
+	State *string
 }
 
 // GroupContext is the group data matches needs: the group's name and settings.
@@ -192,21 +297,6 @@ type ListQuery struct {
 	Player     *uuid.UUID
 }
 
-// Update status values. An empty status is a normal lobby update; the score
-// submission status is terminal and closes the stream.
-const (
-	UpdateStatusScoreSubmitted = "score_submitted"
-)
-
-// Update is a lightweight realtime signal published for a match. It carries
-// only the match id, state, and optional terminal status; clients refetch the
-// REST detail or preview.
-type Update struct {
-	MatchID uuid.UUID `json:"match_id"`
-	State   string    `json:"state"`
-	Status  string    `json:"status,omitempty"`
-}
-
 // JoinInput is the atomic join request passed to the store.
 type JoinInput struct {
 	MatchID    uuid.UUID
@@ -218,42 +308,52 @@ type JoinInput struct {
 
 // ResultTransition is the atomic result submission passed to the store.
 type ResultTransition struct {
+	MatchID        uuid.UUID
+	UserID         uuid.UUID
+	Score          Score
+	SubmittedAt    time.Time
+	EventID        uuid.UUID
+	AutoValidateAt time.Time
+}
+
+// ConfirmTransition is the atomic confirmation passed to the store.
+type ConfirmTransition struct {
 	MatchID     uuid.UUID
 	UserID      uuid.UUID
-	Score       Score
-	SubmittedAt time.Time
+	ConfirmedAt time.Time
 	EventID     uuid.UUID
+	Friendly    bool
 }
 
-// Store persists matches, participants, and events. It is consumed by Service.
-type Store interface {
-	GetGroupContext(ctx context.Context, groupID uuid.UUID) (GroupContext, error)
-	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
-	CreateMatch(ctx context.Context, match Match, creator Participant, event Event) error
-	GetMatch(ctx context.Context, matchID uuid.UUID) (Match, error)
-	GetMatchByShareToken(ctx context.Context, shareToken string) (Match, error)
-	ListParticipants(ctx context.Context, matchIDs []uuid.UUID) (map[uuid.UUID][]Participant, error)
-	ListEvents(ctx context.Context, matchID uuid.UUID) ([]Event, error)
-	ListGroupMatches(ctx context.Context, groupID uuid.UUID, query ListQuery) ([]Match, error)
-	ListUserMatches(ctx context.Context, userID uuid.UUID, query ListQuery) ([]Match, error)
-	RotateShareToken(ctx context.Context, matchID uuid.UUID, token string) (string, error)
-	JoinMatch(ctx context.Context, input JoinInput) error
-	MarkResultPending(ctx context.Context, input ResultTransition) error
+// DisputeTransition is the atomic dispute flag creation passed to the store.
+type DisputeTransition struct {
+	MatchID   uuid.UUID
+	UserID    uuid.UUID
+	Reason    string
+	CreatedAt time.Time
+	EventID   uuid.UUID
+	DisputeID uuid.UUID
 }
 
-// PolicyService is the authorization behavior consumed by match services.
-type PolicyService interface {
-	CanCreateMatch(actorID, groupID uuid.UUID, membership *policy.Membership, creationPolicy policy.MatchCreationPolicy) policy.Decision
-	CanCreateGeneralMatch(actor policy.Actor) policy.Decision
-	CanViewGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
-	CanViewMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
-	CanShareMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
-	CanJoinSharedMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
-	CanSubmitResult(actorID uuid.UUID, match policy.Match) policy.Decision
+// ResolveTransition is the atomic admin dispute resolution passed to the store.
+type ResolveTransition struct {
+	MatchID    uuid.UUID
+	ActorID    uuid.UUID
+	Resolution string
+	Now        time.Time
+	EventID    uuid.UUID
+	AuditID    uuid.UUID
+	Friendly   bool
 }
 
-// GroupRules is the group-settings behavior consumed by match creation.
-type GroupRules interface {
-	NormalizeSettings(settings groups.GroupSettings) groups.GroupSettings
-	ValidateBestOf(sport string, value int) error
+// EditTransition is the atomic admin score/state edit passed to the store.
+type EditTransition struct {
+	MatchID  uuid.UUID
+	ActorID  uuid.UUID
+	Score    *Score
+	State    *string
+	Now      time.Time
+	EventID  uuid.UUID
+	AuditID  uuid.UUID
+	Friendly bool
 }

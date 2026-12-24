@@ -14,6 +14,7 @@ func envMap(values map[string]string) func(string) string {
 func TestLoadDefaults(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL": "postgres://user:pass@localhost:5432/tabclash",
+		"VALKEY_URL":   "redis://localhost:6379/0",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -21,6 +22,12 @@ func TestLoadDefaults(t *testing.T) {
 
 	if cfg.DatabaseURL != "postgres://user:pass@localhost:5432/tabclash" {
 		t.Errorf("DatabaseURL = %q", cfg.DatabaseURL)
+	}
+	if cfg.ValkeyURL != "redis://localhost:6379/0" {
+		t.Errorf("ValkeyURL = %q", cfg.ValkeyURL)
+	}
+	if cfg.MaxMatchStreams != DefaultMaxMatchStreams || cfg.MaxUserStreams != DefaultMaxUserStreams {
+		t.Errorf("stream caps = %d/%d, want %d/%d", cfg.MaxMatchStreams, cfg.MaxUserStreams, DefaultMaxMatchStreams, DefaultMaxUserStreams)
 	}
 	if cfg.Port != DefaultPort {
 		t.Errorf("Port = %d, want %d", cfg.Port, DefaultPort)
@@ -46,6 +53,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.PublicAppURL != DefaultPublicAppURL {
 		t.Errorf("PublicAppURL = %q, want %q", cfg.PublicAppURL, DefaultPublicAppURL)
 	}
+	if cfg.JobPollInterval != DefaultJobPollInterval || cfg.JobLockTimeout != DefaultJobLockTimeout ||
+		cfg.JobMaxAttempts != DefaultJobMaxAttempts || cfg.JobRetryBackoff != DefaultJobRetryBackoff ||
+		cfg.MatchReminderAfter != DefaultMatchReminderAfter || cfg.MatchExpiryAfter != DefaultMatchExpiryAfter ||
+		cfg.ResultAutoValidateAfter != DefaultResultAutoValidateAfter {
+		t.Errorf("job/timing defaults = %+v", cfg)
+	}
 	if cfg.Addr() != ":8080" {
 		t.Errorf("Addr() = %q, want :8080", cfg.Addr())
 	}
@@ -65,20 +78,36 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
-		"DATABASE_URL":             "postgres://localhost/tabclash",
-		"PORT":                     "9090",
-		"ENV":                      "prod",
-		"LOG_LEVEL":                "debug",
-		"REQUEST_TIMEOUT":          "5s",
-		"SHUTDOWN_TIMEOUT":         "20s",
-		"SESSION_TTL":              "48h",
-		"SESSION_REFRESH_INTERVAL": "30m",
-		"PUBLIC_APP_URL":           "https://app.tabclash.party/",
+		"DATABASE_URL":               "postgres://localhost/tabclash",
+		"PORT":                       "9090",
+		"ENV":                        "prod",
+		"LOG_LEVEL":                  "debug",
+		"REQUEST_TIMEOUT":            "5s",
+		"SHUTDOWN_TIMEOUT":           "20s",
+		"SESSION_TTL":                "48h",
+		"SESSION_REFRESH_INTERVAL":   "30m",
+		"PUBLIC_APP_URL":             "https://app.tabclash.party/",
+		"JOB_POLL_INTERVAL":          "2s",
+		"JOB_LOCK_TIMEOUT":           "2m",
+		"JOB_MAX_ATTEMPTS":           "5",
+		"JOB_RETRY_BACKOFF":          "15s",
+		"MATCH_REMINDER_AFTER":       "3h",
+		"MATCH_EXPIRY_AFTER":         "48h",
+		"RESULT_AUTO_VALIDATE_AFTER": "12h",
+		"VALKEY_URL":                 "rediss://cache.example:6380/2",
+		"SSE_MAX_STREAMS_PER_MATCH":  "20",
+		"SSE_MAX_STREAMS_PER_USER":   "4",
 	}))
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
 
+	if cfg.ValkeyURL != "rediss://cache.example:6380/2" {
+		t.Errorf("ValkeyURL = %q, want override", cfg.ValkeyURL)
+	}
+	if cfg.MaxMatchStreams != 20 || cfg.MaxUserStreams != 4 {
+		t.Errorf("stream caps = %d/%d, want 20/4", cfg.MaxMatchStreams, cfg.MaxUserStreams)
+	}
 	if cfg.PublicAppURL != "https://app.tabclash.party" {
 		t.Errorf("PublicAppURL = %q, want trimmed override URL", cfg.PublicAppURL)
 	}
@@ -106,17 +135,28 @@ func TestLoadOverrides(t *testing.T) {
 	if cfg.Addr() != ":9090" {
 		t.Errorf("Addr() = %q, want :9090", cfg.Addr())
 	}
+	if cfg.JobPollInterval != 2*time.Second || cfg.JobLockTimeout != 2*time.Minute ||
+		cfg.JobMaxAttempts != 5 || cfg.JobRetryBackoff != 15*time.Second ||
+		cfg.MatchReminderAfter != 3*time.Hour || cfg.MatchExpiryAfter != 48*time.Hour ||
+		cfg.ResultAutoValidateAfter != 12*time.Hour {
+		t.Errorf("job/timing overrides = %+v", cfg)
+	}
 }
 
 func TestLoadRejectsInvalidValues(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
-		"PORT":                     "abc",
-		"ENV":                      "staging",
-		"LOG_LEVEL":                "verbose",
-		"REQUEST_TIMEOUT":          "soon",
-		"SHUTDOWN_TIMEOUT":         "-1s",
-		"SESSION_TTL":              "nope",
-		"SESSION_REFRESH_INTERVAL": "0s",
+		"PORT":                      "abc",
+		"ENV":                       "staging",
+		"LOG_LEVEL":                 "verbose",
+		"REQUEST_TIMEOUT":           "soon",
+		"SHUTDOWN_TIMEOUT":          "-1s",
+		"SESSION_TTL":               "nope",
+		"SESSION_REFRESH_INTERVAL":  "0s",
+		"JOB_POLL_INTERVAL":         "nope",
+		"JOB_MAX_ATTEMPTS":          "0",
+		"MATCH_REMINDER_AFTER":      "-1h",
+		"SSE_MAX_STREAMS_PER_MATCH": "0",
+		"SSE_MAX_STREAMS_PER_USER":  "many",
 	}))
 	if err == nil {
 		t.Fatal("Load() error = nil, want invalid configuration error")
@@ -132,6 +172,11 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"SHUTDOWN_TIMEOUT must be positive",
 		"SESSION_TTL must be a duration",
 		"SESSION_REFRESH_INTERVAL must be positive",
+		"JOB_POLL_INTERVAL must be a duration",
+		"JOB_MAX_ATTEMPTS must be a positive integer",
+		"MATCH_REMINDER_AFTER must be positive",
+		"SSE_MAX_STREAMS_PER_MATCH must be a positive integer",
+		"SSE_MAX_STREAMS_PER_USER must be a positive integer",
 	} {
 		if !strings.Contains(message, fragment) {
 			t.Errorf("error %q does not contain %q", message, fragment)
@@ -142,6 +187,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 func TestLoadRejectsPortOutOfRange(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL": "postgres://localhost/tabclash",
+		"VALKEY_URL":   "redis://localhost:6379/0",
 		"PORT":         "70000",
 	}))
 	if err == nil || !strings.Contains(err.Error(), "PORT must be between 1 and 65535") {
@@ -152,6 +198,7 @@ func TestLoadRejectsPortOutOfRange(t *testing.T) {
 func TestLoadGoogleOIDCConfig(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"VALKEY_URL":           "redis://localhost:6379/0",
 		"PUBLIC_APP_URL":       "http://localhost:5173",
 		"GOOGLE_ISSUER_URL":    "https://issuer.example.com",
 		"GOOGLE_CLIENT_ID":     "google-client",
@@ -175,6 +222,7 @@ func TestLoadGoogleOIDCConfig(t *testing.T) {
 func TestLoadGoogleOIDCDefaultsRedirect(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"VALKEY_URL":           "redis://localhost:6379/0",
 		"GOOGLE_CLIENT_ID":     "google-client",
 		"GOOGLE_CLIENT_SECRET": "google-secret",
 	}))
@@ -190,6 +238,7 @@ func TestLoadGoogleOIDCDefaultsRedirect(t *testing.T) {
 func TestLoadSlackOIDCConfig(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"VALKEY_URL":          "redis://localhost:6379/0",
 		"PUBLIC_APP_URL":      "http://localhost:5173",
 		"SLACK_ISSUER_URL":    "https://slack-issuer.example.com",
 		"SLACK_CLIENT_ID":     "slack-client",
@@ -213,6 +262,7 @@ func TestLoadSlackOIDCConfig(t *testing.T) {
 func TestLoadSlackOIDCDefaults(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"VALKEY_URL":          "redis://localhost:6379/0",
 		"SLACK_CLIENT_ID":     "slack-client",
 		"SLACK_CLIENT_SECRET": "slack-secret",
 	}))
@@ -228,6 +278,7 @@ func TestLoadSlackOIDCDefaults(t *testing.T) {
 func TestLoadOIDCRedirectsFromPublicAppURLInProduction(t *testing.T) {
 	cfg, err := Load(envMap(map[string]string{
 		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"VALKEY_URL":           "redis://localhost:6379/0",
 		"ENV":                  "prod",
 		"PUBLIC_APP_URL":       "https://tabclash.example.com/",
 		"GOOGLE_CLIENT_ID":     "google-client",
@@ -247,6 +298,7 @@ func TestLoadOIDCRedirectsFromPublicAppURLInProduction(t *testing.T) {
 func TestLoadRejectsHTTPPublicAppURLInProduction(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL":         "postgres://localhost/tabclash",
+		"VALKEY_URL":           "redis://localhost:6379/0",
 		"ENV":                  "prod",
 		"PUBLIC_APP_URL":       "http://localhost:5173",
 		"GOOGLE_CLIENT_ID":     "google-client",
@@ -260,6 +312,7 @@ func TestLoadRejectsHTTPPublicAppURLInProduction(t *testing.T) {
 func TestLoadRejectsIncompleteSlackOIDCConfig(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL":        "postgres://localhost/tabclash",
+		"VALKEY_URL":          "redis://localhost:6379/0",
 		"SLACK_CLIENT_SECRET": "slack-secret",
 	}))
 	if err == nil {
@@ -273,6 +326,7 @@ func TestLoadRejectsIncompleteSlackOIDCConfig(t *testing.T) {
 func TestLoadRejectsIncompleteGoogleOIDCConfig(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL":     "postgres://localhost/tabclash",
+		"VALKEY_URL":       "redis://localhost:6379/0",
 		"GOOGLE_CLIENT_ID": "google-client",
 	}))
 	if err == nil {
@@ -294,6 +348,7 @@ func TestLoadRejectsInvalidPublicAppURL(t *testing.T) {
 	} {
 		_, err := Load(envMap(map[string]string{
 			"DATABASE_URL":   "postgres://localhost/tabclash",
+			"VALKEY_URL":     "redis://localhost:6379/0",
 			"PUBLIC_APP_URL": raw,
 		}))
 		if err == nil || !strings.Contains(err.Error(), "PUBLIC_APP_URL must be an absolute http(s) URL") {
@@ -302,6 +357,7 @@ func TestLoadRejectsInvalidPublicAppURL(t *testing.T) {
 	}
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL":   "postgres://localhost/tabclash",
+		"VALKEY_URL":     "redis://localhost:6379/0",
 		"ENV":            "prod",
 		"PUBLIC_APP_URL": "http://tabclash.party",
 	}))
@@ -313,10 +369,20 @@ func TestLoadRejectsInvalidPublicAppURL(t *testing.T) {
 func TestLoadRejectsRefreshIntervalNotLessThanTTL(t *testing.T) {
 	_, err := Load(envMap(map[string]string{
 		"DATABASE_URL":             "postgres://localhost/tabclash",
+		"VALKEY_URL":               "redis://localhost:6379/0",
 		"SESSION_TTL":              "30m",
 		"SESSION_REFRESH_INTERVAL": "1h",
 	}))
 	if err == nil || !strings.Contains(err.Error(), "SESSION_REFRESH_INTERVAL must be less than SESSION_TTL") {
 		t.Fatalf("Load() error = %v, want refresh/TTL error", err)
+	}
+}
+
+func TestLoadRequiresValkeyURL(t *testing.T) {
+	_, err := Load(envMap(map[string]string{
+		"DATABASE_URL": "postgres://localhost/tabclash",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "VALKEY_URL is required") {
+		t.Fatalf("Load() error = %v, want VALKEY_URL required error", err)
 	}
 }

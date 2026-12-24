@@ -4,13 +4,16 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
@@ -26,19 +29,20 @@ type AccountsStore interface {
 	DeleteSession(ctx context.Context, id []byte) error
 	DeleteSessionsForUser(ctx context.Context, userID uuid.UUID) error
 	GetAccount(ctx context.Context, userID uuid.UUID) (User, []Identity, error)
-	UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) error
+	UpdateTimezone(ctx context.Context, userID uuid.UUID, timezone string) error
 	DeleteAccount(ctx context.Context, userID uuid.UUID, deletedAt time.Time, auditEventID uuid.UUID) error
-}
-
-// PlacementService is the placement progress behavior consumed by account
-// views.
-type PlacementService interface {
-	Progress(ctx context.Context, userID uuid.UUID) ([]placement.PlacementProgress, error)
 }
 
 // PolicyService is the authorization behavior consumed by auth services.
 type PolicyService interface {
 	CanDeleteOwnAccount(actorID, targetID uuid.UUID) policy.Decision
+}
+
+// StreamRevoker publishes targeted revocation control messages for live match
+// streams hosted on any API replica.
+type StreamRevoker interface {
+	RevokeSession(ctx context.Context, sessionID []byte)
+	RevokeUserSessions(ctx context.Context, userID uuid.UUID)
 }
 
 // SessionService is the session behavior consumed by OIDC sign-in.
@@ -50,21 +54,21 @@ type SessionService interface {
 // Service manages sessions and account operations.
 type Service struct {
 	accounts        AccountsStore
-	placement       PlacementService
 	policy          PolicyService
+	revoker         StreamRevoker
 	sessionTTL      time.Duration
 	refreshInterval time.Duration
 	now             func() time.Time
 	random          io.Reader
 }
 
-// NewService constructs a Service with its dependencies, session lifetime, and
-// sliding-refresh interval.
-func NewService(accounts AccountsStore, placement PlacementService, policyService PolicyService, sessionTTL, refreshInterval time.Duration) *Service {
+// NewService constructs a Service with its dependencies, session lifetime,
+// sliding-refresh interval, and live-stream revocation publisher.
+func NewService(accounts AccountsStore, policyService PolicyService, sessionTTL, refreshInterval time.Duration, revoker StreamRevoker) *Service {
 	return &Service{
 		accounts:        accounts,
-		placement:       placement,
 		policy:          policyService,
+		revoker:         revoker,
 		sessionTTL:      sessionTTL,
 		refreshInterval: refreshInterval,
 		now:             time.Now,
@@ -86,9 +90,8 @@ func (s *Service) CreateSession(ctx context.Context, userID uuid.UUID) (string, 
 	return rawToken, expiresAt, nil
 }
 
-// PrepareSession generates a raw session token, its stored hash, and expiry
-// without persisting the session. OIDC merge confirmation uses it to create the
-// session row in the same store transaction as the merge.
+// PrepareSession generates a raw session token, its hash, and expiry without
+// persisting the session.
 func (s *Service) PrepareSession(now time.Time) (rawToken string, id []byte, expiresAt time.Time, err error) {
 	rawToken, err = generateRawToken(s.random)
 	if err != nil {
@@ -126,52 +129,82 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (AuthState,
 	return state, nil
 }
 
-// Logout deletes one session.
+// SessionActive reports whether sessionID still resolves to a live account.
+func (s *Service) SessionActive(ctx context.Context, sessionID []byte) (bool, error) {
+	if len(sessionID) == 0 {
+		return false, nil
+	}
+	_, err := s.accounts.GetSessionUser(ctx, sessionID, s.now().UTC())
+	if err != nil {
+		if errors.Is(err, service.ErrUnauthenticated) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// Logout deletes one session and closes any streams bound to it.
 func (s *Service) Logout(ctx context.Context, sessionID []byte) error {
-	return s.accounts.DeleteSession(ctx, sessionID)
+	if err := s.accounts.DeleteSession(ctx, sessionID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeSession(ctx, sessionID)
+	}
+	return nil
 }
 
-// LogoutAll deletes every session for the user.
+// LogoutAll deletes every session for the user and closes their streams.
 func (s *Service) LogoutAll(ctx context.Context, userID uuid.UUID) error {
-	return s.accounts.DeleteSessionsForUser(ctx, userID)
+	if err := s.accounts.DeleteSessionsForUser(ctx, userID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeUserSessions(ctx, userID)
+	}
+	return nil
 }
 
-// Me loads the current user, linked identities, and placement progress.
+// Me loads the current user, linked identities, and display timezone.
 func (s *Service) Me(ctx context.Context, userID uuid.UUID) (Me, error) {
 	user, identities, err := s.accounts.GetAccount(ctx, userID)
 	if err != nil {
 		return Me{}, err
 	}
-	placement, err := s.placement.Progress(ctx, userID)
-	if err != nil {
-		return Me{}, err
-	}
 	return Me{
-		ID:                 user.ID,
-		Name:               user.Name,
-		Email:              user.Email,
-		Avatar:             user.Avatar,
-		Identities:         identities,
-		LeaderboardOptIn:   user.LeaderboardOptIn,
-		GeneralBoardStatus: user.GeneralBoardStatus,
-		IsPlatformAdmin:    user.IsPlatformAdmin,
-		Placement:          placement,
+		ID:         user.ID,
+		Name:       user.Name,
+		Email:      user.Email,
+		Avatar:     user.Avatar,
+		Identities: identities,
+		Timezone:   user.Timezone,
 	}, nil
 }
 
-// UpdateLeaderboardOptIn persists the opt-in flag without touching ratings
-// and returns the updated account view.
-func (s *Service) UpdateLeaderboardOptIn(ctx context.Context, userID uuid.UUID, optIn bool) (Me, error) {
-	if err := s.accounts.UpdateLeaderboardOptIn(ctx, userID, optIn); err != nil {
+// UpdateTimezone validates an IANA timezone name and persists it for weekly
+// streak and recap boundaries. An empty timezone falls back to UTC.
+func (s *Service) UpdateTimezone(ctx context.Context, userID uuid.UUID, timezone string) (Me, error) {
+	timezone = strings.TrimSpace(timezone)
+	if timezone == "" {
+		timezone = "UTC"
+	}
+	if len(timezone) > 100 || timezone == "Local" {
+		return Me{}, fmt.Errorf("%w: invalid timezone", service.ErrValidation)
+	}
+	location, err := time.LoadLocation(timezone)
+	if err != nil || location == nil {
+		return Me{}, fmt.Errorf("%w: invalid timezone", service.ErrValidation)
+	}
+	timezone = location.String()
+	if err := s.accounts.UpdateTimezone(ctx, userID, timezone); err != nil {
 		return Me{}, err
 	}
 	return s.Me(ctx, userID)
 }
 
-// DeleteAccount anonymizes the user's own account after a fresh
-// re-authentication check. The explicit confirmation step lives in the client
-// UI, matching the no-body DELETE contract. The session must have been created
-// by a recent sign-in.
+// DeleteAccount anonymizes the account after a fresh re-authentication check;
+// the session must have been created by a recent sign-in.
 func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCreatedAt time.Time) error {
 	if err := service.PolicyError(s.policy.CanDeleteOwnAccount(userID, userID)); err != nil {
 		return err
@@ -184,5 +217,11 @@ func (s *Service) DeleteAccount(ctx context.Context, userID uuid.UUID, sessionCr
 	if err != nil {
 		return err
 	}
-	return s.accounts.DeleteAccount(ctx, userID, now, auditEventID)
+	if err := s.accounts.DeleteAccount(ctx, userID, now, auditEventID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeUserSessions(ctx, userID)
+	}
+	return nil
 }

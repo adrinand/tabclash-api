@@ -1,7 +1,6 @@
 package matches
 
 import (
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -13,19 +12,9 @@ import (
 	"github.com/adrinand/tabclash-api/internal/service/groups"
 )
 
-const shareTokenBytes = 32
-
 type cursorPayload struct {
 	CreatedAt time.Time `json:"created_at"`
 	ID        uuid.UUID `json:"id"`
-}
-
-func newShareToken() (string, error) {
-	buf := make([]byte, shareTokenBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
 func encodeCursor(match Match) string {
@@ -63,7 +52,7 @@ func validateListFilters(params ListParams) error {
 		return fmt.Errorf("%w: unknown format %q", service.ErrValidation, params.Format)
 	}
 	switch params.State {
-	case "", StateOpen, StateExpired, StatePending, StateValid, StateDisputed, StateVoided:
+	case "", StateOpen, StateExpired, StatePending, StateDisputed, StateValid, StateVoided:
 	default:
 		return fmt.Errorf("%w: unknown state %q", service.ErrValidation, params.State)
 	}
@@ -71,8 +60,7 @@ func validateListFilters(params ListParams) error {
 }
 
 // resolveBestOf validates sport, format, and the concrete best_of snapshot.
-// group is nil for a general match; otherwise the sport must be enabled and a
-// fixed group format must be used.
+// The sport must be enabled and a fixed group format must be used.
 func (s *Service) resolveBestOf(sport, format string, requested *int, group *groups.GroupSettings) (int, error) {
 	if sport != SportFoosball && sport != SportTableTennis {
 		return 0, fmt.Errorf("%w: unknown sport %q", service.ErrValidation, sport)
@@ -82,13 +70,7 @@ func (s *Service) resolveBestOf(sport, format string, requested *int, group *gro
 	}
 
 	if group == nil {
-		if requested == nil {
-			return 1, nil
-		}
-		if err := s.groupRules.ValidateBestOf(sport, *requested); err != nil {
-			return 0, err
-		}
-		return *requested, nil
+		return 0, fmt.Errorf("%w: group is required", service.ErrValidation)
 	}
 
 	settings, ok := group.Sports[sport]

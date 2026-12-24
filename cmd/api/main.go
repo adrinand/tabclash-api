@@ -12,12 +12,15 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/config"
 	"github.com/adrinand/tabclash-api/internal/db"
+	"github.com/adrinand/tabclash-api/internal/realtime"
+	schedulingservice "github.com/adrinand/tabclash-api/internal/scheduling"
 	"github.com/adrinand/tabclash-api/internal/server"
 	authservice "github.com/adrinand/tabclash-api/internal/service/auth"
+	engagementservice "github.com/adrinand/tabclash-api/internal/service/engagement"
 	groupsservice "github.com/adrinand/tabclash-api/internal/service/groups"
 	matchesservice "github.com/adrinand/tabclash-api/internal/service/matches"
-	"github.com/adrinand/tabclash-api/internal/service/placement"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
+	ratingsservice "github.com/adrinand/tabclash-api/internal/service/ratings"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
 
@@ -84,19 +87,53 @@ func run() int {
 	ratingsStore := store.NewRatingsStore(pool)
 	groupsStore := store.NewGroupsStore(pool)
 	matchesStore := store.NewMatchesStore(pool)
-	placementService := placement.NewService(ratingsStore)
+	jobsStore := store.NewJobsStore(pool)
+	engagementStore := store.NewEngagementStore(pool)
 	policyService := policy.NewPolicyService()
-	authService := authservice.NewService(accountsStore, placementService, policyService, cfg.SessionTTL, cfg.SessionRefreshInterval)
+	broker, err := realtime.NewValkeyBroker(ctx, realtime.Config{
+		URL:                cfg.ValkeyURL,
+		MaxStreamsPerMatch: cfg.MaxMatchStreams,
+		MaxStreamsPerUser:  cfg.MaxUserStreams,
+		Logger:             logger,
+	})
+	if err != nil {
+		logger.Error("valkey broker setup failed", "error", err)
+		return 1
+	}
+	authService := authservice.NewService(accountsStore, policyService, cfg.SessionTTL, cfg.SessionRefreshInterval, broker)
 	oidcService := authservice.NewOIDCService(accountsStore, authService, providers, authservice.NewMemoryOIDCStateStore())
-	groupsService := groupsservice.NewService(groupsStore, policyService)
+	groupsService := groupsservice.NewService(groupsStore, policyService, broker)
+	ratingsService := ratingsservice.NewService(ratingsStore)
+	engagementService := engagementservice.NewService(engagementStore)
 	matchesService := matchesservice.NewService(
 		matchesStore,
 		policyService,
 		groupsservice.NewRules(),
-		matchesservice.NewMemoryUpdateBroker(),
-		cfg.PublicAppURL,
+		broker,
+		authService,
+		matchesservice.Timings{
+			ReminderAfter:     cfg.MatchReminderAfter,
+			ExpiryAfter:       cfg.MatchExpiryAfter,
+			AutoValidateAfter: cfg.ResultAutoValidateAfter,
+		},
+		engagementService,
 	)
-	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService)
+	jobRunner := schedulingservice.NewRunner(
+		jobsStore,
+		ratingsService,
+		engagementService,
+		matchesService,
+		schedulingservice.Config{
+			PollInterval: cfg.JobPollInterval,
+			LockTimeout:  cfg.JobLockTimeout,
+			MaxAttempts:  cfg.JobMaxAttempts,
+			RetryBackoff: cfg.JobRetryBackoff,
+		},
+		logger,
+	)
+	go jobRunner.Run(ctx)
+	srv := server.New(cfg, logger, authService, oidcService, groupsService, matchesService,
+		ratingsService, engagementService)
 	httpServer := &http.Server{
 		Addr:              cfg.Addr(),
 		Handler:           srv.Handler(),

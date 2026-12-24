@@ -219,7 +219,7 @@ func newGroupsTestServer(t *testing.T, groups GroupService) (*Server, auth.AuthS
 		SessionTTL:             720 * time.Hour,
 		SessionRefreshInterval: time.Hour,
 	}
-	srv := New(cfg, logger, &fakeAccounts{state: state}, nil, groups, nil)
+	srv := New(cfg, logger, &fakeAccounts{state: state}, nil, groups, nil, nil, nil)
 	return srv, state
 }
 

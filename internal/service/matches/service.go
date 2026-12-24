@@ -4,35 +4,126 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/groups"
 	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
-// Service implements match lobby, share link, join, and result behavior.
-type Service struct {
-	store        Store
-	policy       PolicyService
-	groupRules   GroupRules
-	broker       UpdateBroker
-	publicAppURL string
-	now          func() time.Time
+// Store persists matches, participants, disputes, events, and transactional
+// job enqueues.
+type Store interface {
+	GetGroupContext(ctx context.Context, groupID uuid.UUID) (GroupContext, error)
+	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
+	CreateMatch(ctx context.Context, match Match, creator Participant, event Event) error
+	GetMatch(ctx context.Context, matchID uuid.UUID) (Match, error)
+	ListParticipants(ctx context.Context, matchIDs []uuid.UUID) (map[uuid.UUID][]Participant, error)
+	ListEvents(ctx context.Context, matchID uuid.UUID) ([]Event, error)
+	ListDisputes(ctx context.Context, matchID uuid.UUID) ([]Dispute, error)
+	ListGroupMatches(ctx context.Context, groupID uuid.UUID, query ListQuery) ([]Match, error)
+	ListUserMatches(ctx context.Context, userID uuid.UUID, query ListQuery) ([]Match, error)
+	JoinMatch(ctx context.Context, input JoinInput) (MutationResult, error)
+	MarkResultPending(ctx context.Context, input ResultTransition) (MutationResult, error)
+	ConfirmResult(ctx context.Context, input ConfirmTransition) (MutationResult, error)
+	CreateDispute(ctx context.Context, input DisputeTransition) (Dispute, MutationResult, error)
+	ResolveMatch(ctx context.Context, input ResolveTransition) (MutationResult, error)
+	EditMatch(ctx context.Context, input EditTransition) (MutationResult, error)
+	RemindOpenMatch(ctx context.Context, matchID uuid.UUID, now time.Time) error
+	ExpireMatch(ctx context.Context, matchID uuid.UUID, now time.Time) (MutationResult, error)
+	AutoValidateMatch(ctx context.Context, matchID uuid.UUID, now time.Time) (MutationResult, error)
 }
 
-// NewService constructs a Service with its dependencies and the share-link base
-// URL.
-func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, publicAppURL string) *Service {
+// StreamMetadata identifies one authenticated match stream subscriber for
+// revocation and per-user caps.
+type StreamMetadata struct {
+	MatchID   uuid.UUID
+	GroupID   uuid.UUID
+	UserID    uuid.UUID
+	SessionID []byte
+}
+
+// UpdateBroker fans out compact match snapshots to local SSE subscribers and
+// accepts snapshots published by any API replica.
+type UpdateBroker interface {
+	SubscribeMatch(ctx context.Context, meta StreamMetadata) (<-chan StreamUpdate, func(), error)
+	Publish(ctx context.Context, snapshot Snapshot)
+	CloseAll()
+}
+
+// SessionChecker verifies that a stream's session is still active during
+// periodic revalidation.
+type SessionChecker interface {
+	SessionActive(ctx context.Context, sessionID []byte) (bool, error)
+}
+
+// HeadToHeadProvider supplies the participant's private match rivalry snippet
+// when the engagement stack is wired in.
+type HeadToHeadProvider interface {
+	MatchHeadToHead(ctx context.Context, actorID, matchID uuid.UUID) (*HeadToHeadSnippet, error)
+}
+
+// PolicyService is the authorization behavior consumed by match services.
+type PolicyService interface {
+	CanCreateMatch(actorID, groupID uuid.UUID, membership *policy.Membership, creationPolicy policy.MatchCreationPolicy) policy.Decision
+	CanViewGroup(actorID, groupID uuid.UUID, membership *policy.Membership) policy.Decision
+	CanViewMatch(actorID uuid.UUID, match policy.Match, membership *policy.Membership) policy.Decision
+	CanJoinMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
+	CanSubmitResult(actorID uuid.UUID, match policy.Match) policy.Decision
+	CanConfirmResult(actorID uuid.UUID, match policy.Match) policy.Decision
+	CanDisputeResult(actorID uuid.UUID, match policy.Match) policy.Decision
+	CanResolveMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
+	CanEditMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
+}
+
+// GroupRules is the group-settings behavior consumed by match creation.
+type GroupRules interface {
+	NormalizeSettings(settings groups.GroupSettings) groups.GroupSettings
+	ValidateBestOf(sport string, value int) error
+}
+
+// Service implements match lobby, join, verification and admin resolution
+// behavior.
+type Service struct {
+	store          Store
+	policy         PolicyService
+	groupRules     GroupRules
+	broker         UpdateBroker
+	sessions       SessionChecker
+	now            func() time.Time
+	reminderAfter  time.Duration
+	expiryAfter    time.Duration
+	autoValidAfter time.Duration
+	headToHead     HeadToHeadProvider
+}
+
+// NewService constructs a Service with its dependencies.
+func NewService(store Store, policyService PolicyService, groupRules GroupRules, broker UpdateBroker, sessions SessionChecker, timings Timings, headToHead HeadToHeadProvider) *Service {
+	if timings.ReminderAfter <= 0 {
+		timings.ReminderAfter = DefaultReminderAfter
+	}
+	if timings.ExpiryAfter <= 0 {
+		timings.ExpiryAfter = DefaultExpiryAfter
+	}
+	if timings.AutoValidateAfter <= 0 {
+		timings.AutoValidateAfter = DefaultAutoValidateAfter
+	}
 	return &Service{
-		store:        store,
-		policy:       policyService,
-		groupRules:   groupRules,
-		broker:       broker,
-		publicAppURL: strings.TrimRight(strings.TrimSpace(publicAppURL), "/"),
-		now:          time.Now,
+		store:          store,
+		policy:         policyService,
+		groupRules:     groupRules,
+		broker:         broker,
+		sessions:       sessions,
+		now:            time.Now,
+		reminderAfter:  timings.ReminderAfter,
+		expiryAfter:    timings.ExpiryAfter,
+		autoValidAfter: timings.AutoValidateAfter,
+		headToHead:     headToHead,
 	}
 }
 
@@ -60,31 +151,15 @@ func (s *Service) CreateGroupMatch(ctx context.Context, actorID, groupID uuid.UU
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	return s.createMatch(ctx, actorID, &groupID, input.Sport, input.Format, bestOf)
+	return s.createMatch(ctx, actorID, groupID, input.Sport, input.Format, bestOf, input.Friendly)
 }
 
-// CreateGeneralMatch creates an open lobby with no owning group.
-func (s *Service) CreateGeneralMatch(ctx context.Context, actorID uuid.UUID, input CreateInput) (MatchDetail, error) {
-	if err := service.PolicyError(s.policy.CanCreateGeneralMatch(policy.Actor{UserID: actorID})); err != nil {
-		return MatchDetail{}, err
-	}
-	bestOf, err := s.resolveBestOf(input.Sport, input.Format, input.BestOf, nil)
-	if err != nil {
-		return MatchDetail{}, err
-	}
-	return s.createMatch(ctx, actorID, nil, input.Sport, input.Format, bestOf)
-}
-
-func (s *Service) createMatch(ctx context.Context, actorID uuid.UUID, groupID *uuid.UUID, sport, format string, bestOf int) (MatchDetail, error) {
+func (s *Service) createMatch(ctx context.Context, actorID, groupID uuid.UUID, sport, format string, bestOf int, friendly bool) (MatchDetail, error) {
 	matchID, err := uuid.NewV7()
 	if err != nil {
 		return MatchDetail{}, err
 	}
 	eventID, err := uuid.NewV7()
-	if err != nil {
-		return MatchDetail{}, err
-	}
-	token, err := newShareToken()
 	if err != nil {
 		return MatchDetail{}, err
 	}
@@ -98,15 +173,21 @@ func (s *Service) createMatch(ctx context.Context, actorID uuid.UUID, groupID *u
 		Format:     format,
 		State:      StateOpen,
 		BestOf:     bestOf,
+		Friendly:   friendly,
+		Revision:   1,
 		CreatedAt:  now,
-		ShareToken: token,
+		ReminderAt: now.Add(s.reminderAfter),
+		ExpiryAt:   now.Add(s.expiryAfter),
 	}
 	participant := Participant{UserID: actorID, Side: SideA, AcceptedAt: &now}
-	event := Event{ID: eventID, Type: "created", ActorID: &creator, Data: json.RawMessage(`{}`), CreatedAt: now}
+	event := Event{ID: eventID, Type: "created", ActorID: &creator, Data: json.RawMessage(`{"friendly":false}`), CreatedAt: now}
+	if friendly {
+		event.Data = json.RawMessage(`{"friendly":true}`)
+	}
 	if err := s.store.CreateMatch(ctx, match, participant, event); err != nil {
 		return MatchDetail{}, err
 	}
-	return s.loadDetail(ctx, matchID)
+	return s.loadDetail(ctx, matchID, actorID)
 }
 
 // ListGroupMatches lists a group's matches with filters and cursor pagination.
@@ -135,8 +216,8 @@ func (s *Service) ListGroupMatches(ctx context.Context, actorID, groupID uuid.UU
 	return s.buildPage(ctx, rows, limit)
 }
 
-// ListMyMatches lists every match the caller participated in, group and
-// general, with cursor pagination.
+// ListMyMatches lists every group match the caller participated in with cursor
+// pagination.
 func (s *Service) ListMyMatches(ctx context.Context, actorID uuid.UUID, params ListParams) (MatchPage, error) {
 	if actorID == uuid.Nil {
 		return MatchPage{}, service.ErrUnauthenticated
@@ -213,7 +294,7 @@ func (s *Service) buildPage(ctx context.Context, rows []Match, limit int) (Match
 	return page, nil
 }
 
-// Get returns a match detail with share link and event timeline.
+// Get returns a match detail with event timeline and optional private data.
 func (s *Service) Get(ctx context.Context, actorID, matchID uuid.UUID) (MatchDetail, error) {
 	match, err := s.loadMatch(ctx, matchID)
 	if err != nil {
@@ -226,115 +307,31 @@ func (s *Service) Get(ctx context.Context, actorID, matchID uuid.UUID) (MatchDet
 	if err := service.PolicyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
 		return MatchDetail{}, err
 	}
-	return s.detailFrom(ctx, match)
+	return s.detailFrom(ctx, match, actorID)
 }
 
-// Share returns the current share link or rotates the token when regenerate is
-// true.
-func (s *Service) Share(ctx context.Context, actorID, matchID uuid.UUID, regenerate bool) (ShareResponse, error) {
-	match, err := s.loadMatch(ctx, matchID)
-	if err != nil {
-		return ShareResponse{}, err
-	}
-	membership, err := s.membershipFor(ctx, match, actorID)
-	if err != nil {
-		return ShareResponse{}, err
-	}
-	if err := service.PolicyError(s.policy.CanShareMatch(actorID, toPolicyMatch(match), membership)); err != nil {
-		return ShareResponse{}, err
-	}
-	if regenerate {
-		token, err := newShareToken()
-		if err != nil {
-			return ShareResponse{}, err
-		}
-		oldToken, err := s.store.RotateShareToken(ctx, match.ID, token)
-		if err != nil {
-			return ShareResponse{}, err
-		}
-		match.ShareToken = token
-		s.broker.Publish(match.ID, match.State, "")
-		s.broker.InvalidateToken(oldToken)
-	}
-	return ShareResponse{
-		Token:     match.ShareToken,
-		URL:       s.shareURL(match.ShareToken),
-		OpenSlots: match.OpenSlots,
-	}, nil
-}
-
-// Preview returns the public view of a match by share token.
-func (s *Service) Preview(ctx context.Context, token string) (Preview, error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return Preview{}, service.ErrNotFound
-	}
-	match, err := s.store.GetMatchByShareToken(ctx, token)
-	if err != nil {
-		return Preview{}, err
-	}
-	match, err = s.attachParticipants(ctx, match)
-	if err != nil {
-		return Preview{}, err
-	}
-	var group *GroupPreview
-	if match.GroupID != nil {
-		groupContext, err := s.store.GetGroupContext(ctx, *match.GroupID)
-		if err != nil {
-			return Preview{}, err
-		}
-		group = &GroupPreview{ID: groupContext.ID, Name: groupContext.Name}
-	}
-	participants := make([]PreviewParticipant, 0, len(match.Participants))
-	for _, participant := range match.Participants {
-		participants = append(participants, PreviewParticipant{
-			UserID: participant.UserID,
-			Name:   participant.Name,
-			Avatar: participant.Avatar,
-			Side:   participant.Side,
-		})
-	}
-	return Preview{
-		Sport:        match.Sport,
-		Format:       match.Format,
-		BestOf:       match.BestOf,
-		State:        match.State,
-		Group:        group,
-		Participants: participants,
-		OpenSlots:    match.OpenSlots,
-	}, nil
-}
-
-// Join claims an open slot through a share token. Joining is acceptance and is
-// idempotent for an existing participant.
-func (s *Service) Join(ctx context.Context, actorID uuid.UUID, token, side string) (MatchDetail, error) {
+// Join claims an open slot directly by match id. Only current group members
+// may join; joining is acceptance and idempotent for an existing participant.
+func (s *Service) Join(ctx context.Context, actorID, matchID uuid.UUID, side string) (MatchDetail, error) {
 	if actorID == uuid.Nil {
 		return MatchDetail{}, service.ErrUnauthenticated
 	}
 	if side != SideA && side != SideB {
 		return MatchDetail{}, service.ErrValidation
 	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return MatchDetail{}, service.ErrNotFound
-	}
-	match, err := s.store.GetMatchByShareToken(ctx, token)
+	match, err := s.loadMatch(ctx, matchID)
 	if err != nil {
 		return MatchDetail{}, err
-	}
-	match, err = s.attachParticipants(ctx, match)
-	if err != nil {
-		return MatchDetail{}, err
-	}
-	if policy.IsParticipant(toPolicyMatch(match), actorID) {
-		return s.detailFrom(ctx, match)
 	}
 	membership, err := s.membershipFor(ctx, match, actorID)
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	if err := service.PolicyError(s.policy.CanJoinSharedMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
+	if err := service.PolicyError(s.policy.CanJoinMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
 		return MatchDetail{}, err
+	}
+	if policy.IsParticipant(toPolicyMatch(match), actorID) {
+		return s.detailFrom(ctx, match, actorID)
 	}
 	if match.State != StateOpen {
 		return MatchDetail{}, service.ErrConflict
@@ -343,27 +340,24 @@ func (s *Service) Join(ctx context.Context, actorID uuid.UUID, token, side strin
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	acceptedAt := s.now().UTC()
-	if err := s.store.JoinMatch(ctx, JoinInput{
+	result, err := s.store.JoinMatch(ctx, JoinInput{
 		MatchID:    match.ID,
 		UserID:     actorID,
 		Side:       side,
-		AcceptedAt: acceptedAt,
+		AcceptedAt: s.now().UTC(),
 		EventID:    eventID,
-	}); err != nil {
-		return MatchDetail{}, err
-	}
-	detail, err := s.loadDetail(ctx, match.ID)
+	})
 	if err != nil {
-		s.broker.Publish(match.ID, match.State, "")
 		return MatchDetail{}, err
 	}
-	s.broker.Publish(match.ID, detail.State, "")
-	return detail, nil
+	if result.Changed {
+		s.publishSnapshot(ctx, match.ID, result.State, result.Revision)
+	}
+	return s.loadDetail(ctx, match.ID, actorID)
 }
 
-// SubmitResult validates and records a result, moving the match from open to
-// pending. The provisional preview is null until the rating engine is wired.
+// SubmitResult validates a result from any participant, enforcing the global
+// minimum duration since the latest join before moving the match to pending.
 func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, input ResultInput) (ResultResponse, error) {
 	if actorID == uuid.Nil {
 		return ResultResponse{}, service.ErrUnauthenticated
@@ -393,18 +387,22 @@ func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, 
 	if len(match.OpenSlots) > 0 {
 		return ResultResponse{}, service.ErrConflict
 	}
+	now := s.now().UTC()
+	if err := validateMinimumDuration(match, now); err != nil {
+		return ResultResponse{}, err
+	}
 
 	eventID, err := uuid.NewV7()
 	if err != nil {
 		return ResultResponse{}, err
 	}
-	submittedAt := s.now().UTC()
-	err = s.store.MarkResultPending(ctx, ResultTransition{
-		MatchID:     match.ID,
-		UserID:      actorID,
-		Score:       score,
-		SubmittedAt: submittedAt,
-		EventID:     eventID,
+	result, err := s.store.MarkResultPending(ctx, ResultTransition{
+		MatchID:        match.ID,
+		UserID:         actorID,
+		Score:          score,
+		SubmittedAt:    now,
+		EventID:        eventID,
+		AutoValidateAt: now.Add(s.autoValidAfter),
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrConflict) {
@@ -417,96 +415,472 @@ func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, 
 		}
 		return ResultResponse{}, err
 	}
-	s.broker.Publish(match.ID, StatePending, UpdateStatusScoreSubmitted)
-	s.broker.CloseMatch(match.ID)
+	if result.Changed {
+		s.publishSnapshot(ctx, match.ID, result.State, result.Revision)
+	}
 	return pendingResponse, nil
 }
 
-// SubscribeMatch opens a live update subscription for an authenticated viewer
-// with the same access rules as Get.
-func (s *Service) SubscribeMatch(ctx context.Context, actorID, matchID uuid.UUID) (<-chan Update, func(), error) {
+func validateMinimumDuration(match Match, now time.Time) error {
+	latest := match.CreatedAt
+	for _, participant := range match.Participants {
+		if participant.AcceptedAt != nil && participant.AcceptedAt.After(latest) {
+			latest = *participant.AcceptedAt
+		}
+	}
+	required := MinFoosballDuration
+	if match.Sport == SportTableTennis {
+		required = MinTableTennisDuration
+	}
+	if now.Sub(latest) < required {
+		return service.ErrMatchTooShort
+	}
+	return nil
+}
+
+// Confirm marks a pending result valid. Only an opposing participant may
+// confirm; explicit confirmation is the only path that awards verifier credit.
+func (s *Service) Confirm(ctx context.Context, actorID, matchID uuid.UUID) (ResultResponse, error) {
 	if actorID == uuid.Nil {
-		return nil, nil, service.ErrUnauthenticated
+		return ResultResponse{}, service.ErrUnauthenticated
 	}
 	match, err := s.loadMatch(ctx, matchID)
 	if err != nil {
-		return nil, nil, err
+		return ResultResponse{}, err
+	}
+	if err := service.PolicyError(s.policy.CanConfirmResult(actorID, toPolicyMatch(match))); err != nil {
+		return ResultResponse{}, err
+	}
+	if match.State == StateValid {
+		if match.ConfirmedBy != nil && *match.ConfirmedBy == actorID {
+			return ResultResponse{Match: ResultMatch{ID: match.ID, State: StateValid}}, nil
+		}
+		return ResultResponse{}, service.ErrConflict
+	}
+	if match.State != StatePending {
+		return ResultResponse{}, service.ErrConflict
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return ResultResponse{}, err
+	}
+	result, err := s.store.ConfirmResult(ctx, ConfirmTransition{
+		MatchID:     match.ID,
+		UserID:      actorID,
+		ConfirmedAt: s.now().UTC(),
+		EventID:     eventID,
+		Friendly:    match.Friendly,
+	})
+	if err != nil {
+		if errors.Is(err, service.ErrConflict) {
+			latest, loadErr := s.loadMatch(ctx, matchID)
+			if loadErr == nil && latest.State == StateValid && latest.ConfirmedBy != nil && *latest.ConfirmedBy == actorID {
+				return ResultResponse{Match: ResultMatch{ID: latest.ID, State: StateValid}}, nil
+			}
+		}
+		return ResultResponse{}, err
+	}
+	if result.Changed {
+		s.publishSnapshot(ctx, match.ID, result.State, result.Revision)
+	}
+	return ResultResponse{Match: ResultMatch{ID: match.ID, State: StateValid}}, nil
+}
+
+// Dispute moves a pending result into the disputed state so a group
+// owner/admin can resolve the score or void it. Agreed results are immutable.
+func (s *Service) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input DisputeInput) (DisputeResponse, error) {
+	if actorID == uuid.Nil {
+		return DisputeResponse{}, service.ErrUnauthenticated
+	}
+	reason := strings.TrimSpace(input.Reason)
+	if utf8.RuneCountInString(reason) > 500 {
+		return DisputeResponse{}, fmt.Errorf("%w: reason must be at most 500 characters", service.ErrValidation)
+	}
+	match, err := s.loadMatch(ctx, matchID)
+	if err != nil {
+		return DisputeResponse{}, err
+	}
+	if err := service.PolicyError(s.policy.CanDisputeResult(actorID, toPolicyMatch(match))); err != nil {
+		return DisputeResponse{}, err
+	}
+	if match.State == StateDisputed {
+		disputes, err := s.store.ListDisputes(ctx, match.ID)
+		if err != nil {
+			return DisputeResponse{}, err
+		}
+		for _, dispute := range disputes {
+			if dispute.Status == DisputeStatusOpen && dispute.OpenedBy == actorID {
+				return DisputeResponse{
+					Match:   ResultMatch{ID: match.ID, State: StateDisputed},
+					Dispute: dispute,
+				}, nil
+			}
+		}
+		return DisputeResponse{}, service.ErrConflict
+	}
+	if match.State != StatePending {
+		return DisputeResponse{}, service.ErrConflict
+	}
+	disputeID, err := uuid.NewV7()
+	if err != nil {
+		return DisputeResponse{}, err
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return DisputeResponse{}, err
+	}
+	dispute, result, err := s.store.CreateDispute(ctx, DisputeTransition{
+		MatchID:   match.ID,
+		UserID:    actorID,
+		Reason:    reason,
+		CreatedAt: s.now().UTC(),
+		EventID:   eventID,
+		DisputeID: disputeID,
+	})
+	if err != nil {
+		return DisputeResponse{}, err
+	}
+	if result.Changed {
+		s.publishSnapshot(ctx, match.ID, result.State, result.Revision)
+	}
+	return DisputeResponse{
+		Match:   ResultMatch{ID: match.ID, State: StateDisputed},
+		Dispute: dispute,
+	}, nil
+}
+
+// Resolve agrees or voids a disputed match and closes its open dispute. Only
+// the group owner/admin may resolve; the resolved match is immutable.
+func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input ResolveInput) (ResultResponse, error) {
+	if actorID == uuid.Nil {
+		return ResultResponse{}, service.ErrUnauthenticated
+	}
+	match, err := s.loadMatch(ctx, matchID)
+	if err != nil {
+		return ResultResponse{}, err
 	}
 	membership, err := s.membershipFor(ctx, match, actorID)
 	if err != nil {
-		return nil, nil, err
+		return ResultResponse{}, err
+	}
+	if err := service.PolicyError(s.policy.CanResolveMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
+		return ResultResponse{}, err
+	}
+	resolution := normalizeResolution(input.Resolution)
+	if resolution != DisputeResolutionValid && resolution != DisputeResolutionVoided {
+		return ResultResponse{}, fmt.Errorf("%w: resolution must be valid or voided", service.ErrValidation)
+	}
+	if match.State != StateDisputed {
+		return ResultResponse{}, service.ErrConflict
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return ResultResponse{}, err
+	}
+	auditID, err := uuid.NewV7()
+	if err != nil {
+		return ResultResponse{}, err
+	}
+	result, err := s.store.ResolveMatch(ctx, ResolveTransition{
+		MatchID:    match.ID,
+		ActorID:    actorID,
+		Resolution: resolution,
+		Now:        s.now().UTC(),
+		EventID:    eventID,
+		AuditID:    auditID,
+		Friendly:   match.Friendly,
+	})
+	if err != nil {
+		return ResultResponse{}, err
+	}
+	targetState := StateVoided
+	if resolution == DisputeResolutionValid {
+		targetState = StateValid
+	}
+	if result.Changed {
+		s.publishSnapshot(ctx, match.ID, result.State, result.Revision)
+	}
+	return ResultResponse{Match: ResultMatch{ID: match.ID, State: targetState}}, nil
+}
+
+// Edit lets a group owner/admin correct a pending/disputed result and optionally
+// finalize it; agreed matches are immutable.
+func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input EditInput) (MatchDetail, error) {
+	if actorID == uuid.Nil {
+		return MatchDetail{}, service.ErrUnauthenticated
+	}
+	match, err := s.loadMatch(ctx, matchID)
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	membership, err := s.membershipFor(ctx, match, actorID)
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	if err := service.PolicyError(s.policy.CanEditMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
+		return MatchDetail{}, err
+	}
+	if input.Score == nil && input.State == nil {
+		return MatchDetail{}, fmt.Errorf("%w: score or state is required", service.ErrValidation)
+	}
+	if match.State != StatePending && match.State != StateDisputed {
+		return MatchDetail{}, service.ErrConflict
+	}
+	var editedScore *Score
+	if input.Score != nil {
+		score, err := validateScore(match.Sport, match.BestOf, *input.Score)
+		if err != nil {
+			return MatchDetail{}, err
+		}
+		editedScore = &score
+	}
+	var editedState *string
+	if input.State != nil {
+		switch *input.State {
+		case StatePending:
+			if match.State != StatePending {
+				return MatchDetail{}, service.ErrConflict
+			}
+		case StateValid, StateVoided:
+		default:
+			return MatchDetail{}, fmt.Errorf("%w: state must be pending, valid or voided", service.ErrValidation)
+		}
+		value := *input.State
+		editedState = &value
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	auditID, err := uuid.NewV7()
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	result, err := s.store.EditMatch(ctx, EditTransition{
+		MatchID:  match.ID,
+		ActorID:  actorID,
+		Score:    editedScore,
+		State:    editedState,
+		Now:      s.now().UTC(),
+		EventID:  eventID,
+		AuditID:  auditID,
+		Friendly: match.Friendly,
+	})
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	if result.Changed {
+		s.publishSnapshot(ctx, match.ID, result.State, result.Revision)
+	}
+	return s.loadDetail(ctx, match.ID, actorID)
+}
+
+func normalizeResolution(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "valid", "agree", "agreed", "confirm", "confirmed":
+		return DisputeResolutionValid
+	case "void", "voided":
+		return DisputeResolutionVoided
+	default:
+		return strings.ToLower(strings.TrimSpace(value))
+	}
+}
+
+// SubscribeMatch opens a live snapshot subscription for an authenticated
+// current group member. Initial carries the current compact snapshot; Updates
+// carries later snapshots in publish order.
+func (s *Service) SubscribeMatch(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) (MatchStream, error) {
+	if actorID == uuid.Nil || len(sessionID) == 0 {
+		return MatchStream{}, service.ErrUnauthenticated
+	}
+	match, err := s.loadMatch(ctx, matchID)
+	if err != nil {
+		return MatchStream{}, err
+	}
+	membership, err := s.membershipFor(ctx, match, actorID)
+	if err != nil {
+		return MatchStream{}, err
 	}
 	if err := service.PolicyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
-		return nil, nil, err
+		return MatchStream{}, err
 	}
-	return s.subscribeOpenMatch(ctx, match, "", actorID)
+	if !isLiveState(match.State) {
+		return MatchStream{}, service.ErrConflict
+	}
+	updates, unsubscribe, err := s.broker.SubscribeMatch(ctx, StreamMetadata{
+		MatchID:   match.ID,
+		GroupID:   match.GroupID,
+		UserID:    actorID,
+		SessionID: append([]byte(nil), sessionID...),
+	})
+	if err != nil {
+		return MatchStream{}, err
+	}
+	initial, err := s.buildSnapshot(ctx, match.ID)
+	if err != nil {
+		unsubscribe()
+		return MatchStream{}, err
+	}
+	if !isLiveState(initial.State) {
+		unsubscribe()
+		return MatchStream{}, service.ErrConflict
+	}
+	initialUpdate, err := encodeStreamUpdate(initial)
+	if err != nil {
+		unsubscribe()
+		return MatchStream{}, err
+	}
+	return MatchStream{Initial: initialUpdate, Updates: updates, Unsubscribe: unsubscribe}, nil
 }
 
-// SubscribeShare opens a live update subscription for a public share token.
-// Rotating the token closes the subscription and rejects future connects.
-func (s *Service) SubscribeShare(ctx context.Context, token string) (<-chan Update, func(), error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return nil, nil, service.ErrNotFound
+// RevalidateMatchStream checks that the session and current group membership
+// still authorize a live stream, used as the periodic safety net.
+func (s *Service) RevalidateMatchStream(ctx context.Context, actorID uuid.UUID, sessionID []byte, matchID uuid.UUID) error {
+	if actorID == uuid.Nil || len(sessionID) == 0 {
+		return service.ErrUnauthenticated
 	}
-	match, err := s.store.GetMatchByShareToken(ctx, token)
+	if s.sessions == nil {
+		return service.ErrUnavailable
+	}
+	active, err := s.sessions.SessionActive(ctx, sessionID)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	if match.GroupID != nil {
-		if _, err := s.store.GetGroupContext(ctx, *match.GroupID); err != nil {
-			return nil, nil, err
-		}
+	if !active {
+		return service.ErrUnauthenticated
 	}
-	return s.subscribeOpenMatch(ctx, match, token, uuid.Nil)
+	match, err := s.loadMatch(ctx, matchID)
+	if err != nil {
+		return err
+	}
+	membership, err := s.membershipFor(ctx, match, actorID)
+	if err != nil {
+		return err
+	}
+	if err := service.PolicyError(s.policy.CanViewMatch(actorID, toPolicyMatch(match), membership)); err != nil {
+		return err
+	}
+	if !isLiveState(match.State) {
+		return service.ErrConflict
+	}
+	return nil
 }
 
-// subscribeOpenMatch registers and revalidates a stream for an open match.
-func (s *Service) subscribeOpenMatch(ctx context.Context, match Match, shareToken string, userID uuid.UUID) (<-chan Update, func(), error) {
-	if match.State != StateOpen {
-		return nil, nil, service.ErrConflict
-	}
-	updates, unsubscribe, err := func() (<-chan Update, func(), error) {
-		if shareToken == "" {
-			return s.broker.SubscribeMatch(match.ID, userID)
-		}
-		return s.broker.SubscribeToken(match.ID, shareToken)
-	}()
+// RemindOpenMatch runs the reminder job without changing match detail.
+func (s *Service) RemindOpenMatch(ctx context.Context, matchID uuid.UUID, now time.Time) error {
+	return s.store.RemindOpenMatch(ctx, matchID, now)
+}
+
+// ExpireMatch moves an open match to expired and publishes its terminal
+// snapshot.
+func (s *Service) ExpireMatch(ctx context.Context, matchID uuid.UUID, now time.Time) error {
+	result, err := s.store.ExpireMatch(ctx, matchID, now)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	recheck := func() (Match, error) {
-		if shareToken == "" {
-			return s.store.GetMatch(ctx, match.ID)
-		}
-		return s.store.GetMatchByShareToken(ctx, shareToken)
+	if result.Changed {
+		s.publishSnapshot(ctx, matchID, result.State, result.Revision)
 	}
-	current, err := recheck()
+	return nil
+}
+
+// AutoValidateMatch moves an undisputed pending match to valid and publishes
+// its terminal snapshot.
+func (s *Service) AutoValidateMatch(ctx context.Context, matchID uuid.UUID, now time.Time) error {
+	result, err := s.store.AutoValidateMatch(ctx, matchID, now)
 	if err != nil {
-		unsubscribe()
-		return nil, nil, err
+		return err
 	}
-	if shareToken != "" && current.ID != match.ID {
-		unsubscribe()
-		return nil, nil, service.ErrNotFound
+	if result.Changed {
+		s.publishSnapshot(ctx, matchID, result.State, result.Revision)
 	}
-	if current.State != StateOpen {
-		unsubscribe()
-		return nil, nil, service.ErrConflict
-	}
-	return updates, unsubscribe, nil
+	return nil
 }
 
 func (s *Service) Shutdown() {
 	s.broker.CloseAll()
 }
 
-func (s *Service) loadDetail(ctx context.Context, matchID uuid.UUID) (MatchDetail, error) {
+func isLiveState(state string) bool {
+	return state == StateOpen || state == StatePending || state == StateDisputed
+}
+
+func isTerminalState(state string) bool {
+	return state == StateValid || state == StateVoided || state == StateExpired
+}
+
+const publishSnapshotTimeout = 5 * time.Second
+
+func encodeStreamUpdate(snapshot Snapshot) (StreamUpdate, error) {
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return StreamUpdate{}, err
+	}
+	return StreamUpdate{State: snapshot.State, Revision: snapshot.Revision, JSON: data}, nil
+}
+
+func (s *Service) publishSnapshot(ctx context.Context, matchID uuid.UUID, state string, revision int64) {
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publishSnapshotTimeout)
+	defer cancel()
+	snapshot, err := s.buildSnapshot(pubCtx, matchID)
+	if err != nil || snapshot.Revision == 0 || (!isLiveState(snapshot.State) && !isTerminalState(snapshot.State)) {
+		snapshot = Snapshot{MatchID: matchID, State: state, Revision: revision}
+	}
+	s.broker.Publish(pubCtx, snapshot)
+}
+
+func (s *Service) buildSnapshot(ctx context.Context, matchID uuid.UUID) (Snapshot, error) {
+	match, err := s.loadMatch(ctx, matchID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	events, err := s.store.ListEvents(ctx, matchID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	participants := make([]CompactParticipant, 0, len(match.Participants))
+	for _, participant := range match.Participants {
+		participants = append(participants, CompactParticipant{
+			UserID: participant.UserID,
+			Name:   participant.Name,
+			Side:   participant.Side,
+		})
+	}
+	openSlots := match.OpenSlots
+	if openSlots == nil {
+		openSlots = make([]string, 0)
+	}
+	compactEvents := make([]CompactEvent, 0, len(events))
+	for _, event := range events {
+		compactEvents = append(compactEvents, CompactEvent{
+			ID:        event.ID,
+			Type:      event.Type,
+			ActorID:   event.ActorID,
+			CreatedAt: event.CreatedAt,
+		})
+	}
+	return Snapshot{
+		MatchID:  match.ID,
+		State:    match.State,
+		Revision: match.Revision,
+		Match: &CompactMatch{
+			Score:          match.Score,
+			SubmittedBy:    match.SubmittedBy,
+			SubmittedAt:    match.SubmittedAt,
+			Participants:   participants,
+			OpenSlots:      openSlots,
+			HasOpenDispute: match.HasOpenDispute,
+			Events:         compactEvents,
+		},
+	}, nil
+}
+
+func (s *Service) loadDetail(ctx context.Context, matchID uuid.UUID, actorID uuid.UUID) (MatchDetail, error) {
 	match, err := s.loadMatch(ctx, matchID)
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	return s.detailFrom(ctx, match)
+	return s.detailFrom(ctx, match, actorID)
 }
 
 func (s *Service) loadMatch(ctx context.Context, matchID uuid.UUID) (Match, error) {
@@ -531,7 +905,7 @@ func (s *Service) attachParticipants(ctx context.Context, match Match) (Match, e
 	return match, nil
 }
 
-func (s *Service) detailFrom(ctx context.Context, match Match) (MatchDetail, error) {
+func (s *Service) detailFrom(ctx context.Context, match Match, actorID uuid.UUID) (MatchDetail, error) {
 	events, err := s.store.ListEvents(ctx, match.ID)
 	if err != nil {
 		return MatchDetail{}, err
@@ -539,18 +913,36 @@ func (s *Service) detailFrom(ctx context.Context, match Match) (MatchDetail, err
 	if events == nil {
 		events = make([]Event, 0)
 	}
-	return MatchDetail{
-		Match:  match,
-		Share:  Share{Token: match.ShareToken, URL: s.shareURL(match.ShareToken)},
-		Events: events,
-	}, nil
+	disputes, err := s.store.ListDisputes(ctx, match.ID)
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	var openDispute *Dispute
+	for index := range disputes {
+		if disputes[index].Status == DisputeStatusOpen {
+			value := disputes[index]
+			openDispute = &value
+			break
+		}
+	}
+	match.HasOpenDispute = openDispute != nil
+	detail := MatchDetail{
+		Match:       match,
+		Events:      events,
+		OpenDispute: openDispute,
+	}
+	if s.headToHead != nil && actorID != uuid.Nil && policy.IsParticipant(toPolicyMatch(match), actorID) {
+		snippet, err := s.headToHead.MatchHeadToHead(ctx, actorID, match.ID)
+		if err != nil {
+			return MatchDetail{}, err
+		}
+		detail.HeadToHead = snippet
+	}
+	return detail, nil
 }
 
 func (s *Service) membershipFor(ctx context.Context, match Match, actorID uuid.UUID) (*policy.Membership, error) {
-	if match.GroupID == nil {
-		return nil, nil
-	}
-	membership, ok, err := s.store.GetMembership(ctx, *match.GroupID, actorID)
+	membership, ok, err := s.store.GetMembership(ctx, match.GroupID, actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -558,10 +950,6 @@ func (s *Service) membershipFor(ctx context.Context, match Match, actorID uuid.U
 		return nil, nil
 	}
 	return &membership, nil
-}
-
-func (s *Service) shareURL(token string) string {
-	return s.publicAppURL + "/m/" + token
 }
 
 func toPolicyMatch(match Match) policy.Match {

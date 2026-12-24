@@ -19,12 +19,29 @@ services:
       timeout: 5s
       retries: 10
 
+  valkey:
+    image: valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${VALKEY_PORT:-6379}:6379"
+    healthcheck:
+      test:
+        - CMD
+        - valkey-cli
+        - ping
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   api:
     build:
       context: .
       dockerfile: Dockerfile
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-tabclash}:${POSTGRES_PASSWORD:-tabclash}@db:5432/${POSTGRES_DB:-tabclash}?sslmode=disable
+      VALKEY_URL: redis://valkey:6379/0
+      SSE_MAX_STREAMS_PER_MATCH: ${SSE_MAX_STREAMS_PER_MATCH:-64}
+      SSE_MAX_STREAMS_PER_USER: ${SSE_MAX_STREAMS_PER_USER:-8}
       PORT: "8080"
       ENV: ${ENV:-dev}
       LOG_LEVEL: ${LOG_LEVEL:-info}
@@ -43,6 +60,8 @@ services:
       - "127.0.0.1:${PORT:-8080}:8080"
     depends_on:
       db:
+        condition: service_healthy
+      valkey:
         condition: service_healthy
 
 volumes:

@@ -29,7 +29,7 @@ func newTestServer(t *testing.T, requestTimeout time.Duration) (*Server, *bytes.
 		SessionTTL:             time.Hour,
 		SessionRefreshInterval: time.Minute,
 	}
-	return New(cfg, logger, nil, nil, nil, nil), &logs
+	return New(cfg, logger, nil, nil, nil, nil, nil, nil), &logs
 }
 
 func logLines(t *testing.T, logs *bytes.Buffer) []map[string]any {

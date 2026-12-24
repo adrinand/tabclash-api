@@ -18,6 +18,8 @@ func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err e
 		httpx.WriteError(w, http.StatusNotFound, httpx.CodeNotFound, "Not found")
 	case errors.Is(err, service.ErrValidation):
 		httpx.WriteError(w, http.StatusBadRequest, httpx.CodeValidationError, "Invalid request")
+	case errors.Is(err, service.ErrMatchTooShort):
+		httpx.WriteError(w, http.StatusConflict, httpx.CodeMatchTooShort, "Match duration is too short")
 	case errors.Is(err, service.ErrConflict):
 		httpx.WriteError(w, http.StatusConflict, httpx.CodeConflict, "Conflict")
 	case errors.Is(err, service.ErrUnavailable):

@@ -8,13 +8,14 @@ The API follows the layered architecture in ADR 0021. These boundaries are manda
 
 - **`cmd/api`** is the composition root: it constructs concrete stores, services, and the server. It contains no business logic.
 - **`internal/server`** handles HTTP transport only: routing, middleware, cookies, redirects, request decoding, response encoding, and mapping service errors to HTTP status/envelopes. It declares consumer-side interfaces for the services it uses (for example `AuthService`, `OIDCService`). It must not import `internal/store`, `internal/service/policy`, database drivers, or contain SQL, domain authorization, or business logic. Handlers never inline policy checks.
-- **`internal/service`** (root package) holds shared service errors (`ErrUnauthenticated`, `ErrForbidden`, `ErrNotFound`, `ErrValidation`, `ErrConflict`, `ErrUnavailable`) and the single mapping from `policy.Decision` denials to those errors (`PolicyError`).
-- **`internal/service/<area>`** owns its models, business logic, and authorization for its area. Keep `internal/service/auth` cohesive for sessions, OIDC, current-account views, and opt-in, and `internal/service/placement` for general-board placement progress rules. Keep each area's types beside the logic that uses them (for example `groups.BestOf` and groups settings in `internal/service/groups`). Services declare the interfaces they consume, including policy, other services, and realtime brokers. They must not import `net/http`, `internal/httpx`, `internal/server`, `internal/store`, or `pgx`/`pgconn`/SQL drivers. Services take consumer-side interfaces (never concrete `*policy.PolicyService`, `*auth.Service`, or broker types) and map policy denials through `service.PolicyError`.
+- **`internal/service`** (root package) holds shared service errors (`ErrUnauthenticated`, `ErrForbidden`, `ErrNotFound`, `ErrValidation`, `ErrConflict`, `ErrMatchTooShort`, `ErrUnavailable`) and the single mapping from `policy.Decision` denials to those errors (`PolicyError`).
+- **`internal/service/<area>`** owns its models, business logic, and authorization for its area. Keep `internal/service/auth` cohesive for sessions, OIDC, and current-account views/timezone. `internal/service/ratings` owns incremental group Elo snapshots and leaderboards; `internal/service/engagement` owns private XP, achievements, streaks, recaps, rivalries and notifications; `internal/scheduling` owns the persisted background-job runner. Keep each area's types beside the logic that uses them (for example `groups.BestOf` and groups settings in `internal/service/groups`). Services declare the interfaces they consume, including policy, other services, and realtime brokers. They must not import `net/http`, `internal/httpx`, `internal/server`, `internal/store`, or `pgx`/`pgconn`/SQL drivers. Services take consumer-side interfaces (never concrete `*policy.PolicyService`, `*auth.Service`, or broker types) and map policy denials through `service.PolicyError`.
 - **`internal/service/policy`** exposes `PolicyService` and returns pure domain decisions (`Decision`/`DenyReason`). It has no HTTP status/transport concerns, IO, or database access. Only services call it; handlers must not import it.
-- **`internal/store`** is a flat package with one file per logical app part (`accounts.go`, `ratings.go`, and later files such as `groups.go`, `matches.go`, `notifications.go`). It owns production SQL and maps database constraint errors to shared service errors. Do not add a generic `PostgresStore`, CRUD/repository base, or one store per table. Stores return persistence data and do not encode business rules or HTTP handling. The one documented exception is an operation that must enforce an invariant atomically inside one transaction (for example `MatchesStore.CreateMatch`, `JoinMatch`, `MarkResultPending`, and `RotateShareToken` may re-check state or live membership and return shared service errors); keep such checks minimal, comment why they are there, and do not move unrelated policy into the store. Use only the minimal `tx.go` `DBTX`/`TxRunner.WithTx` helper when an operation needs multiple statements to commit atomically, and share query helpers (such as `queryMembership`) instead of duplicating rules across store files.
+- **`internal/realtime`** is the Valkey Pub/Sub adapter for multi-replica match SSE fan-out and stream revocation control messages. Services consume their own broker/revoker interfaces and never import this package.
+- **`internal/store`** is a flat package with one file per logical app part (`accounts.go`, `ratings.go`, and later files such as `groups.go`, `matches.go`, `notifications.go`). It owns production SQL and maps database constraint errors to shared service errors. Do not add a generic `PostgresStore`, CRUD/repository base, or one store per table. Stores return persistence data and do not encode business rules or HTTP handling. The one documented exception is an operation that must enforce an invariant atomically inside one transaction (for example `MatchesStore.CreateMatch`, `JoinMatch`, `MarkResultPending`, `ConfirmResult`, `CreateDispute`, `ResolveMatch`, `EditMatch`, `ExpireMatch`, `AutoValidateMatch`, `ApplyPendingRatings` may re-check state or live membership and return shared service errors); keep such checks minimal, comment why they are there, and do not move unrelated policy into the store. Use only the minimal `tx.go` `DBTX`/`TxRunner.WithTx` helper when an operation needs multiple statements to commit atomically, and share query helpers (such as `queryMembership`) instead of duplicating rules across store files.
 - **`internal/db`** is limited to opening the pool (`OpenConnection`) and schema/seed/store integration tests. Production business SQL does not live here.
 - **`internal/httpx`** holds generic HTTP helpers only (`WriteJSON`, `WriteError`, `WriteUnauthorized`, `RequireJSONRequest`, JSON decoding). Do not define generic HTTP helpers inside handlers when they belong in this package. Domain logic must not live here.
-- **Dependencies are one-way:** `cmd/api` wires concrete implementations; `internal/server` depends on area service contracts and `internal/httpx`; services depend on shared service errors, other area models they consume, and consumer-side interfaces for behavior (policy, stores, sessions, brokers, group settings rules); stores may depend on area service models (`auth.User`, `groups.Group`, `placement.PlacementCount`, …), pure policy domain models (`policy.Membership`, `policy.Role`, `policy.Decision`), and shared service errors, plus `pgx`. Services and handlers must never import `internal/store` or database drivers, and handlers must never import `internal/service/policy`.
+- **Dependencies are one-way:** `cmd/api` wires concrete implementations; `internal/server` depends on area service contracts and `internal/httpx`; services depend on shared service errors, other area models they consume, and consumer-side interfaces for behavior (policy, stores, sessions, brokers, group settings rules); stores may depend on area service models (`auth.User`, `groups.Group`, `ratings.RatedMatch`, `engagement.Profile`, …), pure policy domain models (`policy.Membership`, `policy.Role`, `policy.Decision`), and shared service errors, plus `pgx`. Services and handlers must never import `internal/store` or database drivers, and handlers must never import `internal/service/policy`.
 - **Tests follow the same seams:** service tests use fakes for consumer store interfaces, server tests use fake service interfaces, and Postgres integration tests live in `internal/db` behind `TEST_DATABASE_URL`. Unit tests must not require a live database.
 
 ## Requirements
@@ -35,14 +36,14 @@ cp .env.example .env
 xc dev
 ```
 
-`xc dev` starts Postgres, waits for it to be healthy, applies the tern migrations, loads the local seed, then builds and runs the API in Compose in the foreground. Check it from another terminal:
+`xc dev` starts Postgres and Valkey, waits for both healthchecks, applies the tern migrations, loads the local seed, then builds and runs the API in Compose in the foreground. Check it from another terminal:
 
 ```bash
 curl http://localhost:8080/api/health
 # {"status":"ok"}
 ```
 
-The default API port is `8080` (`PORT` in `.env`). Stop the stack with `Ctrl-C`; `xc down` removes the containers. The named `postgres_data` volume keeps database data across restarts and `xc down`; remove it with `docker compose down -v` to start fresh.
+The default API port is `8080` (`PORT` in `.env`). Stop the stack with `Ctrl-C`; `xc down` removes the containers. The named `postgres_data` volume keeps database data across restarts and `xc down`; Valkey runs without persistence for local SSE fan-out. Remove Postgres data with `docker compose down -v` to start fresh.
 
 You can also start the containers directly:
 
@@ -60,11 +61,12 @@ Migrations are plain SQL files in `migrations/` using tern single-file format (`
 
 ## Configuration
 
-Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports and database credentials and passes an in-network `DATABASE_URL` to the API container; the host `xc migrate` and `xc run` tasks load `.env` and derive a localhost `DATABASE_URL` from the `POSTGRES_*` values unless `DATABASE_URL` is explicitly set.
+Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports and credentials, passes an in-network `DATABASE_URL` (`db:5432`) and `VALKEY_URL` (`valkey:6379`) to the API container, and starts Valkey as a required sidecar; the host `xc migrate` and `xc run` tasks load `.env` and derive a localhost `DATABASE_URL` from the `POSTGRES_*` values unless `DATABASE_URL` is explicitly set.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | derived locally | Postgres connection string; Compose sets the in-network URL and host `xc` tasks derive `localhost` from `POSTGRES_*` |
+| `VALKEY_URL` | `redis://localhost:6379/0` in `.env`; `redis://valkey:6379/0` in Compose | Required Valkey connection URL for SSE fan-out and revocation |
 | `PORT` | `8080` | API listen port; Compose maps this host port to container port 8080 |
 | `ENV` | `dev` | `dev`, `test` or `prod` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
@@ -72,21 +74,43 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 | `SHUTDOWN_TIMEOUT` | `10s` | Graceful shutdown timeout |
 | `SESSION_TTL` | `720h` | Session lifetime |
 | `SESSION_REFRESH_INTERVAL` | `1h` | Minimum interval between sliding session refreshes |
-| `PUBLIC_APP_URL` | `https://tabclash.party` | Base URL for match share links (`{PUBLIC_APP_URL}/m/{token}`) and derived OIDC callbacks (`{PUBLIC_APP_URL}/auth/callback/{provider}`); `.env.example` sets `http://localhost:5173` locally |
+| `PUBLIC_APP_URL` | `https://tabclash.party` | Base URL for derived OIDC callbacks (`{PUBLIC_APP_URL}/auth/callback/{provider}`); `.env.example` sets `http://localhost:5173` locally |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset / unset | Google OIDC client; leave ID and secret blank to disable sign-in locally. Redirect URI is derived from `PUBLIC_APP_URL` |
 | `GOOGLE_ISSUER_URL` | `https://accounts.google.com` | Optional Google OIDC issuer override |
 | `SLACK_CLIENT_ID` / `SLACK_CLIENT_SECRET` | unset / unset | Slack OIDC client (identity scopes only); leave ID and secret blank to disable locally. Redirect URI is derived from `PUBLIC_APP_URL` |
 | `SLACK_ISSUER_URL` | `https://slack.com` | Optional Slack OIDC issuer override |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` / `POSTGRES_PORT` | `tabclash` / `tabclash` / `tabclash` / `5432` | Local Compose database credentials and host port |
+| `VALKEY_PORT` | `6379` | Host port exposed for local Valkey (Compose API still uses `valkey:6379`) |
+| `SSE_MAX_STREAMS_PER_MATCH` | `64` | Per-replica active stream cap for one match (`503` beyond) |
+| `SSE_MAX_STREAMS_PER_USER` | `8` | Per-replica active stream cap for one authenticated user (`503` beyond) |
+| `JOB_POLL_INTERVAL` | `5s` | Background job poller interval |
+| `JOB_LOCK_TIMEOUT` | `5m` | Stale job lock timeout before requeue |
+| `JOB_MAX_ATTEMPTS` | `10` | Maximum attempts before a job fails permanently |
+| `JOB_RETRY_BACKOFF` | `30s` | Retry backoff base (multiplied by attempt) |
+| `MATCH_REMINDER_AFTER` | `6h` | Open-match reminder delay |
+| `MATCH_EXPIRY_AFTER` | `72h` | Open-match expiry delay |
+| `RESULT_AUTO_VALIDATE_AFTER` | `24h` | Pending-result default validation delay |
 | `TEST_DATABASE_URL` | unset | Optional Postgres integration test database; name must end in `_test` |
+| `TEST_VALKEY_URL` | unset | Optional Valkey integration test URL (for multi-replica broker tests) |
+
+## Match and rating lifecycle
+
+A match becomes final when its score is agreed by opponent confirmation, 24-hour auto-validation while still pending (disputed results do not auto-validate), or group owner/admin dispute resolution/edit. Final `valid` and `voided` matches are immutable: no edits, disputes, voids or reinstatements afterward. Agreed rated matches are applied to per-player `rating_snapshots` incrementally in agreement-time order by the scheduled `rating_apply` job; leaderboards read snapshots only.
 
 ## Endpoints
 
 - `GET /api/health` — liveness/readiness check
 - `GET /metrics` — Prometheus metrics
-- `GET /api/me` — current user, identities, opt-in, board status, placement progress (session cookie)
+- `GET /api/me` — current user, linked identities, and display `timezone` (session cookie)
 - `DELETE /api/me` — delete and anonymize the current account; requires a session created within the last 5 minutes (session cookie, no body; confirmation is in the client)
-- `PUT /api/me/leaderboard-optin` — update opt-in state (session cookie, JSON body)
+- `PUT /api/me/timezone` — set an IANA timezone with `{"timezone":"Europe/Madrid"}`; empty falls back to `UTC` (session cookie, JSON body)
+- `GET /api/me/xp` — private account-level XP total, level (`floor(sqrt(xp/100))+1`), progress, next-level threshold, and recent gains (session cookie)
+- `GET /api/me/achievements` — full achievement catalog with permanent unlock state/timestamps and live owner progress (session cookie)
+- `GET /api/me/streak` — current/longest weekly streak in the user's local Monday-Sunday weeks, plus `at_risk` and `current_week_has_match` (session cookie)
+- `GET /api/me/recap` — in-app weekly recap for the current local week, or `?week=YYYY-MM-DD`; returns `has_matches` and matches, W/L, XP, rating deltas, achievements, best win and nemesis changes (session cookie)
+- `GET /api/users/{id}/profile` — profile card; viewers see only unlocked achievements, the owner sees all with live progress; 404 for outsiders (session cookie)
+- `GET /api/notifications` — list recent in-app notifications with unread state; optional `limit` 1-100 default 20 (session cookie)
+- `POST /api/notifications/{id}/read` — mark an in-app notification read, 204 (session cookie, no body, JSON request header)
 - `POST /api/auth/logout` — revoke the current session (session cookie)
 - `POST /api/auth/logout-all` — revoke every session for the user (session cookie)
 - `GET /api/auth/google/start` — begin Google OIDC sign-in
@@ -107,36 +131,38 @@ Copy `.env.example` to `.env` for local defaults. Compose reads `.env` for ports
 - `PATCH /api/groups/{id}/members/{uid}` — promote or demote a non-owner member with `{"role":"admin"|"member"}`; admin or owner only (session cookie, JSON body)
 - `DELETE /api/groups/{id}/members/{uid}` — remove a non-owner member, or leave the group by passing your own user ID; admins/owners for others, any non-owner for self (session cookie, no body)
 - `POST /api/groups/{id}/transfer` — transfer ownership to an existing admin with `{"user_id":"..."}`; owner only (session cookie, JSON body)
-- `POST /api/groups/{id}/matches` — create a group match lobby with `{"sport":"foosball|table_tennis","format":"singles|doubles","best_of":1}`; creator is on Team A and the remaining slots stay open; respects enabled sports, per-sport `best_of` and `match_creation` (`members` or `admins`) (session cookie, JSON body)
-- `POST /api/matches` — create a general match lobby with no owning group and the same body; any signed-in user, creator on Team A (session cookie, JSON body)
-- `GET /api/groups/{id}/matches` — list the group's matches with cursor pagination (`limit` 1–100 default 20, `cursor`) and filters `sport`, `format`, `state`, `player`; returns `{matches, next_cursor}` without `share`/`events`; group member only (session cookie)
-- `GET /api/me/matches` — list all matches the caller participated in (group and general), same cursor pagination and list item shape, no filters (session cookie)
-- `GET /api/matches/{id}` — match detail including participants, open slots, share link and event timeline; participant or group member for group matches, participant only for general matches (session cookie)
-- `GET /api/matches/{id}/stream` — Server-Sent Events (`text/event-stream`) stream for live open-match updates; sends `match_updated` events with `match_id`, `state` and optional terminal `status` (`score_submitted` closes every stream for the match), plus periodic heartbeat comments; same access as match detail, `409` for non-open matches (session cookie); not subject to the normal request timeout; connections are capped per match/user and end after 30 minutes so EventSource reconnects while open
-- `POST /api/matches/{id}/share` — return the current share `{token,url,open_slots}`, or rotate it in place with `{"regenerate":true}`; group member or participant (session cookie, optional JSON body)
-- `GET /api/matches/share/{token}` — public preview of a shared match: sport, format, best-of, state, `group` (`{id,name}` or `null`), participants and open slots (public, no session)
-- `GET /api/matches/share/{token}/stream` — public Server-Sent Events stream for an active, open share token; closes when the token is rotated or the score is submitted (public, no session); same per-match cap and 30-minute lifetime. Connection-attempt rate limiting is tracked in #39
-- `POST /api/matches/share/{token}/join` — claim an open slot with `{"side":"A"|"B"}`; joining is acceptance, idempotent for existing participants, 403 for a non-member of a group match, 409 for a full side or non-open match (session cookie, JSON body)
-- `POST /api/matches/{id}/result` — submit `{"final":[10,7]}` for best-of-1 or `{"final":[2,1],"games":[[11,9],[11,13],[11,7]]}` for best-of-N; validates targets/leads/series length, moves `open → pending`, returns `{match:{id,state:"pending"},preview:null}` until the rating engine is wired; participant only with a full roster (session cookie, JSON body)
-
+- `POST /api/groups/{id}/matches` — create a group match lobby with `{"sport":"foosball|table_tennis","format":"singles|doubles","best_of":1,"friendly":false}`; creator is on Team A, remaining slots stay open, `friendly` defaults false; respects enabled sports, per-sport `best_of` and `match_creation` (`members` or `admins`) (session cookie, JSON body)
+- `GET /api/groups/{id}/matches` — list the group's matches with cursor pagination (`limit` 1-100 default 20, `cursor`) and filters `sport`, `format`, `state` (`open|expired|pending|disputed|valid|voided`), `player`; returns `{matches, next_cursor}` without `events`; includes `revision` and `submitted_by`; group member only (session cookie)
+- `GET /api/groups/{id}/leaderboards?sport=&format=` — ranked group leaderboard entries (`rank`, `user_id`, `name`, `avatar`, `rating`, `matches_played`, `wins`, `win_rate`, `recent_form` newest-first W/L) read directly from persisted rating snapshots for group members with at least 5 agreed rated matches; tiebreak rating desc, matches desc, name asc (session cookie)
+- `GET /api/groups/{id}/rivalries?sport=&format=` — the signed-in member's private top 3 rivals (meetings, wins, losses, last_played) and nemesis (min 3 meetings) for one group/sport/format (session cookie)
+- `GET /api/me/matches` — list matches the caller participated in within groups they currently belong to, same cursor pagination and list item shape, no filters (session cookie)
+- `GET /api/matches/{id}` — match detail including `revision`, `submitted_by`, `friendly`, `has_open_dispute`, `open_dispute`, participants, open slots, event timeline, and participant-only `head_to_head`; current group member only (session cookie)
+- `GET /api/matches/{id}/stream` — authenticated Server-Sent Events (`text/event-stream`) stream for live `open`, `pending`, and `disputed` matches; sends a jittered `retry` hint, an immediate initial `match_updated` compact snapshot, then updates with `match_id`, `state`, `revision`, and compact `match` fields (`score`, `submitted_by`, `submitted_at`, participant `user_id`/`name`/`side`, `open_slots`, `has_open_dispute`, compact `events`); `match` is `null` as a refetch fallback, and event payload data (including dispute reasons), avatars, `head_to_head`, and confirmation fields are omitted; terminal `valid`/`voided`/`expired` snapshots are sent then the stream closes, and non-live matches return `409`; heartbeats are sent every 15 seconds; lifetimes are jittered (27–30 minutes for `open`; 45–60 seconds for `pending`/`disputed`, with an open stream entering non-open closing within 60 seconds of that transition); caps are 64 per match and 8 per user per replica (configurable); Valkey loss closes local streams and returns `503` for new ones; logout/membership/group revocation closes streams and active open streams recheck session and membership every 5 minutes (session cookie)
+- `POST /api/matches/{id}/join` — current group member claims an open slot with `{"side":"A"|"B"}`; joining is acceptance and idempotent for an existing participant (returns current detail without event/publish); unknown match or non-member returns `404`; invalid side `400`; non-open or full side `409`; successful join returns match detail and publishes a snapshot (session cookie, JSON body)
+- `POST /api/matches/{id}/result` — submit `{"final":[10,7]}` for best-of-1 or `{"final":[2,1],"games":[[11,9],[11,13],[11,7]]}` for best-of-N; validates targets/leads/series length and blocks until the global minimum duration since the latest lobby join elapsed (foosball 60s, table tennis 120s), returning 409 `match_too_short`; moves `open → pending`, returns `{match:{id,state:"pending"},preview:null}`; any participant with a full roster (session cookie, JSON body)
+- `POST /api/matches/{id}/confirm` — opposing participant confirms a pending result, moving it `pending → valid`, recording `confirmed_by`/`confirmed_at`, and awarding the explicit-confirmation XP/achievement path; idempotent for the same confirmer (session cookie, no body, JSON request header)
+- `POST /api/matches/{id}/dispute` — opposing participant disputes a pending result with optional `{"reason":"..."}` (max 500 chars), moving it `pending → disputed` and blocking auto-validation; returns `{match:{id,state:"disputed"},dispute}`; agreed results are immutable (session cookie, optional JSON body)
+- `POST /api/matches/{id}/resolve` — group owner/admin resolves a disputed match with `{"resolution":"valid"|"voided"}` (also accepts common aliases); moves `disputed → valid` (agreed, immutable; triggers incremental rating application and engagement when rated) or `disputed → voided` (terminal, never rated); returns `{match,preview:null}` (session cookie, JSON body)
+- `PATCH /api/matches/{id}` — group owner/admin edits a pending or disputed match `{"score":{...},"state":"pending"|"valid"|"voided"}` (at least one field; score/state finalization agrees or voids the result); agreed matches are immutable and participants never change (session cookie, JSON body)
 ## Tests
 
-`xc test` runs the unit tests; the Postgres integration tests (schema, constraints, seed and store integration tests) run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`. Create the test database once in Compose, then run:
+`xc test` runs the unit tests; the Postgres integration tests (schema, constraints, seed and store integration tests) run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`. Valkey broker tests and the DB integration tests that construct the match service also require `TEST_VALKEY_URL`. Create the test database once in Compose, then run:
 
 ```bash
 docker compose exec db createdb -U tabclash tabclash_test
-TEST_DATABASE_URL="postgres://tabclash:tabclash@localhost:5432/tabclash_test?sslmode=disable" xc test
+TEST_DATABASE_URL="postgres://tabclash:tabclash@localhost:5432/tabclash_test?sslmode=disable" \
+TEST_VALKEY_URL="redis://localhost:6379/0" xc test
 ```
 
-The tests reset the schema with tern and refuse to run unless the database name ends in `_test`. CI creates and runs against its own Postgres service automatically.
+The tests reset the schema with tern and refuse to run unless the database name ends in `_test`. CI creates and runs against its own Postgres and Valkey service containers automatically.
 
 ## Tasks
 
 ### db
-Start Postgres in the background and wait for its healthcheck.
+Start Postgres and Valkey in the background and wait for their healthchecks.
 Run: once
 ```
-docker compose up -d --wait db
+docker compose up -d --wait db valkey
 ```
 
 ### migrate
@@ -160,14 +186,14 @@ docker compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d 
 ```
 
 ### dev
-Start the full local stack (Postgres + API) with migrations and seed data.
+Start the full local stack (Postgres + Valkey + API) with migrations and seed data.
 Requires: db, migrate, seed
 ```
 docker compose up --build
 ```
 
 ### run
-Run the API on the host with `go run` against the Compose Postgres database.
+Run the API on the host with `go run` against the Compose Postgres and Valkey services.
 Requires: db, migrate
 ```
 . scripts/env.sh
@@ -183,7 +209,7 @@ docker compose down
 ```
 
 ### test
-Run the Go test suite. Postgres integration tests run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`.
+Run the Go test suite. Postgres integration tests run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`; Valkey broker integration tests run when `TEST_VALKEY_URL` is set.
 ```
 go test -race -count=1 ./...
 ```

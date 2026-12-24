@@ -50,16 +50,25 @@ type PolicyService interface {
 	CanTransferOwnership(actorID, groupID uuid.UUID, membership, target *policy.Membership) policy.Decision
 }
 
-// Service implements group, membership, and invite behavior.
-type Service struct {
-	store  Store
-	policy PolicyService
-	now    func() time.Time
+// StreamRevoker publishes targeted revocation control messages for live match
+// streams after membership changes.
+type StreamRevoker interface {
+	RevokeMembership(ctx context.Context, groupID, userID uuid.UUID)
+	RevokeGroup(ctx context.Context, groupID uuid.UUID)
 }
 
-// NewService constructs a Service.
-func NewService(store Store, policyService PolicyService) *Service {
-	return &Service{store: store, policy: policyService, now: time.Now}
+// Service implements group, membership, and invite behavior.
+type Service struct {
+	store   Store
+	policy  PolicyService
+	revoker StreamRevoker
+	now     func() time.Time
+}
+
+// NewService constructs a Service with its dependencies and live-stream
+// revocation publisher.
+func NewService(store Store, policyService PolicyService, revoker StreamRevoker) *Service {
+	return &Service{store: store, policy: policyService, revoker: revoker, now: time.Now}
 }
 
 // Create creates a group, its owner membership, and its invite token
@@ -208,7 +217,13 @@ func (s *Service) Delete(ctx context.Context, userID, groupID uuid.UUID) error {
 	if err := service.PolicyError(s.policy.CanDeleteGroup(userID, groupID, &membership)); err != nil {
 		return err
 	}
-	return s.store.SoftDeleteGroup(ctx, groupID, s.now().UTC())
+	if err := s.store.SoftDeleteGroup(ctx, groupID, s.now().UTC()); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeGroup(ctx, groupID)
+	}
+	return nil
 }
 
 // ListMembers returns a group's members. Only members may call it.
@@ -260,7 +275,13 @@ func (s *Service) RemoveMember(ctx context.Context, userID, groupID, targetID uu
 	if err := service.PolicyError(decision); err != nil {
 		return err
 	}
-	return s.store.DeleteMembership(ctx, groupID, targetID)
+	if err := s.store.DeleteMembership(ctx, groupID, targetID); err != nil {
+		return err
+	}
+	if s.revoker != nil {
+		s.revoker.RevokeMembership(ctx, groupID, targetID)
+	}
+	return nil
 }
 
 // TransferOwnership transfers ownership to an existing admin of the group.

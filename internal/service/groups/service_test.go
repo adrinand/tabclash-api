@@ -234,7 +234,7 @@ var (
 
 func newTestService() (*Service, *fakeStore) {
 	store := newFakeStore()
-	return NewService(store, policy.NewPolicyService()), store
+	return NewService(store, policy.NewPolicyService(), nil), store
 }
 
 func createTestGroup(t *testing.T, svc *Service) Group {
@@ -777,3 +777,39 @@ func TestJoinValidation(t *testing.T) {
 }
 
 func strPtr(value string) *string { return &value }
+
+type fakeStreamRevoker struct {
+	memberships []string
+	groups      []uuid.UUID
+}
+
+func (f *fakeStreamRevoker) RevokeMembership(_ context.Context, groupID, userID uuid.UUID) {
+	f.memberships = append(f.memberships, groupID.String()+":"+userID.String())
+}
+
+func (f *fakeStreamRevoker) RevokeGroup(_ context.Context, groupID uuid.UUID) {
+	f.groups = append(f.groups, groupID)
+}
+
+func TestMembershipAndGroupChangesPublishStreamRevocation(t *testing.T) {
+	store := newFakeStore()
+	revoker := &fakeStreamRevoker{}
+	svc := NewService(store, policy.NewPolicyService(), revoker)
+	ctx := context.Background()
+	group := createTestGroup(t, svc)
+	store.addMember(group.ID, memberID, policy.RoleMember)
+
+	if err := svc.RemoveMember(ctx, memberID, group.ID, memberID); err != nil {
+		t.Fatalf("RemoveMember() error = %v", err)
+	}
+	if err := svc.Delete(ctx, ownerID, group.ID); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	wantMembership := group.ID.String() + ":" + memberID.String()
+	if len(revoker.memberships) != 1 || revoker.memberships[0] != wantMembership {
+		t.Errorf("revoked memberships = %v, want [%s]", revoker.memberships, wantMembership)
+	}
+	if len(revoker.groups) != 1 || revoker.groups[0] != group.ID {
+		t.Errorf("revoked groups = %v, want [%s]", revoker.groups, group.ID)
+	}
+}

@@ -12,7 +12,6 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/service"
 	authsvc "github.com/adrinand/tabclash-api/internal/service/auth"
-	placementsvc "github.com/adrinand/tabclash-api/internal/service/placement"
 	policysvc "github.com/adrinand/tabclash-api/internal/service/policy"
 	"github.com/adrinand/tabclash-api/internal/store"
 )
@@ -39,10 +38,10 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 
 	svc := authsvc.NewService(
 		store.NewAccountsStore(pool),
-		placementsvc.NewService(store.NewRatingsStore(pool)),
 		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
+		nil,
 	)
 	rawToken, expiresAt, err := svc.CreateSession(ctx, userID)
 	if err != nil {
@@ -160,7 +159,7 @@ func TestAuthStoreSessionLifecycle(t *testing.T) {
 	}
 }
 
-func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
+func TestAuthStoreMeAndUpdateTimezone(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()
 
@@ -178,78 +177,22 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	defer pool.Close()
 
 	user1 := uuid.MustParse("01900000-0000-7000-8000-000000000001")
-	user2 := uuid.MustParse("01900000-0000-7000-8000-000000000002")
-	user3 := uuid.MustParse("01900000-0000-7000-8000-000000000003")
-	user4 := uuid.MustParse("01900000-0000-7000-8000-000000000004")
 	execOK(t, pool, `
 		INSERT INTO users (id, name, email, avatar) VALUES
-			($1, 'Ana', 'ana@example.com', NULL),
-			($2, 'Ben', NULL, NULL),
-			($3, 'Cara', NULL, NULL),
-			($4, 'Dani', NULL, NULL)
-	`, user1, user2, user3, user4)
+			($1, 'Ana', 'ana@example.com', NULL)
+	`, user1)
 	execOK(t, pool, `
 		INSERT INTO identities (id, user_id, provider, subject) VALUES
 			($1, $2, 'slack', 'slack-sub'),
 			($3, $2, 'google', 'google-sub')
 	`, uuid.NewString(), user1, uuid.NewString())
 
-	insertMatch := func(sport, format, state string, generalExcluded bool, participants map[uuid.UUID]string) uuid.UUID {
-		id := uuid.New()
-		execOK(t, pool, `
-			INSERT INTO matches (id, created_by, sport, format, state, best_of, general_excluded, share_token)
-			VALUES ($1, $2, $3, $4, $5, 1, $6, $7)
-		`, id, user1, sport, format, state, generalExcluded, id.String())
-		for userID, side := range participants {
-			execOK(t, pool, `
-				INSERT INTO match_participants (match_id, user_id, side, group_member_at_play)
-				VALUES ($1, $2, $3, true)
-			`, id, userID, side)
-		}
-		return id
-	}
-
-	// Foosball singles: valid, one opponent.
-	insertMatch("foosball", "singles", "valid", false, map[uuid.UUID]string{
-		user1: "A",
-		user2: "B",
-	})
-	// Foosball doubles: teammate is not an opponent; two distinct opponents.
-	insertMatch("foosball", "doubles", "valid", false, map[uuid.UUID]string{
-		user1: "A",
-		user2: "A",
-		user3: "B",
-		user4: "B",
-	})
-	// Excluded and non-valid matches do not count toward placement.
-	insertMatch("table_tennis", "singles", "valid", true, map[uuid.UUID]string{
-		user1: "A",
-		user2: "B",
-	})
-	insertMatch("table_tennis", "singles", "pending", false, map[uuid.UUID]string{
-		user1: "A",
-		user2: "B",
-	})
-
-	execOK(t, pool, `
-		INSERT INTO rating_snapshots (id, user_id, scope_type, sport, format, rating, matches_played)
-		VALUES ($1, $2, 'general', 'foosball', 'singles', 1000, 0)
-	`, uuid.NewString(), user1)
-	var beforeRatingValue, beforeMatchesPlayed int
-	var beforeUpdatedAt time.Time
-	if err := pool.QueryRow(ctx, `
-		SELECT rating, matches_played, updated_at FROM rating_snapshots
-		WHERE user_id = $1 AND scope_type = 'general' AND sport = 'foosball' AND format = 'singles'
-	`, user1).Scan(&beforeRatingValue, &beforeMatchesPlayed, &beforeUpdatedAt); err != nil {
-		t.Fatalf("query rating snapshot before: %v", err)
-	}
-
 	svc := authsvc.NewService(
 		store.NewAccountsStore(pool),
-		placementsvc.NewService(store.NewRatingsStore(pool)),
 		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
+		nil,
 	)
 	me, err := svc.Me(ctx, user1)
 	if err != nil {
@@ -261,65 +204,26 @@ func TestAuthStoreMeAndLeaderboardOptIn(t *testing.T) {
 	if len(me.Identities) != 2 || me.Identities[0].Provider != "google" || me.Identities[1].Provider != "slack" {
 		t.Errorf("Identities = %+v", me.Identities)
 	}
-	if me.LeaderboardOptIn || me.GeneralBoardStatus != "eligible" || me.IsPlatformAdmin {
-		t.Errorf("Me flags = %+v", me)
-	}
-	if len(me.Placement) != 4 {
-		t.Fatalf("Placement entries = %d, want 4: %+v", len(me.Placement), me.Placement)
-	}
-	progress := make(map[string]placementsvc.PlacementProgress)
-	for _, entry := range me.Placement {
-		progress[entry.Sport+"/"+entry.Format] = entry
-		if entry.MatchesRequired != placementsvc.MatchesRequired || entry.OpponentsRequired != placementsvc.OpponentsRequired {
-			t.Errorf("placement requirements = %+v", entry)
-		}
-	}
-	if got := progress["foosball/singles"]; got.Matches != 1 || got.Opponents != 1 || got.Placed {
-		t.Errorf("foosball/singles progress = %+v, want 1 match, 1 opponent", got)
-	}
-	if got := progress["foosball/doubles"]; got.Matches != 1 || got.Opponents != 2 || got.Placed {
-		t.Errorf("foosball/doubles progress = %+v, want 1 match, 2 opponents", got)
-	}
-	if got := progress["table_tennis/singles"]; got.Matches != 0 || got.Opponents != 0 {
-		t.Errorf("table_tennis/singles progress = %+v, want 0/0", got)
-	}
-	if got := progress["table_tennis/doubles"]; got.Matches != 0 || got.Opponents != 0 {
-		t.Errorf("table_tennis/doubles progress = %+v, want 0/0", got)
+	if me.Timezone != "UTC" {
+		t.Errorf("timezone = %q, want UTC", me.Timezone)
 	}
 
-	updated, err := svc.UpdateLeaderboardOptIn(ctx, user1, true)
+	updated, err := svc.UpdateTimezone(ctx, user1, "Europe/Madrid")
 	if err != nil {
-		t.Fatalf("UpdateLeaderboardOptIn(true) error = %v", err)
+		t.Fatalf("UpdateTimezone() error = %v", err)
 	}
-	if !updated.LeaderboardOptIn {
-		t.Error("returned Me did not enable leaderboard_opt_in")
+	if updated.Timezone != "Europe/Madrid" {
+		t.Errorf("updated timezone = %q, want Europe/Madrid", updated.Timezone)
 	}
-	var persisted bool
-	if err := pool.QueryRow(ctx, `SELECT leaderboard_opt_in FROM users WHERE id = $1`, user1).Scan(&persisted); err != nil {
-		t.Fatalf("query opt-in: %v", err)
+	var persisted string
+	if err := pool.QueryRow(ctx, `SELECT timezone FROM users WHERE id = $1`, user1).Scan(&persisted); err != nil {
+		t.Fatalf("query timezone: %v", err)
 	}
-	if !persisted {
-		t.Error("leaderboard_opt_in was not persisted")
+	if persisted != "Europe/Madrid" {
+		t.Errorf("persisted timezone = %q, want Europe/Madrid", persisted)
 	}
-	var afterRatingValue, afterMatchesPlayed int
-	var afterUpdatedAt time.Time
-	if err := pool.QueryRow(ctx, `
-		SELECT rating, matches_played, updated_at FROM rating_snapshots
-		WHERE user_id = $1 AND scope_type = 'general' AND sport = 'foosball' AND format = 'singles'
-	`, user1).Scan(&afterRatingValue, &afterMatchesPlayed, &afterUpdatedAt); err != nil {
-		t.Fatalf("query rating snapshot after: %v", err)
-	}
-	if afterRatingValue != beforeRatingValue || afterMatchesPlayed != beforeMatchesPlayed || !afterUpdatedAt.Equal(beforeUpdatedAt) {
-		t.Errorf("opt-in changed rating snapshot: before rating=%d matches=%d updated=%v, after rating=%d matches=%d updated=%v",
-			beforeRatingValue, beforeMatchesPlayed, beforeUpdatedAt, afterRatingValue, afterMatchesPlayed, afterUpdatedAt)
-	}
-
-	updated, err = svc.UpdateLeaderboardOptIn(ctx, user1, false)
-	if err != nil {
-		t.Fatalf("UpdateLeaderboardOptIn(false) error = %v", err)
-	}
-	if updated.LeaderboardOptIn {
-		t.Error("returned Me did not disable leaderboard_opt_in")
+	if _, err := svc.UpdateTimezone(ctx, user1, "Not/A_Zone"); !errors.Is(err, service.ErrValidation) {
+		t.Errorf("UpdateTimezone(invalid) error = %v, want ErrValidation", err)
 	}
 
 	// Deleted users cannot load account data or authenticate an existing session.
@@ -359,10 +263,10 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 	accounts := store.NewAccountsStore(pool)
 	svc := authsvc.NewService(
 		accounts,
-		placementsvc.NewService(store.NewRatingsStore(pool)),
 		policysvc.NewPolicyService(),
 		720*time.Hour,
 		time.Hour,
+		nil,
 	)
 
 	userID := uuid.MustParse("01900000-0000-7000-8000-000000000001")
@@ -371,9 +275,9 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 	matchID := uuid.New()
 
 	execOK(t, pool, `
-		INSERT INTO users (id, name, email, avatar, leaderboard_opt_in) VALUES
-			($1, 'Ana', 'ana@example.com', 'https://example.com/ana.png', true),
-			($2, 'Ben', 'ben@example.com', NULL, true)
+		INSERT INTO users (id, name, email, avatar) VALUES
+			($1, 'Ana', 'ana@example.com', 'https://example.com/ana.png'),
+			($2, 'Ben', 'ben@example.com', NULL)
 	`, userID, opponentID)
 	execOK(t, pool, `
 		INSERT INTO identities (id, user_id, provider, subject) VALUES
@@ -388,8 +292,8 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 			($3, $2, 'member')
 	`, userID, groupID, opponentID)
 	execOK(t, pool, `
-		INSERT INTO matches (id, group_id, created_by, submitted_by, sport, format, state, best_of, share_token)
-		VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1, 'auth-store-share-1')
+		INSERT INTO matches (id, group_id, created_by, submitted_by, sport, format, state, best_of)
+		VALUES ($1, $2, $3, $3, 'foosball', 'singles', 'valid', 1)
 	`, matchID, groupID, userID)
 	execOK(t, pool, `
 		INSERT INTO match_participants (match_id, user_id, side, group_member_at_play) VALUES
@@ -401,15 +305,15 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 		VALUES ($1, $2, $3, 'created')
 	`, uuid.New(), matchID, userID)
 	execOK(t, pool, `
-		INSERT INTO rating_snapshots (id, user_id, scope_type, sport, format, rating, matches_played) VALUES
-			($1, $2, 'general', 'foosball', 'singles', 1050, 3),
-			($3, $4, 'general', 'foosball', 'singles', 995, 4)
-	`, uuid.New(), userID, uuid.New(), opponentID)
+		INSERT INTO rating_snapshots (id, user_id, group_id, sport, format, rating, matches_played) VALUES
+			($1, $2, $5, 'foosball', 'singles', 1050, 3),
+			($3, $4, $5, 'foosball', 'singles', 995, 4)
+	`, uuid.New(), userID, uuid.New(), opponentID, groupID)
 	execOK(t, pool, `
-		INSERT INTO rating_changes (id, match_id, user_id, scope_type, sport, format, before, after, weight, weight_reason) VALUES
-			($1, $2, $3, 'general', 'foosball', 'singles', 1050, 1040, 1.0, 'match result'),
-			($4, $2, $5, 'general', 'foosball', 'singles', 995, 1005, 1.0, 'match result')
-	`, uuid.New(), matchID, userID, uuid.New(), opponentID)
+		INSERT INTO rating_changes (id, match_id, user_id, group_id, sport, format, before, after) VALUES
+			($1, $2, $3, $6, 'foosball', 'singles', 1050, 1040),
+			($4, $2, $5, $6, 'foosball', 'singles', 995, 1005)
+	`, uuid.New(), matchID, userID, uuid.New(), opponentID, groupID)
 	execOK(t, pool, `
 		INSERT INTO sessions (id, user_id, expires_at)
 		VALUES ($1, $2, now() + interval '1 hour')
@@ -438,14 +342,14 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `
 		SELECT updated_at FROM rating_snapshots
-		WHERE user_id = $1 AND scope_type = 'general' AND sport = 'foosball' AND format = 'singles'
-	`, userID).Scan(&beforeTargetUpdatedAt); err != nil {
+		WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'
+	`, userID, groupID).Scan(&beforeTargetUpdatedAt); err != nil {
 		t.Fatalf("query target rating updated_at: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `
 		SELECT updated_at FROM rating_snapshots
-		WHERE user_id = $1 AND scope_type = 'general' AND sport = 'foosball' AND format = 'singles'
-	`, opponentID).Scan(&beforeOpponentUpdatedAt); err != nil {
+		WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'
+	`, opponentID, groupID).Scan(&beforeOpponentUpdatedAt); err != nil {
 		t.Fatalf("query opponent rating updated_at: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `
@@ -535,14 +439,14 @@ func TestAuthStoreDeleteAccountAnonymizesAndPreservesHistory(t *testing.T) {
 	)
 	if err := pool.QueryRow(ctx, `
 		SELECT rating, matches_played, updated_at FROM rating_snapshots
-		WHERE user_id = $1 AND scope_type = 'general' AND sport = 'foosball' AND format = 'singles'
-	`, userID).Scan(&targetRating, &targetMatches, &targetUpdated); err != nil {
+		WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'
+	`, userID, groupID).Scan(&targetRating, &targetMatches, &targetUpdated); err != nil {
 		t.Fatalf("query target rating after delete: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `
 		SELECT rating, matches_played, updated_at FROM rating_snapshots
-		WHERE user_id = $1 AND scope_type = 'general' AND sport = 'foosball' AND format = 'singles'
-	`, opponentID).Scan(&opponentRating, &opponentMatches, &opponentUpdated); err != nil {
+		WHERE user_id = $1 AND group_id = $2 AND sport = 'foosball' AND format = 'singles'
+	`, opponentID, groupID).Scan(&opponentRating, &opponentMatches, &opponentUpdated); err != nil {
 		t.Fatalf("query opponent rating after delete: %v", err)
 	}
 	if targetRating != 1050 || targetMatches != 3 || !targetUpdated.Equal(beforeTargetUpdatedAt) {

@@ -13,6 +13,7 @@ const (
 	CodeNotFound           = "not_found"
 	CodeMethodNotAllowed   = "method_not_allowed"
 	CodeConflict           = "conflict"
+	CodeMatchTooShort      = "match_too_short"
 	CodePayloadTooLarge    = "payload_too_large"
 	CodeRateLimited        = "rate_limited"
 	CodeTimeout            = "timeout"
