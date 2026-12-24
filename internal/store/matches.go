@@ -69,6 +69,41 @@ func (s *MatchesStore) GetMembership(ctx context.Context, groupID, userID uuid.U
 	return queryMembership(ctx, s.db, groupID, userID)
 }
 
+// ListGroupManagers returns the current owner/admin memberships for a live
+// group, used for conflict-of-interest authorization on match resolution and
+// edits.
+func (s *MatchesStore) ListGroupManagers(ctx context.Context, groupID uuid.UUID) ([]policy.Manager, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT m.user_id, m.role
+		FROM memberships m
+		JOIN groups g ON g.id = m.group_id
+		JOIN users u ON u.id = m.user_id
+		WHERE m.group_id = $1 AND g.deleted_at IS NULL AND u.deleted_at IS NULL
+			AND m.role IN ('owner', 'admin')
+		ORDER BY CASE m.role WHEN 'owner' THEN 0 ELSE 1 END, m.joined_at, m.user_id
+	`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	managers := make([]policy.Manager, 0)
+	for rows.Next() {
+		var (
+			manager policy.Manager
+			role    string
+		)
+		if err := rows.Scan(&manager.UserID, &role); err != nil {
+			return nil, err
+		}
+		manager.Role = policy.Role(role)
+		managers = append(managers, manager)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return managers, nil
+}
+
 // CreateMatch inserts the match, creator, event, seed, and reminder/expiry jobs
 // atomically.
 func (s *MatchesStore) CreateMatch(ctx context.Context, match matches.Match, creator matches.Participant, event matches.Event) error {

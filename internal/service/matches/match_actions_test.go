@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/adrinand/tabclash-api/internal/service"
+	"github.com/adrinand/tabclash-api/internal/service/policy"
 )
 
 func TestCreateFriendlyMatch(t *testing.T) {
@@ -322,7 +323,7 @@ func TestAdminCanVoidPendingAndDisputedMatch(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	pending := f.fullMatch(t, SportFoosball, false)
-	edited, err := f.svc.Edit(ctx, f.owner, pending.ID, EditInput{State: strPtr(StateVoided)})
+	edited, err := f.svc.Edit(ctx, f.admin, pending.ID, EditInput{State: strPtr(StateVoided)})
 	if err != nil || edited.State != StateVoided {
 		t.Fatalf("Edit(pending void) = %+v, %v", edited, err)
 	}
@@ -334,7 +335,7 @@ func TestAdminCanVoidPendingAndDisputedMatch(t *testing.T) {
 	if _, err := f.svc.Dispute(ctx, f.member, disputed.ID, DisputeInput{Reason: "wrong"}); err != nil {
 		t.Fatalf("Dispute() error = %v", err)
 	}
-	edited, err = f.svc.Edit(ctx, f.owner, disputed.ID, EditInput{Score: &ResultInput{Final: []int{11, 5}}, State: strPtr(StateValid)})
+	edited, err = f.svc.Edit(ctx, f.admin, disputed.ID, EditInput{Score: &ResultInput{Final: []int{11, 5}}, State: strPtr(StateValid)})
 	if err != nil || edited.State != StateValid || edited.Score == nil || edited.Score.Final[0] != 11 {
 		t.Fatalf("Edit(disputed valid) = %+v, %v", edited, err)
 	}
@@ -396,3 +397,94 @@ func TestMatchDetailHeadToHeadOnlyForParticipants(t *testing.T) {
 }
 
 func strPtr(value string) *string { return &value }
+
+func TestResolveAndEditEnforceConflictOfInterest(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.store.memberships[f.group][f.extra] = policy.Membership{UserID: f.extra, GroupID: f.group, Role: policy.RoleMember}
+
+	// Owner and member play; admin is the non-participating manager.
+	pending := f.fullMatch(t, SportFoosball, false)
+	if _, err := f.svc.Edit(ctx, f.owner, pending.ID, EditInput{Score: &ResultInput{Final: []int{8, 10}}}); !errors.Is(err, service.ErrForbidden) {
+		t.Errorf("participating owner edit error = %v, want ErrForbidden", err)
+	}
+	edited, err := f.svc.Edit(ctx, f.admin, pending.ID, EditInput{Score: &ResultInput{Final: []int{8, 10}}})
+	if err != nil {
+		t.Fatalf("non-participating admin edit error = %v", err)
+	}
+	if !edited.CanResolve || !edited.CanEdit {
+		t.Errorf("admin detail flags = resolve %t edit %t, want both true", edited.CanResolve, edited.CanEdit)
+	}
+	if _, err := f.svc.Dispute(ctx, f.member, pending.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute() error = %v", err)
+	}
+	if _, err := f.svc.Resolve(ctx, f.owner, pending.ID, ResolveInput{Resolution: "valid"}); !errors.Is(err, service.ErrForbidden) {
+		t.Errorf("participating owner resolve error = %v, want ErrForbidden", err)
+	}
+	if _, err := f.svc.Edit(ctx, f.owner, pending.ID, EditInput{State: strPtr(StateVoided)}); !errors.Is(err, service.ErrForbidden) {
+		t.Errorf("participating owner finalize error = %v, want ErrForbidden", err)
+	}
+	if _, err := f.svc.Resolve(ctx, f.admin, pending.ID, ResolveInput{Resolution: "valid"}); err != nil {
+		t.Fatalf("non-participating admin resolve error = %v", err)
+	}
+
+	ownerView, err := f.svc.Get(ctx, f.owner, pending.ID)
+	if err != nil {
+		t.Fatalf("Get(owner) error = %v", err)
+	}
+	if ownerView.CanResolve || ownerView.CanEdit {
+		t.Errorf("owner detail flags = resolve %t edit %t, want both false", ownerView.CanResolve, ownerView.CanEdit)
+	}
+	adminView, err := f.svc.Get(ctx, f.admin, pending.ID)
+	if err != nil {
+		t.Fatalf("Get(admin) error = %v", err)
+	}
+	if !adminView.CanResolve || !adminView.CanEdit {
+		t.Errorf("admin detail flags = resolve %t edit %t, want both true", adminView.CanResolve, adminView.CanEdit)
+	}
+	memberView, err := f.svc.Get(ctx, f.member, pending.ID)
+	if err != nil {
+		t.Fatalf("Get(member) error = %v", err)
+	}
+	if memberView.CanResolve || memberView.CanEdit {
+		t.Errorf("member detail flags = resolve %t edit %t, want both false", memberView.CanResolve, memberView.CanEdit)
+	}
+
+	// Doubles where every manager (owner and admin) plays: owner may act, admin may not.
+	doubles, err := f.svc.CreateGroupMatch(ctx, f.owner, f.group, CreateInput{Sport: SportFoosball, Format: FormatDoubles})
+	if err != nil {
+		t.Fatalf("CreateGroupMatch(doubles) error = %v", err)
+	}
+	for index, join := range []struct {
+		user uuid.UUID
+		side string
+	}{
+		{f.admin, SideA},
+		{f.member, SideB},
+		{f.extra, SideB},
+	} {
+		f.clock = f.clock.Add(time.Second)
+		if _, err := f.svc.Join(ctx, join.user, doubles.ID, join.side); err != nil {
+			t.Fatalf("Join(doubles %d) error = %v", index, err)
+		}
+	}
+	f.clock = f.clock.Add(MinFoosballDuration)
+	if _, err := f.svc.SubmitResult(ctx, f.owner, doubles.ID, ResultInput{Final: []int{10, 7}}); err != nil {
+		t.Fatalf("SubmitResult(doubles) error = %v", err)
+	}
+	if _, err := f.svc.Edit(ctx, f.admin, doubles.ID, EditInput{Score: &ResultInput{Final: []int{7, 10}}}); !errors.Is(err, service.ErrForbidden) {
+		t.Errorf("participating admin edit error = %v, want ErrForbidden", err)
+	}
+	if _, err := f.svc.Edit(ctx, f.owner, doubles.ID, EditInput{Score: &ResultInput{Final: []int{8, 10}}}); err != nil {
+		t.Fatalf("owner edit when all managers played error = %v", err)
+	}
+	if _, err := f.svc.Dispute(ctx, f.member, doubles.ID, DisputeInput{Reason: "wrong"}); err != nil {
+		t.Fatalf("Dispute(doubles) error = %v", err)
+	}
+	if _, err := f.svc.Resolve(ctx, f.admin, doubles.ID, ResolveInput{Resolution: "voided"}); !errors.Is(err, service.ErrForbidden) {
+		t.Errorf("participating admin resolve error = %v, want ErrForbidden", err)
+	}
+	if _, err := f.svc.Resolve(ctx, f.owner, doubles.ID, ResolveInput{Resolution: "voided"}); err != nil {
+		t.Fatalf("owner resolve when all managers played error = %v", err)
+	}
+}

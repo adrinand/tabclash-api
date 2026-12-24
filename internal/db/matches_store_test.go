@@ -24,6 +24,72 @@ func assertMutationResult(t *testing.T, got matches.MutationResult, wantChanged 
 	}
 }
 
+func TestMatchesStoreListGroupManagers(t *testing.T) {
+	databaseURL := requireTestDatabaseURL(t)
+	ctx := context.Background()
+
+	runTern(t, databaseURL, "last")
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = ternMigrate(cleanupCtx, databaseURL, "0")
+	})
+
+	pool, err := OpenConnection(ctx, databaseURL)
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer pool.Close()
+
+	ownerID, adminID, memberID := uuid.New(), uuid.New(), uuid.New()
+	for _, id := range []uuid.UUID{ownerID, adminID, memberID} {
+		execOK(t, pool, `INSERT INTO users (id, name) VALUES ($1, 'Player')`, id)
+	}
+	groupID := uuid.New()
+	execOK(t, pool, `INSERT INTO groups (id, created_by, name) VALUES ($1, $2, 'Demo Group')`, groupID, ownerID)
+	execOK(t, pool, `
+		INSERT INTO memberships (user_id, group_id, role) VALUES
+			($1, $4, 'owner'),
+			($2, $4, 'admin'),
+			($3, $4, 'member')
+	`, ownerID, adminID, memberID, groupID)
+	matchesStore := store.NewMatchesStore(pool)
+	managers, err := matchesStore.ListGroupManagers(ctx, groupID)
+	if err != nil {
+		t.Fatalf("ListGroupManagers() error = %v", err)
+	}
+	if len(managers) != 2 || managers[0].UserID != ownerID || managers[0].Role != policy.RoleOwner ||
+		managers[1].UserID != adminID || managers[1].Role != policy.RoleAdmin {
+		t.Fatalf("ListGroupManagers() = %+v, want owner %v then admin %v", managers, ownerID, adminID)
+	}
+
+	// Live role changes are reflected: demoted admin leaves the roster, while a
+	// promoted member enters it.
+	execOK(t, pool, `UPDATE memberships SET role = 'member' WHERE group_id = $1 AND user_id = $2`, groupID, adminID)
+	execOK(t, pool, `UPDATE memberships SET role = 'admin' WHERE group_id = $1 AND user_id = $2`, groupID, memberID)
+	managers, err = matchesStore.ListGroupManagers(ctx, groupID)
+	if err != nil {
+		t.Fatalf("ListGroupManagers(role change) error = %v", err)
+	}
+	if len(managers) != 2 || managers[0].UserID != ownerID || managers[1].UserID != memberID {
+		t.Fatalf("ListGroupManagers(role change) = %+v, want owner %v and admin %v", managers, ownerID, memberID)
+	}
+
+	// Deleted users do not count as current managers.
+	execOK(t, pool, `UPDATE users SET deleted_at = now() WHERE id = $1`, memberID)
+	managers, err = matchesStore.ListGroupManagers(ctx, groupID)
+	if err != nil || len(managers) != 1 || managers[0].UserID != ownerID || managers[0].Role != policy.RoleOwner {
+		t.Fatalf("ListGroupManagers(deleted admin) = %+v, %v; want only owner", managers, err)
+	}
+
+	// Soft-deleted groups have no live manager roster.
+	execOK(t, pool, `UPDATE groups SET deleted_at = now() WHERE id = $1`, groupID)
+	managers, err = matchesStore.ListGroupManagers(ctx, groupID)
+	if err != nil || len(managers) != 0 {
+		t.Fatalf("ListGroupManagers(deleted group) = %+v, %v; want empty, nil", managers, err)
+	}
+}
+
 func TestMatchesStoreLifecycle(t *testing.T) {
 	databaseURL := requireTestDatabaseURL(t)
 	ctx := context.Background()

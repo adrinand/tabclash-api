@@ -456,6 +456,8 @@ func TestGetMatchHandlers(t *testing.T) {
 					GroupID: groupID, Sport: matches.SportFoosball, Format: matches.FormatSingles,
 					Opponents: []matches.RivalryOpponent{{UserID: opponentID, Name: "Bob", Meetings: 2, Wins: 1, Losses: 1}},
 				},
+				CanResolve: true,
+				CanEdit:    true,
 			}, nil
 		}
 		srv, state := newMatchesTestServer(t, fake)
@@ -495,12 +497,15 @@ func TestGetMatchHandlers(t *testing.T) {
 		if _, ok := raw["head_to_head"]; !ok {
 			t.Error("detail response missing head_to_head")
 		}
+		if string(raw["can_resolve"]) != "true" || string(raw["can_edit"]) != "true" {
+			t.Errorf("permission flags = can_resolve=%s can_edit=%s, want both true", raw["can_resolve"], raw["can_edit"])
+		}
 		var body matches.MatchDetail
 		if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 			t.Fatalf("decode detail: %v", err)
 		}
 		if body.ID != targetID || body.Revision != 5 || body.SubmittedBy == nil || *body.SubmittedBy != submittedBy ||
-			body.OpenDispute == nil || body.HeadToHead == nil || len(body.Events) != 1 {
+			body.OpenDispute == nil || body.HeadToHead == nil || len(body.Events) != 1 || !body.CanResolve || !body.CanEdit {
 			t.Errorf("detail = %+v", body)
 		}
 	})
@@ -531,6 +536,9 @@ func TestGetMatchHandlers(t *testing.T) {
 		}
 		if _, ok := raw["share"]; ok {
 			t.Error("detail response unexpectedly includes share")
+		}
+		if string(raw["can_resolve"]) != "false" || string(raw["can_edit"]) != "false" {
+			t.Errorf("permission flags = can_resolve=%s can_edit=%s, want both false", raw["can_resolve"], raw["can_edit"])
 		}
 	})
 
