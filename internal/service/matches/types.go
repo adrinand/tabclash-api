@@ -145,6 +145,8 @@ type MatchDetail struct {
 	Events      []Event            `json:"events"`
 	OpenDispute *Dispute           `json:"open_dispute"`
 	HeadToHead  *HeadToHeadSnippet `json:"head_to_head,omitempty"`
+	CanResolve  bool               `json:"can_resolve"`
+	CanEdit     bool               `json:"can_edit"`
 }
 
 // MutationResult reports whether a store transaction changed match detail and
