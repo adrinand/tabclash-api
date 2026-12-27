@@ -8,9 +8,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// DenyReason identifies why a Decision denied access.
-type DenyReason uint8
-
 const (
 	// DenyUnauthenticated means there is no authenticated actor.
 	DenyUnauthenticated DenyReason = iota + 1
@@ -20,7 +17,29 @@ const (
 	// DenyForbidden means the actor may see the resource but may not perform
 	// this action.
 	DenyForbidden
+	RoleOwner          Role       = "owner"
+	RoleAdmin          Role       = "admin"
+	RoleMember         Role       = "member"
+	SideA              Side       = "A"
+	SideB              Side       = "B"
+	MatchStateOpen     MatchState = "open"
+	MatchStateExpired  MatchState = "expired"
+	MatchStatePending  MatchState = "pending"
+	MatchStateDisputed MatchState = "disputed"
+	MatchStateValid    MatchState = "valid"
+	MatchStateVoided   MatchState = "voided"
+	// MatchCreationMembers allows any group member to create a match.
+	MatchCreationMembers MatchCreationPolicy = "members"
+	// MatchCreationAdmins restricts creation to the group's owner and admins.
+	MatchCreationAdmins MatchCreationPolicy = "admins"
+	// InvitePolicyAdmins allows only the owner and admins to see the link.
+	InvitePolicyAdmins InvitePolicy = "admins"
+	// InvitePolicyMembers allows every group member to see the link.
+	InvitePolicyMembers InvitePolicy = "members"
 )
+
+// DenyReason identifies why a Decision denied access.
+type DenyReason uint8
 
 // Decision is the result of a policy check. The zero value denies access.
 type Decision struct {
@@ -28,17 +47,17 @@ type Decision struct {
 	reason  DenyReason
 }
 
-// Allow returns an allowing decision.
-func Allow() Decision { return Decision{allowed: true} }
-
-// Deny returns a denying decision with the given reason.
-func Deny(reason DenyReason) Decision { return Decision{reason: reason} }
-
 // Allowed reports whether the action is permitted.
 func (d Decision) Allowed() bool { return d.allowed }
 
 // Reason returns why access was denied. It is zero when Allowed is true.
 func (d Decision) Reason() DenyReason { return d.reason }
+
+// Allow returns an allowing decision.
+func Allow() Decision { return Decision{allowed: true} }
+
+// Deny returns a denying decision with the given reason.
+func Deny(reason DenyReason) Decision { return Decision{reason: reason} }
 
 // PolicyService is the authorization policy service injected into other services.
 type PolicyService struct{}
@@ -55,12 +74,6 @@ func (a Actor) authenticated() bool { return a.UserID != uuid.Nil }
 
 // Role is a membership role within a group.
 type Role string
-
-const (
-	RoleOwner  Role = "owner"
-	RoleAdmin  Role = "admin"
-	RoleMember Role = "member"
-)
 
 func (r Role) valid() bool {
 	return r == RoleOwner || r == RoleAdmin || r == RoleMember
@@ -88,27 +101,20 @@ func (m Membership) belongsTo(actorID, groupID uuid.UUID) bool {
 	return groupID != uuid.Nil && m.validFor(actorID) && m.GroupID == groupID
 }
 
+// Manager is a current owner or admin membership in a group, used to resolve
+// conflict-of-interest rules for match resolution and edits.
+type Manager struct {
+	UserID uuid.UUID
+	Role   Role
+}
+
 // Side is a participant's side in a match.
 type Side string
-
-const (
-	SideA Side = "A"
-	SideB Side = "B"
-)
 
 func (s Side) valid() bool { return s == SideA || s == SideB }
 
 // MatchState is the lifecycle state of a match.
 type MatchState string
-
-const (
-	MatchStateOpen     MatchState = "open"
-	MatchStateExpired  MatchState = "expired"
-	MatchStatePending  MatchState = "pending"
-	MatchStateDisputed MatchState = "disputed"
-	MatchStateValid    MatchState = "valid"
-	MatchStateVoided   MatchState = "voided"
-)
 
 // Participant is a player in a match.
 type Participant struct {
@@ -129,23 +135,16 @@ type Match struct {
 // MatchCreationPolicy controls who in a group may create matches.
 type MatchCreationPolicy string
 
-const (
-	// MatchCreationMembers allows any group member to create a match.
-	MatchCreationMembers MatchCreationPolicy = "members"
-	// MatchCreationAdmins restricts creation to the group's owner and admins.
-	MatchCreationAdmins MatchCreationPolicy = "admins"
-)
-
 // InvitePolicy controls who can see and share a group's invite link. Managing
 // the link (regenerating, re-enabling, disabling) stays owner/admin-only.
 type InvitePolicy string
 
-const (
-	// InvitePolicyAdmins allows only the owner and admins to see the link.
-	InvitePolicyAdmins InvitePolicy = "admins"
-	// InvitePolicyMembers allows every group member to see the link.
-	InvitePolicyMembers InvitePolicy = "members"
-)
+// Relationship describes how two users are related for profile visibility.
+type Relationship struct {
+	Self        bool
+	SharedGroup bool
+	CoPlayer    bool
+}
 
 // MembershipFor finds an actor's valid membership in a group.
 func MembershipFor(memberships []Membership, userID, groupID uuid.UUID) (Membership, bool) {
@@ -217,13 +216,6 @@ func CoPlayer(userA, userB uuid.UUID, matches []Match) bool {
 		}
 	}
 	return false
-}
-
-// Relationship describes how two users are related for profile visibility.
-type Relationship struct {
-	Self        bool
-	SharedGroup bool
-	CoPlayer    bool
 }
 
 // RelationshipBetween resolves the relationship between the actor and target user.
@@ -344,9 +336,23 @@ func (p *PolicyService) CanDisputeResult(actorID uuid.UUID, match Match) Decisio
 	return p.CanConfirmResult(actorID, match)
 }
 
-// CanResolveGroupMatch allows an admin or owner of the match's owning group to
-// resolve or edit an unsettled group match.
-func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membership *Membership) Decision {
+// CanResolveMatch allows a group manager to resolve a disputed group match
+// under the conflict-of-interest rule.
+func (p *PolicyService) CanResolveMatch(actor Actor, match Match, membership *Membership, managers []Manager) Decision {
+	return p.canResolveGroupMatch(actor, match, membership, managers)
+}
+
+// CanEditMatch allows a group manager to edit scores and state under the same
+// conflict-of-interest rule. Participants never change.
+func (p *PolicyService) CanEditMatch(actor Actor, match Match, membership *Membership, managers []Manager) Decision {
+	return p.canResolveGroupMatch(actor, match, membership, managers)
+}
+
+// canResolveGroupMatch allows a current group manager to resolve or edit an
+// unsettled group match, subject to the conflict-of-interest rule: when any
+// owner/admin did not play, only non-participating managers may act; otherwise
+// only the owner may act. Participants never change during resolution or edits.
+func (p *PolicyService) canResolveGroupMatch(actor Actor, match Match, membership *Membership, managers []Manager) Decision {
 	if !actor.authenticated() {
 		return Deny(DenyUnauthenticated)
 	}
@@ -356,18 +362,34 @@ func (p *PolicyService) CanResolveGroupMatch(actor Actor, match Match, membershi
 	if !membership.Role.canManageGroup() {
 		return Deny(DenyForbidden)
 	}
-	return Allow()
-}
-
-// CanResolveMatch allows a group admin/owner to resolve or edit a group match.
-func (p *PolicyService) CanResolveMatch(actor Actor, match Match, membership *Membership) Decision {
-	return p.CanResolveGroupMatch(actor, match, membership)
-}
-
-// CanEditMatch allows a group admin/owner to edit scores and state. Participants
-// never change.
-func (p *PolicyService) CanEditMatch(actor Actor, match Match, membership *Membership) Decision {
-	return p.CanResolveGroupMatch(actor, match, membership)
+	var (
+		actorRole                  Role
+		hasNonParticipatingManager bool
+	)
+	for _, manager := range managers {
+		if manager.UserID == uuid.Nil || !manager.Role.canManageGroup() {
+			continue
+		}
+		if manager.UserID == actor.UserID {
+			actorRole = manager.Role
+		}
+		if !IsParticipant(match, manager.UserID) {
+			hasNonParticipatingManager = true
+		}
+	}
+	if actorRole == "" || actorRole != membership.Role {
+		return Deny(DenyForbidden)
+	}
+	if hasNonParticipatingManager {
+		if !IsParticipant(match, actor.UserID) {
+			return Allow()
+		}
+		return Deny(DenyForbidden)
+	}
+	if actorRole == RoleOwner {
+		return Allow()
+	}
+	return Deny(DenyForbidden)
 }
 
 // CanManageGroup allows an admin or owner to manage settings, invites, and the

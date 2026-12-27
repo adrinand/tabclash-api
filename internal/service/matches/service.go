@@ -21,6 +21,7 @@ import (
 type Store interface {
 	GetGroupContext(ctx context.Context, groupID uuid.UUID) (GroupContext, error)
 	GetMembership(ctx context.Context, groupID, userID uuid.UUID) (policy.Membership, bool, error)
+	ListGroupManagers(ctx context.Context, groupID uuid.UUID) ([]policy.Manager, error)
 	CreateMatch(ctx context.Context, match Match, creator Participant, event Event) error
 	GetMatch(ctx context.Context, matchID uuid.UUID) (Match, error)
 	ListParticipants(ctx context.Context, matchIDs []uuid.UUID) (map[uuid.UUID][]Participant, error)
@@ -77,8 +78,8 @@ type PolicyService interface {
 	CanSubmitResult(actorID uuid.UUID, match policy.Match) policy.Decision
 	CanConfirmResult(actorID uuid.UUID, match policy.Match) policy.Decision
 	CanDisputeResult(actorID uuid.UUID, match policy.Match) policy.Decision
-	CanResolveMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
-	CanEditMatch(actor policy.Actor, match policy.Match, membership *policy.Membership) policy.Decision
+	CanResolveMatch(actor policy.Actor, match policy.Match, membership *policy.Membership, managers []policy.Manager) policy.Decision
+	CanEditMatch(actor policy.Actor, match policy.Match, membership *policy.Membership, managers []policy.Manager) policy.Decision
 }
 
 // GroupRules is the group-settings behavior consumed by match creation.
@@ -563,7 +564,11 @@ func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input
 	if err != nil {
 		return ResultResponse{}, err
 	}
-	if err := service.PolicyError(s.policy.CanResolveMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
+	managers, err := s.managersFor(ctx, match)
+	if err != nil {
+		return ResultResponse{}, err
+	}
+	if err := service.PolicyError(s.policy.CanResolveMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership, managers)); err != nil {
 		return ResultResponse{}, err
 	}
 	resolution := normalizeResolution(input.Resolution)
@@ -617,7 +622,11 @@ func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input Ed
 	if err != nil {
 		return MatchDetail{}, err
 	}
-	if err := service.PolicyError(s.policy.CanEditMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership)); err != nil {
+	managers, err := s.managersFor(ctx, match)
+	if err != nil {
+		return MatchDetail{}, err
+	}
+	if err := service.PolicyError(s.policy.CanEditMatch(policy.Actor{UserID: actorID}, toPolicyMatch(match), membership, managers)); err != nil {
 		return MatchDetail{}, err
 	}
 	if input.Score == nil && input.State == nil {
@@ -931,6 +940,20 @@ func (s *Service) detailFrom(ctx context.Context, match Match, actorID uuid.UUID
 		Events:      events,
 		OpenDispute: openDispute,
 	}
+	if actorID != uuid.Nil {
+		membership, err := s.membershipFor(ctx, match, actorID)
+		if err != nil {
+			return MatchDetail{}, err
+		}
+		managers, err := s.managersFor(ctx, match)
+		if err != nil {
+			return MatchDetail{}, err
+		}
+		actor := policy.Actor{UserID: actorID}
+		policyMatch := toPolicyMatch(match)
+		detail.CanResolve = s.policy.CanResolveMatch(actor, policyMatch, membership, managers).Allowed()
+		detail.CanEdit = s.policy.CanEditMatch(actor, policyMatch, membership, managers).Allowed()
+	}
 	if s.headToHead != nil && actorID != uuid.Nil && policy.IsParticipant(toPolicyMatch(match), actorID) {
 		snippet, err := s.headToHead.MatchHeadToHead(ctx, actorID, match.ID)
 		if err != nil {
@@ -939,6 +962,13 @@ func (s *Service) detailFrom(ctx context.Context, match Match, actorID uuid.UUID
 		detail.HeadToHead = snippet
 	}
 	return detail, nil
+}
+
+func (s *Service) managersFor(ctx context.Context, match Match) ([]policy.Manager, error) {
+	if match.GroupID == uuid.Nil {
+		return nil, nil
+	}
+	return s.store.ListGroupManagers(ctx, match.GroupID)
 }
 
 func (s *Service) membershipFor(ctx context.Context, match Match, actorID uuid.UUID) (*policy.Membership, error) {

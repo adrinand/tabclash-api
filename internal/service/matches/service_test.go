@@ -58,6 +58,27 @@ func (f *fakeStore) GetMembership(_ context.Context, groupID, userID uuid.UUID) 
 	return membership, ok, nil
 }
 
+func (f *fakeStore) ListGroupManagers(_ context.Context, groupID uuid.UUID) ([]policy.Manager, error) {
+	members := f.memberships[groupID]
+	managers := make([]policy.Manager, 0, len(members))
+	for _, membership := range members {
+		if membership.GroupID != groupID {
+			continue
+		}
+		if membership.Role != policy.RoleOwner && membership.Role != policy.RoleAdmin {
+			continue
+		}
+		managers = append(managers, policy.Manager{UserID: membership.UserID, Role: membership.Role})
+	}
+	sort.Slice(managers, func(i, j int) bool {
+		if managers[i].Role != managers[j].Role {
+			return managers[i].Role == policy.RoleOwner
+		}
+		return bytes.Compare(managers[i].UserID[:], managers[j].UserID[:]) < 0
+	})
+	return managers, nil
+}
+
 func (f *fakeStore) CreateMatch(_ context.Context, match Match, creator Participant, event Event) error {
 	if _, exists := f.matches[match.ID]; exists {
 		return service.ErrConflict
