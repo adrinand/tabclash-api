@@ -91,10 +91,16 @@ func (f *fakeEngagementService) Profile(_ context.Context, viewerID, targetID uu
 	return f.profile, f.err
 }
 
-func (f *fakeEngagementService) ListNotifications(_ context.Context, userID uuid.UUID, limit int) ([]engagement.Notification, error) {
+func (f *fakeEngagementService) ListNotifications(_ context.Context, userID uuid.UUID, limit int) (engagement.NotificationList, error) {
 	f.calls = append(f.calls, "notifications")
 	f.actorID, f.limit = userID, limit
-	return f.notifications, f.err
+	unread := 0
+	for _, notification := range f.notifications {
+		if notification.ReadAt == nil {
+			unread++
+		}
+	}
+	return engagement.NotificationList{Notifications: f.notifications, UnreadCount: unread}, f.err
 }
 
 func (f *fakeEngagementService) MarkNotificationRead(_ context.Context, userID, notificationID uuid.UUID) error {
@@ -487,6 +493,7 @@ func TestNotificationHandlers(t *testing.T) {
 	notificationID := uuid.New()
 	fake := &fakeEngagementService{notifications: []engagement.Notification{{
 		ID: notificationID, Type: "achievement_unlocked", Data: json.RawMessage(`{"achievement_code":"first_match"}`),
+		Link: "/profile#achievements",
 	}}}
 	srv, state := newEngagementTestServer(t, nil, fake)
 
@@ -500,8 +507,9 @@ func TestNotificationHandlers(t *testing.T) {
 	}
 	var body struct {
 		Notifications []engagement.Notification `json:"notifications"`
+		UnreadCount   int                       `json:"unread_count"`
 	}
-	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil || len(body.Notifications) != 1 || body.Notifications[0].ID != notificationID {
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil || len(body.Notifications) != 1 || body.Notifications[0].ID != notificationID || body.Notifications[0].Link != "/profile#achievements" || body.UnreadCount != 1 {
 		t.Errorf("list body = %+v, %v", body, err)
 	}
 

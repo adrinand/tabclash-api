@@ -288,11 +288,32 @@ func TestGroupOnlyEngagementFlow(t *testing.T) {
 		t.Errorf("recap old submission week = %+v, want no matches", oldWeekRecap)
 	}
 	notifications, err := engagementService.ListNotifications(ctx, ownerID, 10)
-	if err != nil || len(notifications) != 2 {
-		t.Fatalf("ListNotifications() = %+v, %v", notifications, err)
+	if err != nil || len(notifications.Notifications) != 3 || notifications.UnreadCount != 3 {
+		t.Fatalf("ListNotifications() = %+v, %v; want 3 unread", notifications, err)
 	}
-	if err := engagementService.MarkNotificationRead(ctx, ownerID, notifications[0].ID); err != nil {
+	foundConfirmedLink := false
+	for _, notification := range notifications.Notifications {
+		switch notification.Type {
+		case matchessvc.NotificationResultConfirmed:
+			if notification.Link != "/matches/"+match.ID.String() {
+				t.Fatalf("confirmed notification link = %q", notification.Link)
+			}
+			foundConfirmedLink = true
+		case "achievement_unlocked":
+			if notification.Link != "/profile#achievements" {
+				t.Fatalf("achievement notification link = %q", notification.Link)
+			}
+		}
+	}
+	if !foundConfirmedLink {
+		t.Fatal("owner notifications missing result_confirmed")
+	}
+	if err := engagementService.MarkNotificationRead(ctx, ownerID, notifications.Notifications[0].ID); err != nil {
 		t.Fatalf("MarkNotificationRead() error = %v", err)
+	}
+	notifications, err = engagementService.ListNotifications(ctx, ownerID, 10)
+	if err != nil || notifications.UnreadCount != 2 {
+		t.Fatalf("ListNotifications(after read) = %+v, %v; want 2 unread", notifications, err)
 	}
 
 	// Agreed results are immutable: no disputes, edits or resolutions after

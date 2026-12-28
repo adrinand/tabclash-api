@@ -87,7 +87,7 @@ type EngagementService interface {
 	Recap(ctx context.Context, userID uuid.UUID, weekOf string) (engagement.Recap, error)
 	Rivalries(ctx context.Context, actorID, groupID uuid.UUID, sport, format string) (engagement.Rivalries, error)
 	Profile(ctx context.Context, viewerID, targetID uuid.UUID) (engagement.Profile, error)
-	ListNotifications(ctx context.Context, userID uuid.UUID, limit int) ([]engagement.Notification, error)
+	ListNotifications(ctx context.Context, userID uuid.UUID, limit int) (engagement.NotificationList, error)
 	MarkNotificationRead(ctx context.Context, userID, notificationID uuid.UUID) error
 }
 

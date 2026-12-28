@@ -11,12 +11,7 @@ import (
 
 	"github.com/adrinand/tabclash-api/internal/httpx"
 	"github.com/adrinand/tabclash-api/internal/service"
-	"github.com/adrinand/tabclash-api/internal/service/engagement"
 )
-
-type notificationListResponse struct {
-	Notifications []engagement.Notification `json:"notifications"`
-}
 
 func (s *Server) handleGetRivalries(w http.ResponseWriter, r *http.Request) {
 	groupID, ok := groupIDFromRequest(w, r)
@@ -133,7 +128,7 @@ func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request)
 		s.writeServiceError(w, r, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, notificationListResponse{Notifications: notifications})
+	httpx.WriteJSON(w, http.StatusOK, notifications)
 }
 
 func (s *Server) handleReadNotification(w http.ResponseWriter, r *http.Request) {

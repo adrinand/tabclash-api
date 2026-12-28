@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -398,12 +399,13 @@ func (s *Service) SubmitResult(ctx context.Context, actorID, matchID uuid.UUID, 
 		return ResultResponse{}, err
 	}
 	result, err := s.store.MarkResultPending(ctx, ResultTransition{
-		MatchID:        match.ID,
-		UserID:         actorID,
-		Score:          score,
-		SubmittedAt:    now,
-		EventID:        eventID,
-		AutoValidateAt: now.Add(s.autoValidAfter),
+		MatchID:                match.ID,
+		UserID:                 actorID,
+		Score:                  score,
+		SubmittedAt:            now,
+		EventID:                eventID,
+		AutoValidateAt:         now.Add(s.autoValidAfter),
+		NotificationRecipients: opposingParticipants(match, actorID),
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrConflict) {
@@ -466,11 +468,12 @@ func (s *Service) Confirm(ctx context.Context, actorID, matchID uuid.UUID) (Resu
 		return ResultResponse{}, err
 	}
 	result, err := s.store.ConfirmResult(ctx, ConfirmTransition{
-		MatchID:     match.ID,
-		UserID:      actorID,
-		ConfirmedAt: s.now().UTC(),
-		EventID:     eventID,
-		Friendly:    match.Friendly,
+		MatchID:                match.ID,
+		UserID:                 actorID,
+		ConfirmedAt:            s.now().UTC(),
+		EventID:                eventID,
+		Friendly:               match.Friendly,
+		NotificationRecipients: participantsExcept(match, actorID),
 	})
 	if err != nil {
 		if errors.Is(err, service.ErrConflict) {
@@ -522,6 +525,10 @@ func (s *Service) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input
 	if match.State != StatePending {
 		return DisputeResponse{}, service.ErrConflict
 	}
+	managers, err := s.managersFor(ctx, match)
+	if err != nil {
+		return DisputeResponse{}, err
+	}
 	disputeID, err := uuid.NewV7()
 	if err != nil {
 		return DisputeResponse{}, err
@@ -531,12 +538,13 @@ func (s *Service) Dispute(ctx context.Context, actorID, matchID uuid.UUID, input
 		return DisputeResponse{}, err
 	}
 	dispute, result, err := s.store.CreateDispute(ctx, DisputeTransition{
-		MatchID:   match.ID,
-		UserID:    actorID,
-		Reason:    reason,
-		CreatedAt: s.now().UTC(),
-		EventID:   eventID,
-		DisputeID: disputeID,
+		MatchID:                match.ID,
+		UserID:                 actorID,
+		Reason:                 reason,
+		CreatedAt:              s.now().UTC(),
+		EventID:                eventID,
+		DisputeID:              disputeID,
+		NotificationRecipients: s.disputeNotificationRecipients(match, managers, actorID),
 	})
 	if err != nil {
 		return DisputeResponse{}, err
@@ -587,13 +595,14 @@ func (s *Service) Resolve(ctx context.Context, actorID, matchID uuid.UUID, input
 		return ResultResponse{}, err
 	}
 	result, err := s.store.ResolveMatch(ctx, ResolveTransition{
-		MatchID:    match.ID,
-		ActorID:    actorID,
-		Resolution: resolution,
-		Now:        s.now().UTC(),
-		EventID:    eventID,
-		AuditID:    auditID,
-		Friendly:   match.Friendly,
+		MatchID:                match.ID,
+		ActorID:                actorID,
+		Resolution:             resolution,
+		Now:                    s.now().UTC(),
+		EventID:                eventID,
+		AuditID:                auditID,
+		Friendly:               match.Friendly,
+		NotificationRecipients: participantsExcept(match, actorID),
 	})
 	if err != nil {
 		return ResultResponse{}, err
@@ -666,14 +675,15 @@ func (s *Service) Edit(ctx context.Context, actorID, matchID uuid.UUID, input Ed
 		return MatchDetail{}, err
 	}
 	result, err := s.store.EditMatch(ctx, EditTransition{
-		MatchID:  match.ID,
-		ActorID:  actorID,
-		Score:    editedScore,
-		State:    editedState,
-		Now:      s.now().UTC(),
-		EventID:  eventID,
-		AuditID:  auditID,
-		Friendly: match.Friendly,
+		MatchID:                match.ID,
+		ActorID:                actorID,
+		Score:                  editedScore,
+		State:                  editedState,
+		Now:                    s.now().UTC(),
+		EventID:                eventID,
+		AuditID:                auditID,
+		Friendly:               match.Friendly,
+		NotificationRecipients: participantsExcept(match, actorID),
 	})
 	if err != nil {
 		return MatchDetail{}, err
@@ -998,4 +1008,87 @@ func toPolicyMatch(match Match) policy.Match {
 		Participants: participants,
 		ValidAt:      match.ValidAt,
 	}
+}
+
+// opposingParticipants returns the participants on the opposite side from
+// actorID, excluding the actor and deterministic by user id.
+func opposingParticipants(match Match, actorID uuid.UUID) []uuid.UUID {
+	actorSide := ""
+	for _, participant := range match.Participants {
+		if participant.UserID == actorID {
+			actorSide = participant.Side
+			break
+		}
+	}
+	if actorSide == "" {
+		return nil
+	}
+	recipients := make([]uuid.UUID, 0)
+	for _, participant := range match.Participants {
+		if participant.UserID != actorID && participant.Side != actorSide {
+			recipients = append(recipients, participant.UserID)
+		}
+	}
+	sort.Slice(recipients, func(i, j int) bool {
+		return bytesCompareUUID(recipients[i], recipients[j]) < 0
+	})
+	return recipients
+}
+
+// participantsExcept returns every match participant except actorID in a
+// deterministic order.
+func participantsExcept(match Match, actorID uuid.UUID) []uuid.UUID {
+	recipients := make([]uuid.UUID, 0, len(match.Participants))
+	for _, participant := range match.Participants {
+		if participant.UserID != actorID {
+			recipients = append(recipients, participant.UserID)
+		}
+	}
+	sort.Slice(recipients, func(i, j int) bool {
+		return bytesCompareUUID(recipients[i], recipients[j]) < 0
+	})
+	return recipients
+}
+
+// disputeNotificationRecipients selects current owners/admins who pass the same
+// conflict-of-interest rule as resolution and edits, excluding the opener.
+func (s *Service) disputeNotificationRecipients(match Match, managers []policy.Manager, openerID uuid.UUID) []uuid.UUID {
+	policyMatch := toPolicyMatch(match)
+	recipients := make([]uuid.UUID, 0, len(managers))
+	seen := make(map[uuid.UUID]struct{}, len(managers))
+	for _, manager := range managers {
+		if manager.UserID == uuid.Nil || manager.UserID == openerID {
+			continue
+		}
+		if _, exists := seen[manager.UserID]; exists {
+			continue
+		}
+		membership := &policy.Membership{
+			UserID:  manager.UserID,
+			GroupID: match.GroupID,
+			Role:    manager.Role,
+		}
+		decision := s.policy.CanResolveMatch(policy.Actor{UserID: manager.UserID}, policyMatch, membership, managers)
+		if !decision.Allowed() {
+			continue
+		}
+		seen[manager.UserID] = struct{}{}
+		recipients = append(recipients, manager.UserID)
+	}
+	sort.Slice(recipients, func(i, j int) bool {
+		return bytesCompareUUID(recipients[i], recipients[j]) < 0
+	})
+	return recipients
+}
+
+func bytesCompareUUID(a, b uuid.UUID) int {
+	for index := range a {
+		if a[index] < b[index] {
+			return -1
+		}
+		if a[index] > b[index] {
+			return 1
+		}
+	}
+	return 0
 }

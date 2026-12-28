@@ -557,12 +557,27 @@ func (s *EngagementStore) ListNotifications(ctx context.Context, userID uuid.UUI
 	return list, nil
 }
 
-// MarkNotificationRead marks one notification read for its owner.
+// CountUnreadNotifications counts all unread in-app notifications for a user,
+// including match notifications from groups they have left.
+func (s *EngagementStore) CountUnreadNotifications(ctx context.Context, userID uuid.UUID) (int, error) {
+	var count int
+	err := s.db.QueryRow(ctx, `
+		SELECT count(*)
+		FROM notifications
+		WHERE user_id = $1 AND channel = 'in_app' AND read_at IS NULL
+	`, userID).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// MarkNotificationRead marks one in-app notification read for its owner.
 func (s *EngagementStore) MarkNotificationRead(ctx context.Context, userID, notificationID uuid.UUID, now time.Time) error {
 	tag, err := s.db.Exec(ctx, `
 		UPDATE notifications
 		SET read_at = COALESCE(read_at, $3)
-		WHERE id = $1 AND user_id = $2
+		WHERE id = $1 AND user_id = $2 AND channel = 'in_app'
 	`, notificationID, userID, now.UTC())
 	if err != nil {
 		return err
