@@ -26,7 +26,14 @@ type fakeStore struct {
 	names         map[uuid.UUID]string
 	jobs          []string
 	reminders     []uuid.UUID
+	notifications []recordedNotification
 	listEventsErr error
+}
+
+type recordedNotification struct {
+	MatchID    uuid.UUID
+	Type       string
+	Recipients []uuid.UUID
 }
 
 func newFakeStore() *fakeStore {
@@ -39,6 +46,19 @@ func newFakeStore() *fakeStore {
 		disputes:     map[uuid.UUID][]Dispute{},
 		names:        map[uuid.UUID]string{},
 	}
+}
+
+func (f *fakeStore) recordNotification(matchID uuid.UUID, notificationType string, recipients []uuid.UUID) {
+	if len(recipients) == 0 {
+		return
+	}
+	copied := append([]uuid.UUID(nil), recipients...)
+	sort.Slice(copied, func(i, j int) bool {
+		return bytes.Compare(copied[i][:], copied[j][:]) < 0
+	})
+	f.notifications = append(f.notifications, recordedNotification{
+		MatchID: matchID, Type: notificationType, Recipients: copied,
+	})
 }
 
 func (f *fakeStore) GetGroupContext(_ context.Context, groupID uuid.UUID) (GroupContext, error) {
@@ -254,6 +274,7 @@ func (f *fakeStore) MarkResultPending(_ context.Context, input ResultTransition)
 		Data:      json.RawMessage(`{}`),
 		CreatedAt: input.SubmittedAt,
 	})
+	f.recordNotification(input.MatchID, NotificationResultSubmitted, input.NotificationRecipients)
 	return MutationResult{Changed: true, Revision: match.Revision, State: StatePending}, nil
 }
 
@@ -286,6 +307,7 @@ func (f *fakeStore) ConfirmResult(_ context.Context, input ConfirmTransition) (M
 		Data:      json.RawMessage(`{}`),
 		CreatedAt: input.ConfirmedAt,
 	})
+	f.recordNotification(input.MatchID, NotificationResultConfirmed, input.NotificationRecipients)
 	f.jobs = append(f.jobs, "engagement_confirmation")
 	if !match.Friendly && !input.Friendly {
 		f.jobs = append(f.jobs, "rating_apply")
@@ -330,6 +352,7 @@ func (f *fakeStore) CreateDispute(_ context.Context, input DisputeTransition) (D
 		Data:      json.RawMessage(`{}`),
 		CreatedAt: input.CreatedAt,
 	})
+	f.recordNotification(input.MatchID, NotificationMatchDisputed, input.NotificationRecipients)
 	return dispute, MutationResult{Changed: true, Revision: match.Revision, State: StateDisputed}, nil
 }
 
@@ -373,6 +396,11 @@ func (f *fakeStore) ResolveMatch(_ context.Context, input ResolveTransition) (Mu
 		Data:      data,
 		CreatedAt: input.Now,
 	})
+	notificationType := NotificationResultVoided
+	if target == StateValid {
+		notificationType = NotificationResultConfirmed
+	}
+	f.recordNotification(input.MatchID, notificationType, input.NotificationRecipients)
 	if target == StateValid {
 		if !match.Friendly && !input.Friendly {
 			f.jobs = append(f.jobs, "rating_apply")
@@ -441,6 +469,13 @@ func (f *fakeStore) EditMatch(_ context.Context, input EditTransition) (Mutation
 		Data:      data,
 		CreatedAt: input.Now,
 	})
+	if newState == StateValid || newState == StateVoided {
+		notificationType := NotificationResultVoided
+		if newState == StateValid {
+			notificationType = NotificationResultConfirmed
+		}
+		f.recordNotification(input.MatchID, notificationType, input.NotificationRecipients)
+	}
 	if newState == StateValid {
 		if !match.Friendly && !input.Friendly {
 			f.jobs = append(f.jobs, "rating_apply")
@@ -456,6 +491,11 @@ func (f *fakeStore) RemindOpenMatch(_ context.Context, matchID uuid.UUID, _ time
 		return nil
 	}
 	f.reminders = append(f.reminders, matchID)
+	recipients := make([]uuid.UUID, 0, len(f.participants[matchID]))
+	for _, participant := range f.participants[matchID] {
+		recipients = append(recipients, participant.UserID)
+	}
+	f.recordNotification(matchID, NotificationMatchReminder, recipients)
 	return nil
 }
 
@@ -500,6 +540,11 @@ func (f *fakeStore) AutoValidateMatch(_ context.Context, matchID uuid.UUID, now 
 		Data:      json.RawMessage(`{}`),
 		CreatedAt: now,
 	})
+	recipients := make([]uuid.UUID, 0, len(f.participants[matchID]))
+	for _, participant := range f.participants[matchID] {
+		recipients = append(recipients, participant.UserID)
+	}
+	f.recordNotification(matchID, NotificationResultConfirmed, recipients)
 	if !match.Friendly {
 		f.jobs = append(f.jobs, "rating_apply")
 	}

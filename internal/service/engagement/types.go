@@ -179,8 +179,16 @@ type Notification struct {
 	Type      string          `json:"type"`
 	MatchID   *uuid.UUID      `json:"match_id"`
 	Data      json.RawMessage `json:"data"`
+	Link      string          `json:"link"`
 	CreatedAt time.Time       `json:"created_at"`
 	ReadAt    *time.Time      `json:"read_at"`
+}
+
+// NotificationList is the notification API response: recent items plus the
+// user's total unread in-app count.
+type NotificationList struct {
+	Notifications []Notification `json:"notifications"`
+	UnreadCount   int            `json:"unread_count"`
 }
 
 // CatalogEntry is a seeded achievement definition.

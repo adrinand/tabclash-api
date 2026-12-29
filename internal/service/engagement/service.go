@@ -38,6 +38,7 @@ type Store interface {
 	ListPlayerMatchesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]PlayerMatch, error)
 	ListPlayerMatchRatingChangesBetween(ctx context.Context, userID uuid.UUID, from, to time.Time) ([]MatchRatingDelta, error)
 	ListNotifications(ctx context.Context, userID uuid.UUID, limit int) ([]Notification, error)
+	CountUnreadNotifications(ctx context.Context, userID uuid.UUID) (int, error)
 	MarkNotificationRead(ctx context.Context, userID, notificationID uuid.UUID, now time.Time) error
 	GetMatchEngagementContext(ctx context.Context, matchID uuid.UUID) (MatchEngagementContext, error)
 	GetMatchRivalryContext(ctx context.Context, matchID, userID uuid.UUID) (groupID uuid.UUID, sport, format string, participant bool, err error)
@@ -835,10 +836,11 @@ func (s *Service) evaluateAchievements(ctx context.Context, userID uuid.UUID) er
 	return nil
 }
 
-// ListNotifications returns recent in-app notifications.
-func (s *Service) ListNotifications(ctx context.Context, userID uuid.UUID, limit int) ([]Notification, error) {
+// ListNotifications returns recent in-app notifications with links and the
+// user's total unread in-app count.
+func (s *Service) ListNotifications(ctx context.Context, userID uuid.UUID, limit int) (NotificationList, error) {
 	if userID == uuid.Nil {
-		return nil, service.ErrUnauthenticated
+		return NotificationList{}, service.ErrUnauthenticated
 	}
 	if limit <= 0 {
 		limit = 20
@@ -846,7 +848,32 @@ func (s *Service) ListNotifications(ctx context.Context, userID uuid.UUID, limit
 	if limit > 100 {
 		limit = 100
 	}
-	return s.store.ListNotifications(ctx, userID, limit)
+	list, err := s.store.ListNotifications(ctx, userID, limit)
+	if err != nil {
+		return NotificationList{}, err
+	}
+	if list == nil {
+		list = make([]Notification, 0)
+	}
+	for index := range list {
+		list[index].Link = notificationLink(list[index])
+	}
+	unread, err := s.store.CountUnreadNotifications(ctx, userID)
+	if err != nil {
+		return NotificationList{}, err
+	}
+	return NotificationList{Notifications: list, UnreadCount: unread}, nil
+}
+
+func notificationLink(item Notification) string {
+	switch item.Type {
+	case "achievement_unlocked":
+		return "/profile#achievements"
+	}
+	if item.MatchID != nil {
+		return "/matches/" + item.MatchID.String()
+	}
+	return ""
 }
 
 // MarkNotificationRead marks a notification read.

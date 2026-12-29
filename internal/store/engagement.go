@@ -557,18 +557,69 @@ func (s *EngagementStore) ListNotifications(ctx context.Context, userID uuid.UUI
 	return list, nil
 }
 
-// MarkNotificationRead marks one notification read for its owner.
+// CountUnreadNotifications counts all unread in-app notifications for a user,
+// including match notifications from groups they have left.
+func (s *EngagementStore) CountUnreadNotifications(ctx context.Context, userID uuid.UUID) (int, error) {
+	var count int
+	err := s.db.QueryRow(ctx, `
+		SELECT count(*)
+		FROM notifications
+		WHERE user_id = $1 AND channel = 'in_app' AND read_at IS NULL
+	`, userID).Scan(&count)
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// MarkNotificationRead marks one in-app notification read for its owner.
 func (s *EngagementStore) MarkNotificationRead(ctx context.Context, userID, notificationID uuid.UUID, now time.Time) error {
 	tag, err := s.db.Exec(ctx, `
 		UPDATE notifications
 		SET read_at = COALESCE(read_at, $3)
-		WHERE id = $1 AND user_id = $2
+		WHERE id = $1 AND user_id = $2 AND channel = 'in_app'
 	`, notificationID, userID, now.UTC())
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return service.ErrNotFound
+	}
+	return nil
+}
+
+// insertMatchNotifications writes one in-app notification per recipient in the
+// caller's transaction. The match transition is the idempotency boundary: this
+// helper only runs when the transition actually changes state.
+func insertMatchNotifications(ctx context.Context, db DBTX, matchID uuid.UUID, notificationType string, recipients []uuid.UUID, now time.Time) error {
+	if len(recipients) == 0 {
+		return nil
+	}
+	data, err := json.Marshal(map[string]string{"match_id": matchID.String()})
+	if err != nil {
+		return err
+	}
+	seen := make(map[uuid.UUID]struct{}, len(recipients))
+	for _, userID := range recipients {
+		if userID == uuid.Nil {
+			continue
+		}
+		if _, exists := seen[userID]; exists {
+			continue
+		}
+		seen[userID] = struct{}{}
+		notificationID, err := uuid.NewV7()
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec(ctx, `
+			INSERT INTO notifications (
+				id, user_id, match_id, type, channel, status, data, created_at
+			)
+			VALUES ($1, $2, $3, $4, 'in_app', 'sent', $5::jsonb, $6)
+		`, notificationID, userID, matchID, notificationType, string(data), now.UTC()); err != nil {
+			return err
+		}
 	}
 	return nil
 }

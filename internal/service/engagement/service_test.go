@@ -226,6 +226,16 @@ func (f *fakeStore) ListNotifications(_ context.Context, userID uuid.UUID, limit
 	return list, nil
 }
 
+func (f *fakeStore) CountUnreadNotifications(_ context.Context, userID uuid.UUID) (int, error) {
+	count := 0
+	for _, notification := range f.notifications[userID] {
+		if notification.ReadAt == nil {
+			count++
+		}
+	}
+	return count, nil
+}
+
 func (f *fakeStore) MarkNotificationRead(_ context.Context, userID, notificationID uuid.UUID, now time.Time) error {
 	for index := range f.notifications[userID] {
 		if f.notifications[userID][index].ID == notificationID {
@@ -745,14 +755,24 @@ func TestNotificationsListAndRead(t *testing.T) {
 	svc := NewService(store)
 
 	list, err := svc.ListNotifications(context.Background(), userID, 0)
-	if err != nil || len(list) != 1 || list[0].ID != notificationID {
+	if err != nil || len(list.Notifications) != 1 || list.Notifications[0].ID != notificationID {
 		t.Fatalf("ListNotifications() = %+v, %v", list, err)
+	}
+	if list.Notifications[0].Link != "/profile#achievements" {
+		t.Errorf("achievement link = %q, want /profile#achievements", list.Notifications[0].Link)
+	}
+	if list.UnreadCount != 1 {
+		t.Errorf("unread count = %d, want 1", list.UnreadCount)
 	}
 	if err := svc.MarkNotificationRead(context.Background(), userID, notificationID); err != nil {
 		t.Fatalf("MarkNotificationRead() error = %v", err)
 	}
 	if store.notifications[userID][0].ReadAt == nil {
 		t.Error("notification read_at is nil")
+	}
+	list, err = svc.ListNotifications(context.Background(), userID, 0)
+	if err != nil || list.UnreadCount != 0 {
+		t.Fatalf("ListNotifications(after read) = %+v, %v; want unread 0", list, err)
 	}
 	if err := svc.MarkNotificationRead(context.Background(), userID, uuid.New()); !errors.Is(err, service.ErrNotFound) {
 		t.Errorf("missing notification error = %v, want ErrNotFound", err)

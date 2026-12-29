@@ -42,6 +42,12 @@ const (
 	DisputeStatusResolved    = "resolved"
 	DisputeResolutionValid   = "valid"
 	DisputeResolutionVoided  = "voided"
+
+	NotificationResultSubmitted = "result_submitted"
+	NotificationResultConfirmed = "result_confirmed"
+	NotificationResultVoided    = "result_voided"
+	NotificationMatchReminder   = "match_reminder"
+	NotificationMatchDisputed   = "match_disputed"
 )
 
 // Timings configures open-match reminder/expiry and pending auto-validation
@@ -316,6 +322,9 @@ type ResultTransition struct {
 	SubmittedAt    time.Time
 	EventID        uuid.UUID
 	AutoValidateAt time.Time
+	// NotificationRecipients receive the result-submitted in-app notification
+	// in the same transaction as the transition.
+	NotificationRecipients []uuid.UUID
 }
 
 // ConfirmTransition is the atomic confirmation passed to the store.
@@ -325,6 +334,9 @@ type ConfirmTransition struct {
 	ConfirmedAt time.Time
 	EventID     uuid.UUID
 	Friendly    bool
+	// NotificationRecipients receive the result-confirmed in-app notification
+	// in the same transaction as the transition.
+	NotificationRecipients []uuid.UUID
 }
 
 // DisputeTransition is the atomic dispute flag creation passed to the store.
@@ -335,6 +347,9 @@ type DisputeTransition struct {
 	CreatedAt time.Time
 	EventID   uuid.UUID
 	DisputeID uuid.UUID
+	// NotificationRecipients are the eligible verifiers who receive the
+	// dispute notification in the same transaction as the transition.
+	NotificationRecipients []uuid.UUID
 }
 
 // ResolveTransition is the atomic admin dispute resolution passed to the store.
@@ -346,6 +361,9 @@ type ResolveTransition struct {
 	EventID    uuid.UUID
 	AuditID    uuid.UUID
 	Friendly   bool
+	// NotificationRecipients receive the result-confirmed or result-voided
+	// in-app notification in the same transaction as the transition.
+	NotificationRecipients []uuid.UUID
 }
 
 // EditTransition is the atomic admin score/state edit passed to the store.
@@ -358,4 +376,7 @@ type EditTransition struct {
 	EventID  uuid.UUID
 	AuditID  uuid.UUID
 	Friendly bool
+	// NotificationRecipients receive the result-confirmed or result-voided
+	// in-app notification when the edit finalizes the match.
+	NotificationRecipients []uuid.UUID
 }

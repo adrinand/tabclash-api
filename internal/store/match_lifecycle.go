@@ -68,13 +68,13 @@ func (s *MatchesStore) RemindOpenMatch(ctx context.Context, matchID uuid.UUID, n
 				INSERT INTO notifications (
 					id, user_id, match_id, type, channel, status, data, created_at
 				)
-				SELECT $1, $2, $3, 'match_reminder', 'in_app', 'sent', $4::jsonb, $5
+				SELECT $1, $2, $3, $4, 'in_app', 'sent', $5::jsonb, $6
 				WHERE NOT EXISTS (
 					SELECT 1 FROM notifications n
 					WHERE n.user_id = $2 AND n.match_id = $3
-						AND n.type = 'match_reminder' AND n.channel = 'in_app'
+						AND n.type = $4 AND n.channel = 'in_app'
 				)
-			`, id, userID, matchID, string(data), now.UTC()); err != nil {
+			`, id, userID, matchID, matches.NotificationMatchReminder, string(data), now.UTC()); err != nil {
 				return err
 			}
 		}
@@ -128,8 +128,9 @@ func (s *MatchesStore) ExpireMatch(ctx context.Context, matchID uuid.UUID, now t
 	return result, nil
 }
 
-// AutoValidateMatch moves a pending undisputed result to valid after 24 hours
-// and enqueues rating-apply plus engagement jobs.
+// AutoValidateMatch moves a pending undisputed result to valid after 24 hours,
+// enqueues rating-apply plus engagement jobs, and writes result-confirmed
+// notifications in the same transaction.
 func (s *MatchesStore) AutoValidateMatch(ctx context.Context, matchID uuid.UUID, now time.Time) (matches.MutationResult, error) {
 	var result matches.MutationResult
 	err := s.tx.WithTx(ctx, func(db DBTX) error {
@@ -171,6 +172,30 @@ func (s *MatchesStore) AutoValidateMatch(ctx context.Context, matchID uuid.UUID,
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
 			VALUES ($1, $2, NULL, 'auto_validated', '{}'::jsonb, $3)
 		`, eventID, matchID, now.UTC()); err != nil {
+			return err
+		}
+		rows, err := db.Query(ctx, `
+			SELECT user_id FROM match_participants WHERE match_id = $1 ORDER BY user_id
+		`, matchID)
+		if err != nil {
+			return err
+		}
+		recipients := make([]uuid.UUID, 0)
+		for rows.Next() {
+			var userID uuid.UUID
+			if err := rows.Scan(&userID); err != nil {
+				rows.Close()
+				return err
+			}
+			recipients = append(recipients, userID)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if err := insertMatchNotifications(ctx, db, matchID, matches.NotificationResultConfirmed,
+			recipients, now); err != nil {
 			return err
 		}
 		if !friendly {

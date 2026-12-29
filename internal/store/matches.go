@@ -500,6 +500,10 @@ func (s *MatchesStore) MarkResultPending(ctx context.Context, input matches.Resu
 		`, input.EventID, input.MatchID, input.UserID, input.SubmittedAt); err != nil {
 			return err
 		}
+		if err := insertMatchNotifications(ctx, db, input.MatchID, matches.NotificationResultSubmitted,
+			input.NotificationRecipients, input.SubmittedAt); err != nil {
+			return err
+		}
 		payload := map[string]any{"match_id": input.MatchID}
 		if err := enqueueJob(ctx, db, "result_auto_validate",
 			"result_auto_validate:"+input.MatchID.String(), payload, autoValidateAt); err != nil {
@@ -548,6 +552,10 @@ func (s *MatchesStore) ConfirmResult(ctx context.Context, input matches.ConfirmT
 			INSERT INTO match_events (id, match_id, actor_id, type, data, created_at)
 			VALUES ($1, $2, $3, 'confirmed', '{}'::jsonb, $4)
 		`, input.EventID, input.MatchID, input.UserID, input.ConfirmedAt); err != nil {
+			return err
+		}
+		if err := insertMatchNotifications(ctx, db, input.MatchID, matches.NotificationResultConfirmed,
+			input.NotificationRecipients, input.ConfirmedAt); err != nil {
 			return err
 		}
 		if !friendly {
@@ -640,6 +648,10 @@ func (s *MatchesStore) CreateDispute(ctx context.Context, input matches.DisputeT
 		`, input.EventID, input.MatchID, input.UserID, string(eventData), input.CreatedAt); err != nil {
 			return err
 		}
+		if err := insertMatchNotifications(ctx, db, input.MatchID, matches.NotificationMatchDisputed,
+			input.NotificationRecipients, input.CreatedAt); err != nil {
+			return err
+		}
 		result = matches.Dispute{
 			ID:        input.DisputeID,
 			MatchID:   input.MatchID,
@@ -730,6 +742,14 @@ func (s *MatchesStore) ResolveMatch(ctx context.Context, input matches.ResolveTr
 			INSERT INTO audit_events (id, user_id, type, data, created_at)
 			VALUES ($1, $2, $3, $4::jsonb, $5)
 		`, input.AuditID, input.ActorID, auditType, string(auditData), input.Now); err != nil {
+			return err
+		}
+		notificationType := matches.NotificationResultVoided
+		if targetState == matches.StateValid {
+			notificationType = matches.NotificationResultConfirmed
+		}
+		if err := insertMatchNotifications(ctx, db, input.MatchID, notificationType,
+			input.NotificationRecipients, input.Now); err != nil {
 			return err
 		}
 		if targetState == matches.StateValid {
@@ -860,6 +880,16 @@ func (s *MatchesStore) EditMatch(ctx context.Context, input matches.EditTransiti
 			VALUES ($1, $2, 'match_edited', $3::jsonb, $4)
 		`, input.AuditID, input.ActorID, string(auditData), input.Now); err != nil {
 			return err
+		}
+		if newState == matches.StateValid || newState == matches.StateVoided {
+			notificationType := matches.NotificationResultVoided
+			if newState == matches.StateValid {
+				notificationType = matches.NotificationResultConfirmed
+			}
+			if err := insertMatchNotifications(ctx, db, input.MatchID, notificationType,
+				input.NotificationRecipients, input.Now); err != nil {
+				return err
+			}
 		}
 		if newState == matches.StateValid {
 			if !friendly {
