@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -62,6 +63,27 @@ jobs:
         run: xc build
       - name: Test
         run: xc test
+
+  e2e:
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install tern
+        run: |
+          go install github.com/jackc/tern/v2@v2.4.3
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Run E2E against local API build
+        run: ./scripts/e2e.sh
 
   image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
