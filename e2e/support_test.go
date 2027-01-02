@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,10 +37,24 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 
+	connConfig, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		// Do not wrap err: pgx parse errors can contain the connection string.
+		fmt.Fprintln(os.Stderr, "e2e: E2E_DATABASE_URL is not a valid Postgres connection string")
+		os.Exit(1)
+	}
+	if !strings.HasSuffix(connConfig.ConnConfig.Database, "_e2e") &&
+		!strings.HasSuffix(connConfig.ConnConfig.Database, "_test") {
+		fmt.Fprintf(os.Stderr,
+			"e2e: refusing destructive tests: E2E_DATABASE_URL connects to database %q, which must end with _e2e or _test\n",
+			connConfig.ConnConfig.Database)
+		os.Exit(1)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	pool, err := pgxpool.New(ctx, dbURL)
+	pool, err := pgxpool.NewWithConfig(ctx, connConfig)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "e2e: create database pool: %v\n", err)
 		os.Exit(1)
@@ -152,8 +168,11 @@ func seedUser(t *testing.T, name, email string) testUser {
 	t.Helper()
 	userID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("tabclash-e2e-user:"+email))
 	identityID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("tabclash-e2e-identity:"+email))
-	tokenSeed := sha256.Sum256([]byte("tabclash-e2e-session:" + email))
-	token := base64.RawURLEncoding.EncodeToString(tokenSeed[:])
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		t.Fatalf("generate session token: %v", err)
+	}
+	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
 	tokenHash := sha256.Sum256([]byte(token))
 	now := time.Now().UTC()
 	expiresAt := now.Add(24 * time.Hour)
