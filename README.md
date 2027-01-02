@@ -156,6 +156,16 @@ TEST_VALKEY_URL="redis://localhost:6379/0" xc test
 
 The tests reset the schema with tern and refuse to run unless the database name ends in `_test`. CI creates and runs against its own Postgres and Valkey service containers automatically.
 
+## End-to-end tests
+
+`xc e2e` runs the API-only end-to-end suite with Go `testing` against the real HTTP/SSE API container built from the current checkout with the production `Dockerfile`. It uses the same `compose.yaml` stack as local development, overriding only environment values and project name for an isolated ephemeral `tabclash_e2e` database, random localhost ports, disabled OIDC providers, and fast background-job timings. Migrations and tests run with the repo's pinned host tools (`tern` and `go test`). The suite lives in `e2e/` with reusable HTTP and SSE helpers in `e2e/client/`.
+
+```bash
+xc e2e
+```
+
+Each test resets the database with E2E-owned fixtures. Auth uses direct DB-seeded users and sessions; OIDC providers are disabled, so sign-in itself is not covered. The Compose stack uses an isolated project name and ephemeral volume and is torn down when the run finishes. CI runs the suite on every non-draft pull request against the image built from that PR's checkout.
+
 ## Tasks
 
 ### db
@@ -212,6 +222,12 @@ docker compose down
 Run the Go test suite. Postgres integration tests run when `TEST_DATABASE_URL` points at a `*_test` database and `tern` is on `PATH`; Valkey broker integration tests run when `TEST_VALKEY_URL` is set.
 ```
 go test -race -count=1 ./...
+```
+
+### e2e
+Run the API-only end-to-end suite against the `compose.yaml` stack built from the current checkout. Requires `tern` on `PATH`.
+```
+./scripts/e2e.sh
 ```
 
 ### lint
